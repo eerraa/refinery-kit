@@ -8,7 +8,7 @@
 - Pin `harness="t3-code"` and `lead_model="<model-id>"` in `RUN_START`.
 
 ## 2. Roster & Options
-- Read the single Layer 3 user roster `~/.config/refinery/roster.json` (`$REFINERY_USER_CONFIG`, see `assets/sample-roster.json`). If absent, bootstrap it from `orchestrator_capabilities` by choosing 2+ distinct model families with exact verified `providerInstanceId`, `model`, and `options` and confirming once with the user.
+- Read the single Layer 3 user roster `~/.config/refinery/roster.json` (`$REFINERY_USER_CONFIG`, see `assets/sample-roster.json`, roster `schema_version: 2`). Follow [SKILL.md §1 rule 2](../../SKILL.md) for `workers`/`reviewers` priority selection, legacy v1 compatibility, and the manual-first absent-roster flow (never auto-pick roles).
 - Call `orchestrator_capabilities` **once** per thread before the first `delegate_task` to confirm `providerInstanceId`, `model`, and exact option keys (`effort`, `reasoningEffort`, `thought_level`, `thinking`, etc.).
 - Infer model family strictly from model ID (`cp.py` enforces `author_family != reviewer_family` for `family_independent=true`).
 - Always pass `target.options` as `[{"id": "<key>", "value": "<val>"}]` (never omit; omit `runtimeMode`).

@@ -2,6 +2,13 @@
 
 All notable changes to `refinery-kit` are documented in this file.
 
+## [1.2.0] - 2026-11-29
+
+### Changed
+- **Universal priority-ordered Layer 3 roster (roster `schema_version: 2`)**: Replaced fixed singular role keys (`worker`, `reviewer`, `reviewer_alt`) and redundant `quota_priority` in `skills/refinery/assets/sample-roster.json` with priority-ordered `workers` and `reviewers` arrays plus optional single `integrator`/`research` entries (supporting 2, 3, or more model families cleanly; `reviewers` inherits `workers` if omitted, and council-only users can provide only `reviewers`). Legacy roster v1 remains read-only compatible.
+- **Manual-first roster onboarding**: Updated `skills/refinery/SKILL.md` (plus `t3-code.md` and `paseo.md`) so `/refinery` never auto-picks models when a roster is missing — instead it lists enabled models by family with exact option keys, asks the user once for their preferred `workers`/`reviewers` order, and writes only after explicit approval. Added read-only setup hints to `skills/refinery-init/SKILL.md` and `skills/refinery-council/SKILL.md`, and documented direct manual tuning in `README.md`.
+- **Stronger roster & council packaging tests (`tests/test_packaging_and_triggers.py`)**: Validated `sample-roster.json` against `_review.infer_family` (exact host entry shapes, v2 arrays, no legacy keys, verified cross-family pairing) and pinned `skills/refinery-council/SKILL.md` at ≤60 lines.
+
 ## [1.1.0] - 2026-11-29
 
 ### Added

@@ -53,4 +53,4 @@ Read [references/interview-guide.md](references/interview-guide.md) when clarify
    ```bash
    python3 "<skill-dir>/scripts/render.py" --repo "<target-repo>" --answers "<answers.json>" --apply --plan-hash "<hash>" [--update] [--replace <file>...]
    ```
-5. Report created/updated files, any scanner exclusion or harness extra-dir steps needed, and instruct the user to invoke `/refinery` to initialize runtime state/worktrees and run the workflow.
+5. Report created/updated files, any scanner exclusion or harness extra-dir steps needed, and instruct the user to invoke `/refinery` to initialize runtime state/worktrees and run the workflow. If `~/.config/refinery/roster.json` (or `$REFINERY_USER_CONFIG`) does not exist (existence check only — never write it), note that `/refinery`'s first run will list enabled models and ask for the user's preferred `workers`/`reviewers` priority order, or the user can create it manually anytime.

@@ -29,7 +29,16 @@ npx skills add eerraa/refinery-kit --skill refinery-council --copy
 ```
 
 - **T3 Code / Paseo**: Install into the underlying agent harness skill directories (`~/.agents/skills/`, `~/.claude/skills/`, or project `.agents/skills/`).
-- **Personal Model Roster (Layer 3)**: Copy `skills/refinery/assets/sample-roster.json` to `~/.config/refinery/roster.json` (or set `REFINERY_USER_CONFIG`) and list your available models. Never commit personal model slugs or home paths into `.refinery/`.
+
+### Personal Model Roster (`~/.config/refinery/roster.json`)
+
+Because model quotas and role preferences are personal, `refinery-kit` never hardcodes models or auto-guesses your preferences:
+
+- **Location**: `~/.config/refinery/roster.json` (or override via `$REFINERY_USER_CONFIG`); never commit personal model slugs or home paths into `.refinery/`.
+- **Shape (roster `schema_version: 2`, see [`sample-roster.json`](skills/refinery/assets/sample-roster.json))**: Under `harnesses.<t3-code|paseo>.roles`, define priority-ordered arrays `workers` and `reviewers` (putting your most abundant quota first), plus optional single `integrator` and `research` entries (defaulting to the first available worker). `reviewers` inherits `workers` if omitted, and `refinery-council`-only users can supply just `reviewers`. Legacy roster v1 (`worker`, `reviewer`, `reviewer_alt`) remains read-only compatible.
+- **Selection**: `/refinery` picks the first available known-family `workers` entry with an eligible cross-family reviewer, and picks the first available `reviewers` entry whose model-ID family differs from the author's. Committees walk `reviewers` in order, taking one entry per new family (skipping the Lead's family on the first pass).
+- **Initial setup**: Copy [`sample-roster.json`](skills/refinery/assets/sample-roster.json) manually, or let `/refinery`'s first run list your enabled models and option keys so you can pick your preferred `workers` and `reviewers` order before writing.
+- **Tuning later**: Edit `~/.config/refinery/roster.json` directly (reordering lines or changing `options`/`settings`) — changes take effect on the next run.
 
 ## Three-Layer Ownership
 
@@ -37,7 +46,7 @@ npx skills add eerraa/refinery-kit --skill refinery-council --copy
 2. **Repo-Owned `.refinery/`**:
    - **Governance** (`config.json`, `profile.md` ≤100 lines, `worker-envelope.md` ≤40 lines, `review-checklist.md`, `.manifest.json`, optional `hooks/*`): tracked in `team` mode, or excluded via `git rev-parse --git-path info/exclude` in `private` mode (pinned by `state/host.json`).
    - **Runtime State & Slots** (`.refinery/state/` and configured `worktrees_dir`): always Git-ignored; single enforced v1 control plane (`control_plane: "refinery"`, `schema_version: 1`).
-3. **User Personal Roster**: Single canonical `~/.config/refinery/roster.json`; bootstrapped by `/refinery` on first clean-slate run if absent (read-only in `refinery-council`).
+3. **User Personal Roster**: Single canonical `~/.config/refinery/roster.json` (roster `schema_version: 2`, manual-first — `/refinery` lists enabled models and asks for your priority order before writing if absent; read-only in `refinery-council`).
 
 ## Supported Targets (Exactly 5)
 

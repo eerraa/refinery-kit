@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Packaging, agentskills.io compliance, 0-hop T3 inline, standalone isolation, leak, and trigger evals."""
+import importlib.util
 import json
 import os
 import re
@@ -138,12 +139,41 @@ class TestPackagingAndTriggers(unittest.TestCase):
                 for exclusion in ('quick opinions', 'read-only reviews', 'agent-sent briefs', '/refinery'):
                     self.assertIn(exclusion, desc, f'Missing negative boundary {exclusion!r} in {skill_name} description')
 
-        # Bundled generic sample roster inside refinery/assets/
+        # Bundled generic sample roster inside refinery/assets/ (roster schema_version: 2)
         roster_path = os.path.join(SKILLS_DIR, 'refinery', 'assets', 'sample-roster.json')
         self.assertTrue(os.path.isfile(roster_path))
         with open(roster_path, encoding='utf-8') as f:
             roster = json.load(f)
-        self.assertEqual(roster.get('schema_version'), 1)
+        self.assertEqual(roster.get('schema_version'), 2)
+        self.assertNotIn('quota_priority', roster)
+
+        rev_spec = importlib.util.spec_from_file_location(
+            '_refinery_review_check',
+            os.path.join(SKILLS_DIR, 'refinery', 'scripts', '_review.py'),
+        )
+        rev_mod = importlib.util.module_from_spec(rev_spec)
+        rev_spec.loader.exec_module(rev_mod)
+        infer_family = rev_mod.infer_family
+
+        shapes = {
+            't3-code': ({'providerInstanceId', 'model', 'options'}, 'model'),
+            'paseo': ({'provider', 'settings'}, 'provider'),
+        }
+        for host, (keys, id_key) in shapes.items():
+            roles = roster['harnesses'][host]['roles']
+            self.assertFalse({'worker', 'worker_alt', 'reviewer', 'reviewer_alt'} & set(roles), host)
+            workers, reviewers = roles['workers'], roles['reviewers']
+            self.assertTrue(isinstance(workers, list) and workers, f'{host}: empty workers')
+            self.assertTrue(isinstance(reviewers, list) and reviewers, f'{host}: empty reviewers')
+            all_entries = workers + reviewers + [roles[k] for k in ('integrator', 'research') if k in roles]
+            for entry in all_entries:
+                self.assertEqual(set(entry.keys()), keys, f'{host}: unexpected entry keys {entry}')
+                self.assertNotEqual(infer_family(entry[id_key]), 'unknown', f'{host}: unrecognized model family in {entry}')
+            w_fam = infer_family(workers[0][id_key])
+            self.assertTrue(
+                any(infer_family(r[id_key]) not in (w_fam, 'unknown') for r in reviewers),
+                f'{host}: no cross-family reviewer for primary worker {workers[0]}',
+            )
 
     def test_refinery_council_guardrails_and_markdown_only_packaging(self):
         cdir = os.path.join(SKILLS_DIR, 'refinery-council')
@@ -157,11 +187,13 @@ class TestPackagingAndTriggers(unittest.TestCase):
 
         with open(os.path.join(cdir, 'SKILL.md'), encoding='utf-8') as f:
             council_md = f.read()
+        self.assertLessEqual(len(council_md.splitlines()), 60)
         for tok in (
             'Child role guard',
             'Not inside `/refinery`',
             'same-family',
             'orchestrator_capabilities',
+            'roles.reviewers',
             'providerInstanceId',
             'settings',
             'fork_turns: "none"',
@@ -191,6 +223,8 @@ class TestPackagingAndTriggers(unittest.TestCase):
             'orchestrator_capabilities',
             'T3_ACP_MCP_CALL',
             'NEVER match `delegate_task` alone',
+            '`workers`',
+            '`reviewers`',
             'target.options',
             'mode: "async"',
             'isolation: "shared"',

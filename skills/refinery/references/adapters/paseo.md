@@ -8,7 +8,7 @@
 - Pin `harness="paseo"` and `lead_model="<provider/model>"` in `RUN_START`.
 
 ## 2. Roster & Cross-Family Enforcement
-- Read `~/.config/refinery/roster.json` (`$REFINERY_USER_CONFIG`, see `assets/sample-roster.json`) for `harnesses.paseo.roles`.
+- Read `~/.config/refinery/roster.json` (`$REFINERY_USER_CONFIG`, see `assets/sample-roster.json`, roster `schema_version: 2`) for `harnesses.paseo.roles` (`workers`/`reviewers`) and select or draft on absence per [SKILL.md §1 rule 2](../../SKILL.md) (never auto-pick roles).
 - Every `create_agent` call requires an explicit `<provider>/<model>` pair (e.g., `codex/gpt-pro`, `claude/opus`).
 - `cp.py` infers model family strictly from the model ID and requires `author_family != reviewer_family` (`family_independent=true`) for Full mode promotion. If Paseo has only one model family configured, STOP and report rather than faking cross-family approval.
 
