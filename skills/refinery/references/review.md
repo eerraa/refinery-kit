@@ -1,0 +1,35 @@
+# Independent Review Protocol (`refinery`)
+
+Domain-neutral review procedure, materiality standard, and termination rules. Combine this protocol with the target repository's `.refinery/review-checklist.md`.
+
+## 1. Materiality Standard (Blocking vs. Non-Blocking)
+A blocking `REWORK` finding MUST include ALL four elements:
+1. **Exact location**: file path and line range (or commit/symbol reference).
+2. **Evidence & trigger**: concrete reachable execution path or supported configuration that triggers the defect.
+3. **Consequence**: specific failure against bounded acceptance criteria, invariants, security, or `.refinery/review-checklist.md`.
+4. **Defect `class`**: short kebab-case category (e.g., `race-condition`, `null-deref`, `schema-drift`, `test-gap`) for cap-2 same-class tracking.
+
+Style preferences, speculative refactors, and unreachable synthetic contrivances are **non-blocking notes** and MUST NOT trigger `REWORK`.
+
+## 2. Independence & Fresh-Context Rules
+- **Full Orchestrator Mode (`t3-code`, `paseo`)**:
+  - `author_family != reviewer_family` (inferred strictly from executed model IDs by `cp.py`). `slots.py promote` refuses `family_independent=false` on Full hosts.
+  - **Lead fast-path** (`lead_fast_path:=true`) is permitted ONLY when ALL hold: Full host, `lead_family != author_family` (neither `unknown`), diff is small/mechanical (`<= ~250` lines), zero prior `REWORK` rounds, and zero files match `no_fast_path_globs`, `gate_definition_globs`, or `.refinery/**`.
+- **Degraded Single-Family Mode (`claude-code`, `codex-cli`, `antigravity`)**:
+  - **No Lead fast-path** regardless of diff size.
+  - **No self-approval**: Reviewer MUST be a fresh-context read-only subagent distinct from both Lead and Writer (`task_id != author_task_id`).
+  - `cp.py` deterministically records `family_independent=false` and refuses forged `true`.
+- **Single-verdict SHA binding**:
+  - Every review `DISPATCH` records `review_sha=<candidate_sha>` and `role=review`.
+  - Every review `task_id` emits at most ONE terminal `REVIEW` verdict matching its `RECEIPT` status and `review_sha`.
+  - Any subsequent `REWORK` on `(ticket, candidate_sha)` invalidates earlier `APPROVED` records for that SHA.
+
+## 3. Re-Review & Cap-2 Termination Rules
+- **Re-review after `REWORK`**: Dispatch a **fresh** reviewer delegate (never reuse/message the old review thread) supplying prior finding IDs and the fix commit range (`old_sha..new_sha`). Audit only prior findings plus fix-induced regressions; do not re-run unchanged passing worker tests.
+- **`REWORK` cap = 2**: At cap 2, STOP dispatching blind retries and return the ticket to Lead to split, re-plan, or escalate (see [escalation.md](escalation.md)).
+- **Same-class 2-round rule**: If 2 consecutive review rounds each uncover a new instance of the same defect `class`, stop chasing endless parity — return to Lead to re-scope the acceptance criterion or redesign the shared abstraction.
+
+## 4. Wave Merge Reviews (`staging`)
+- Waves merge approved ticket SHAs strictly via `--no-ff` from `integration_head`.
+- Clean 2-parent merges (where `git merge-tree --write-tree c^1 c^2` exits 0 and matches commit tree) need no duplicate review.
+- Any wave containing conflict resolution, manual edits, or unverified generated-file commits requires an explicit fresh `REVIEW` targeting the exact wave commit SHA `W`.

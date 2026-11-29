@@ -1,0 +1,75 @@
+---
+name: refinery
+description: Executes a repository's .refinery/ Zero-Edit Lead workflow with manual Git worktree slots, independent review, isolated gates, and wave promotion across T3 Code, Paseo, Claude Code, Codex CLI, or Antigravity. Invoke explicitly to run refinery orchestration.
+license: MIT
+disable-model-invocation: true
+argument-hint: "[goal, ticket, or stage]"
+---
+
+# Refinery Orchestrator (`refinery`)
+
+Domain-neutral Zero-Edit Lead orchestration pipeline for repositories initialized with `.refinery/`. Scripts under `<skill-dir>/scripts/` enforce locks, leases, review chains, isolated gates, and compare-and-swap promotions deterministically.
+
+## Hard Invariants (NEVER)
+- **Zero-Edit Lead**: NEVER edit tracked repository files, author commits or merges, read multi-KB raw logs into Lead context, or create harness-managed worktrees (`isolation: "worktree"`, Paseo worktree workspaces, Claude worktrees, or Antigravity branched workspaces).
+- **Child role guard**: If you were invoked as a delegated worker or reviewer subagent, STOP immediately — NEVER run `refinery` or spawn child agents.
+- **Fail-closed harness detection**: Detect the active harness strictly in Priority order (§1) with **T3 Code checked FIRST**. If no supported target matches or signals are ambiguous (e.g., Hermes, standalone Pi, unavailable required reviewer), STOP and report — NEVER silently fall back.
+- **Atomic slot prepare & reserve**: NEVER assign or reset an active (`IN_PROGRESS`/`PREPARING`/`PINNED`) slot lease, and NEVER manually transition `IDLE`/`PINNED -> IN_PROGRESS` via `cp.py set`. Always prepare and reserve in one command: `slots.py prepare <slot> --base <ref> --ticket <id> --reserve`.
+- **Trusted governance & verified promotion**: Lead promotes ONLY via `slots.py promote` (reads trusted `<integration_head>:.refinery/` or private `<primary>/.refinery/`, verifies exact-SHA `APPROVED` review chain, Lead-owned isolated gate result, `--no-ff` wave membership, first-parent ancestry, clean checked-out target, old-OID CAS `update-ref`, and `read-tree -u -m` sync). Changes to `.refinery/**` require a candidate-SHA `USER_DECISION` event + `--allow-governance-change`.
+- **Materiality & cap-2 review**: Blocking `REWORK` MUST cite an evidenced defect reachable in a supported configuration with exact location, trigger, and acceptance consequence. Cap 2 rounds; 2 consecutive rounds of the same finding `class` return to Lead to re-scope criteria.
+- **Degraded-mode honesty**: Single-family hosts (`claude-code`, `codex-cli`, `antigravity`) NEVER allow Lead fast-path or self-approval, require fresh-context read-only subagent review, and enforce `family_independent=false` in `cp.py`.
+- **Close hygiene**: At stage/session close, run `cp.py <state> archive`, then `run_metrics.py <state> --since last --append`, then report metrics.
+
+## 1. Harness Detection & 0-Hop T3 Code Binding
+
+Evaluate top-to-bottom; first match wins. Pin detected `harness` + `lead_model` in `RUN_START`.
+
+| Priority | Target | Mode | Detection Signal | Adapter Reference |
+| :-: | :--- | :--- | :--- | :--- |
+| 1 | **T3 Code** | **Full** | `orchestrator_capabilities` tool present *(try deferred/tool_search lookup once before calling absent; also check `T3_ACP_MCP_CALL` / `T3_ACP_MCP_NODE` env; NEVER match `delegate_task` alone)* | Inline below + [t3-code.md](references/adapters/t3-code.md) |
+| 2 | **Paseo** | **Full** | Paseo MCP (`create_agent` + `get_agent_status` / `cancel_agent`, without T3) | [paseo.md](references/adapters/paseo.md) |
+| 3 | **Claude Code** | **Degraded** | Native `Agent` tool (no T3/Paseo) | [claude-code.md](references/adapters/claude-code.md) |
+| 4 | **Codex CLI** | **Degraded** | Native `spawn_agent` tool (no T3/Paseo) | [codex-cli.md](references/adapters/codex-cli.md) |
+| 5 | **Antigravity** | **Degraded** | Native `invoke_subagent` tool (strictly outside T3 Code) | [antigravity.md](references/adapters/antigravity.md) |
+| — | **Other / Ambiguous** | **STOP** | No match or conflicting signals | Refuse and report |
+
+### T3 Code 0-Hop Rules (Active Immediately When Priority 1 Matches)
+1. Call `orchestrator_capabilities` **once** per thread before your first `delegate_task`.
+2. Resolve models from the single Layer 3 user roster path (`$REFINERY_USER_CONFIG` if set, else `~/.config/refinery/roster.json`; template at `assets/sample-roster.json`); infer model family strictly from model ID, never provider wrapper.
+   - **Clean-slate bootstrap**: If that resolved roster file does not exist, inspect `orchestrator_capabilities` (or Paseo providers), pick 2+ distinct model families from actual enabled model IDs with exact `options`, confirm once with the user, and write the resolved roster file before dispatching.
+3. Always pass `mode: "async"`, `isolation: "shared"`, and explicit `target.options: [{"id": ..., "value": ...}]` (never omit; omit `runtimeMode`).
+4. `delegate_task` takes no `cwd`: put the assigned slot's absolute path in the brief AND verify at `RECEIPT` that the primary checkout is clean and `worker_sha` sits on the slot branch.
+5. Never poll `task_status`; cancel unneeded runs via `task_cancel(taskId)`.
+6. Every new review or re-review MUST be a fresh `delegate_task` (never `t3_thread_send`).
+7. Never call `t3_thread_send` on a top-level thread without calling `t3_thread_read` in the same turn.
+8. On a `server restart` notice stopping delegates, call `task_status` once on in-flight `taskId`s and inspect `git log -1` in slots to salvage commits before re-dispatching.
+9. **NEVER** fall back to native subagents (`Agent`/`spawn_agent`/`invoke_subagent`) or create T3-managed worktrees (`isolation: "worktree"`, `t3_worktree_handoff`).
+
+## 2. Startup & PREFLIGHT Order (Strict Sequence)
+Run via `python3` (or `py -3` on Windows). Never read script source into context unless debugging.
+1. **Detect harness** (§1). Load the non-T3 adapter reference ONLY for the matched target. Read `.refinery/profile.md`, `.refinery/worker-envelope.md`, `.refinery/review-checklist.md`, and repo `AGENTS.md` (if present).
+2. **Bootstrap check** (before `state/` exists):
+   `python3 "<skill-dir>/scripts/check.py" --repo "<repo>" --bootstrap`
+   *(In `team` mode, ensure `.refinery/` is committed on the integration branch before step 3; `slots.py init` loads committed governance only.)*
+3. **Initialize runtime & worktrees** (idempotent — creates `state/` with immutable `schema_version: 1` & configured slots if absent):
+   `python3 "<skill-dir>/scripts/slots.py" --repo "<repo>" init`
+4. **Record `RUN_START`** (pins `harness` & `lead_model` for enforced review validation):
+   `python3 "<skill-dir>/scripts/cp.py" "<state>" event RUN_START harness="<harness>" lead_model="<lead_model>" goal="<goal>"`
+5. **Strict preflight** (validates worktrees, leases, ignore hygiene, scanner exclusions, Git ≥ 2.38, journal reconciliation):
+   `python3 "<skill-dir>/scripts/check.py" --repo "<repo>" --strict`
+   *(If an interrupted promotion journal exists, inspect and run `check.py --reconcile` first; on Codex CLI also run `check.py --probe-git-write`.)*
+
+## 3. Pipeline State Machine
+
+| Stage | Actor | Gate / Rule | Required Tooling |
+| :--- | :--- | :--- | :--- |
+| **PLAN** | Lead | Serialize shared interface/config tickets before file-disjoint leaf tickets. Keep `QUEUE.json` to live state only; analyses live in ledger or `detail` JSON files. | `cp.py <state> add <T> ...` / `set` |
+| **DISPATCH** | Lead | Reserve & reset an `IDLE` slot atomically (2-phase lock), launch scoped delegate citing `.refinery/worker-envelope.md` + `owned_paths` + `base_sha`, then log `DISPATCH` (auto-binds `task_id` on the prepared lease). | `slots.py prepare <slot> --base <sha> --ticket <T> --reserve` → launch → `cp.py event DISPATCH ticket=<T> task_id=<tid> role=implementation model=<m> slot=<slot>` |
+| **RECEIPT** | Worker / Lead | Worker returns `<=500`-word receipt (`status`, `base_sha`, `worker_sha`, `slot`, `changed_files`, `checks_passed`, `open_risks`). Verify primary checkout clean and `worker_sha` on slot branch. | `cp.py event RECEIPT ticket=<T> task_id=<tid> status=<S> worker_sha=<sha>` *(auto-releases matching writer `IN_PROGRESS` lease)* |
+| **REVIEW** | Reviewer / Lead | Read [references/review.md](references/review.md) on first review. Dispatch fresh read-only reviewer with `review_sha=<worker_sha>` and `.refinery/review-checklist.md`. Full hosts require `author_family != reviewer_family`; degraded hosts always dispatch fresh subagent (`family_independent=false`) and forbid Lead fast-path. | `cp.py event DISPATCH ... role=review review_sha=<sha> slot=<slot>-readonly` → `RECEIPT` → `cp.py event REVIEW ticket=<T> task_id=<rtid> candidate_sha=<sha> verdict=<APPROVED\|REWORK>` |
+| **GATE** | Lead (`slots.py`) | Run isolated gate in a fresh detached worktree (`<worktrees_dir>/.g-<8hex>`) with sanitized env and trusted `config.json`. Holds `.gate.lock` for the full run (serializing overlapping gates/`promote`, and refusing concurrent `REVIEW`/`USER_DECISION`/`RUN_START` writes while a gate runs). Single ticket: `--tickets T1=<sha>`. Multi-ticket wave: Wave Integrator merges `--no-ff` on `staging` from `integration_head` (regenerating `generated_globs` once), then run gate with `--tickets T1=<sha1>,T2=<sha2>`. | `slots.py gate --candidate <sha> --base <H> --tickets <map>` → writes `<state>/gates/<sha>.json` |
+| **PROMOTE** | Lead (`slots.py`) | Re-validates full review chain, Full-host `family_independent=true`, wave `--no-ff` membership + `merge-tree` exit 0, exact gate `ticket_shas`/`config_sha`/`cmd_sha`, operation-specific latest `USER_DECISION` (`decision=APPROVE action=<promote-protected\|governance-change>`), allowed target branch, clean checked-out target, old-OID CAS `update-ref`, `read-tree -u -m` sync, and atomic ledger/queue update. | `slots.py promote --candidate <sha> --expected-head <H> --tickets <map> [--target <branch>]` |
+| **ARCHIVE** | Lead | Archive finished tickets, append run metrics, report concise summary (explicitly noting degraded `family_independent=false` if applicable). | `cp.py <state> archive` → `run_metrics.py <state> --since last --append` |
+
+## 4. Escalation & Restart Recovery
+- Load [references/escalation.md](references/escalation.md) only when hitting `REWORK` cap 2, same-class 2-round re-scope, provider outage, evidence-limited vs reasoning-limited blockers, or mid-run restart recovery.

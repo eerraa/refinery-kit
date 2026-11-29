@@ -1,0 +1,26 @@
+# Refinery Profile: ${repo_name}
+
+Repository-specific workflow deltas for `${repo_name}`. Core invariants live in the `refinery` skill; worker contract lives in `.refinery/worker-envelope.md`; blocking review criteria live in `.refinery/review-checklist.md`.
+
+## Hard Invariants (NEVER)
+- **Primary checkout**: Never edit tracked files or author commits directly in the primary checkout; all changes flow through prepared manual worktree slots.
+- **No Lead fast-path** (always require an independent reviewer): any diff touching `.refinery/**`, gate definitions (`${gate_definition_globs_csv}`), or high-risk paths (`${no_fast_path_globs_csv}`), or any fix after `REWORK`.
+- **Shared generated files**: Workers never hand-edit generated surfaces (`${generated_globs_csv}`); regenerate once on `staging` during wave integration.
+${extra_never_block}
+
+## 1. Topology & Slots
+- **Tracking mode**: `${mode}` | **Default branch**: `${default_branch}` | **Integration branch**: `${integration_branch}`
+- **Worktrees directory**: `${worktrees_dir}` (${worktree_placement_note})
+- **Slots**: `staging` (Wave Integrator) + worker slots `${worker_slots_csv}`
+- **Bootstrap hook**: `${post_prepare_label}`
+
+## 2. Checks, Gates & Concurrency
+- **Worker fast check**: `${fast_cmd}`
+- **Promotion / wave gate**: `${gate_cmd}` (timeout `${gate_timeout_seconds}s`; success regex: `${gate_success_regex_label}`)
+- **Heavy / exclusive lock**: `${heavy_lock_label}`
+- **Gate scope**: Single-ticket fast-track runs `slots.py gate` on the exact approved SHA; multi-ticket waves merge `--no-ff` on `staging` and run one wave gate covering the exact `{ticket: sha}` map.
+
+## 3. Conflict Surfaces & Sequencing
+- Promote shared interfaces, schemas, and build/test config changes as serialized tickets before dependent parallel leaf tickets.
+- High-risk / serialized surfaces: `${no_fast_path_globs_csv}`
+- Existing repository guidance: `${existing_guidance_label}`

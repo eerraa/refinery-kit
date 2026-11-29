@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "comment": "Copy to ~/.config/refinery/roster.json (or set REFINERY_USER_CONFIG). Replace model slugs with models available in your harness; model family is inferred strictly from model IDs.",
+  "quota_priority": ["gemini", "openai", "claude"],
+  "harnesses": {
+    "t3-code": {
+      "note": "Single canonical Layer 3 roster for T3 Code (~/.config/refinery/roster.json). Run orchestrator_capabilities to fill exact providerInstanceId, model, and options.",
+      "roles": {
+        "worker": {
+          "providerInstanceId": "provider-a",
+          "model": "gemini-pro",
+          "options": [{"id": "thought_level", "value": "high"}]
+        },
+        "reviewer": {
+          "providerInstanceId": "provider-b",
+          "model": "openai/gpt-pro",
+          "options": [{"id": "reasoningEffort", "value": "high"}]
+        },
+        "reviewer_alt": {
+          "providerInstanceId": "provider-c",
+          "model": "anthropic/claude-opus",
+          "options": [{"id": "effort", "value": "max"}]
+        },
+        "integrator": {
+          "providerInstanceId": "provider-a",
+          "model": "gemini-pro",
+          "options": [{"id": "thought_level", "value": "high"}]
+        },
+        "research": {
+          "providerInstanceId": "provider-a",
+          "model": "gemini-flash",
+          "options": [{"id": "thought_level", "value": "medium"}]
+        }
+      }
+    },
+    "paseo": {
+      "roles": {
+        "worker": {
+          "provider": "codex/gpt-pro",
+          "settings": {"thinkingOptionId": "high"}
+        },
+        "reviewer": {
+          "provider": "claude/opus",
+          "settings": {"thinkingOptionId": "max"}
+        },
+        "integrator": {
+          "provider": "codex/gpt-pro",
+          "settings": {"thinkingOptionId": "high"}
+        },
+        "research": {
+          "provider": "codex/gpt-pro",
+          "settings": {"thinkingOptionId": "medium"}
+        }
+      }
+    }
+  }
+}

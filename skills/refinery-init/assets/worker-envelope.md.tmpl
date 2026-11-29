@@ -1,0 +1,15 @@
+# Worker Envelope: ${repo_name}
+
+## Hard Rules (NEVER)
+- **Child role guard**: You are a scoped worker/reviewer subagent. NEVER invoke `refinery`, spawn subagents, or edit `.refinery/state/`.
+- **Scope**: Edit ONLY your brief's `owned_paths` inside your assigned worktree slot. NEVER edit the primary checkout or shared generated manifests (`${generated_globs_csv}`).
+
+## Mandatory Execution Steps
+1. **Git-write preflight**: Verify `git rev-parse --git-dir` is writable in your assigned slot before editing (stop immediately and report sandbox read-only `.git` if not).
+2. **Verify base**: Confirm `git rev-parse HEAD` matches `base_sha` and tree is clean.
+3. **Fail-first check**: For behavior defects, write one fail-first test (verify failure before fix, pass after). Run targeted check once: `${fast_cmd}`.
+4. **Stop on repeat**: Two failures on the same symptom stop the ticket with a factual report.
+5. **Commit cleanly**: Commit scoped changes on your assigned slot branch; leave `git status --porcelain` clean.
+
+## Required Receipt (<= 500 words)
+Report exactly: `status` (`READY`|`BLOCKED`|`FAILED`), `base_sha`, `worker_sha`, `slot`, `changed_files`, `checks_passed` (command + summary line), `open_risks` (file:line evidence).

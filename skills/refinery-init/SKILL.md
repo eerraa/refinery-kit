@@ -1,0 +1,56 @@
+---
+name: refinery-init
+description: Scaffolds or safely updates a repository-local .refinery/ multi-agent workflow kit via automated repo discovery, a bounded interview, and diff preview. Invoke explicitly when setting up or updating refinery orchestration in a Git repository.
+license: MIT
+disable-model-invocation: true
+argument-hint: "[--team | --private] [--update]"
+---
+
+# Refinery Initializer (`refinery-init`)
+
+Scaffold or safely update a repository's `.refinery/` workflow kit using **Inversion** (discover + interview + diff preview before any write) and **Generator** (fact-grounded templates with hard caps and zero placeholders).
+
+## Hard Invariants (NEVER)
+- **No premature writes**: NEVER create or modify any file, `.gitignore`, or `info/exclude` entry before completing (1) `discover.py`, (2) the bounded interview (≤8 questions), and (3) presenting the full `render.py --dry-run` unified diff and receiving explicit user approval.
+- **Config-only boundary**: NEVER create or modify `.refinery/state/`, `QUEUE.json`, `MERGE_LEDGER.jsonl`, or Git worktrees. Runtime state and worktrees are initialized exclusively by the `refinery` skill (`slots.py init`).
+- **Safe re-run (`--update`)**: NEVER silently overwrite user-customized `.refinery/*.md` files (protected via `.refinery/.manifest.json` hashes) and NEVER change slot/branch topology while `.refinery/state/QUEUE.json` has any active (`IN_PROGRESS`/`PINNED`) lease.
+- **Zero placeholders & strict caps**: NEVER emit `TODO`, `TBD`, `FIXME`, or `<fill-in>`. Generated `.refinery/profile.md` MUST be ≤100 lines and `.refinery/worker-envelope.md` MUST be ≤40 lines.
+- **Zero personal leakage**: NEVER write personal absolute paths, private model slugs, or subscription settings into `.refinery/` (those belong in Layer 3 `~/.config/refinery/roster.json`).
+- **Passive context hygiene**: NEVER dump workflow prose into `AGENTS.md` or `CLAUDE.md`. Offer at most a 2-line optional pointer in `team` mode only if the user explicitly opts in.
+- **Bare repo guard**: If `discover.py` reports a bare repository, STOP unless the user supplies an explicit `--primary <checkout-path>`.
+
+## Phase 1 — Automated Discovery (Read-Only)
+1. Run `discover.py` against the target repository (do not load the script source into context; inspect its compact JSON stdout only):
+   ```bash
+   python3 "<skill-dir>/scripts/discover.py" --repo "<target-repo>" --json
+   ```
+   *(On Windows, use `py -3` if `python3` is unavailable.)*
+2. Inspect the JSON output for:
+   - `git_ok` (must be Git ≥ 2.38), `is_bare`, `primary_checkout`, `default_branch`, `current_branch`, `tracked_refinery_files`, `existing_refinery`.
+   - Detected stack, candidate `fast_cmd` and `gate_cmd` (from `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `Makefile`, CI workflows).
+   - Detected `scanner_collisions` and `has_primary_node_modules` (if present, read [references/scanner-collisions.md](references/scanner-collisions.md) before Q2).
+   - Existing `AGENTS.md` / `CLAUDE.md` and candidate `generated_globs` / `no_fast_path_globs`.
+
+## Phase 2 — Minimal Interview (≤8 Questions, Auto-Skip Proven Facts)
+Read [references/interview-guide.md](references/interview-guide.md) when clarifying defaults or edge cases. Ask **only** the unanswered questions below in one concise batch (≤8 total; skip any already settled by user flags or unambiguous discovery):
+1. **Tracking mode**: `team` (commit `.refinery/` except `state/` & local `worktrees/`) vs `private` (exclude `.refinery/` via `git rev-parse --git-path info/exclude`; refused if `.refinery/` is already tracked).
+2. **Worktree placement** *(ask when `has_primary_node_modules` is true, `scanner_collisions` are unproven, or `mode == private` with colliding tools)*: sibling `../<repo>-refinery-worktrees` + harness extra-dir guidance (recommended for JS/TS with `<primary>/node_modules` or unexcludable scanners) vs nested `.refinery/worktrees`.
+3. **Integration branch**: promote directly onto `<default_branch>` or a dedicated integration branch (e.g., `dev`)?
+4. **Worker slot count**: number of parallel worker slots (`w1..wN`, default `2`, plus `staging`).
+5. **Checks & gate**: confirm or adjust discovered `fast_cmd`, `gate_cmd`, optional `gate_success_regex` (proving tests ran), and timeout.
+6. **Exclusive heavy/bench lock**: none (default) or a named exclusive lock (e.g., `heavy-build`, `gpu-bench`)?
+7. **High-risk & generated surfaces**: confirm `no_fast_path_globs` (e.g., auth, migrations, schemas) and `generated_globs` (lockfiles, codegen regenerated once on `staging`).
+8. **Optional bootstrap hook**: none (default) or relative path under `.refinery/hooks/post_prepare.*` for post-checkout slot setup (venv/env link)?
+
+## Phase 3 — Diff Preview & Verified Render
+1. Assemble the confirmed answers JSON file (in OS temp dir or pipe via `--answers -`) and run **dry-run preview** first:
+   ```bash
+   python3 "<skill-dir>/scripts/render.py" --repo "<target-repo>" --answers "<answers.json>" --dry-run [--update]
+   ```
+2. Show the user the complete unified diff preview — including `.refinery/.gitignore` (`team`) or the exact `info/exclude` managed block (`private`), any preserved customized files (`--update`), and the emitted `plan_hash`.
+3. Wait for explicit user approval. If the user asks to overwrite a customized file during `--update`, re-run `--dry-run --update --replace <filename>` so the approved diff matches byte-for-byte.
+4. On explicit approval, execute apply bound to the previewed `plan_hash`:
+   ```bash
+   python3 "<skill-dir>/scripts/render.py" --repo "<target-repo>" --answers "<answers.json>" --apply --plan-hash "<hash>" [--update] [--replace <file>...]
+   ```
+5. Report created/updated files, any scanner exclusion or harness extra-dir steps needed, and instruct the user to invoke `/refinery` to initialize runtime state/worktrees and run the workflow.

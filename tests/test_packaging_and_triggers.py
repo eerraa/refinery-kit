@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Packaging, agentskills.io compliance, 0-hop T3 inline, standalone isolation, leak, and trigger evals."""
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+def _rmtree_force(path):
+    def _onerr(fn, p, _exc):
+        try:
+            os.chmod(p, stat.S_IWRITE)
+            fn(p)
+        except OSError:
+            pass
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_onerr)
+    else:
+        shutil.rmtree(path, onerror=_onerr)
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SKILLS_DIR = os.path.join(REPO_ROOT, 'skills')
+CORE_FRONTMATTER_KEYS = frozenset(('name', 'description', 'license', 'compatibility', 'metadata', 'allowed-tools'))
+ALLOWLISTED_EXTENSION_KEYS = frozenset(('disable-model-invocation', 'argument-hint'))
+
+STRUCTURAL_LEAK_PATTERNS = (
+    re.compile(r'(?:(?i:\b[A-Za-z]:[\\/]Users[\\/][^\\/\s]+)|/Users/(?!\*)[^/\s]+|/home/(?!\*)[^/\s]+)'),
+)
+
+
+def _iter_json_strings(obj):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from _iter_json_strings(k)
+            yield from _iter_json_strings(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            yield from _iter_json_strings(item)
+
+
+def _find_decoded_json_leaks(content):
+    try:
+        parsed = json.loads(content.lstrip('\ufeff'))
+    except ValueError:
+        return []
+    hits = []
+    for s in _iter_json_strings(parsed):
+        for rx in STRUCTURAL_LEAK_PATTERNS:
+            m = rx.search(s)
+            if m:
+                hits.append(m.group(0))
+    return hits
+
+
+def parse_frontmatter(path):
+    with open(path, encoding='utf-8') as f:
+        text = f.read()
+    m = re.match(r'^---\n(.*?)\n---\n(.*)$', text, re.S)
+    if not m:
+        raise AssertionError(f'Missing YAML frontmatter in {path}')
+    raw_fm, body = m.group(1), m.group(2)
+    fm = {}
+    for line in raw_fm.splitlines():
+        if not line.strip() or line.strip().startswith('#'):
+            continue
+        k, v = line.split(':', 1)
+        fm[k.strip()] = v.strip().strip('"').strip("'")
+    return fm, body, text
+
+
+class TestPackagingAndTriggers(unittest.TestCase):
+    def test_agentskills_frontmatter_core_vs_extensions_and_caps(self):
+        for skill_name in ('refinery-init', 'refinery'):
+            sdir = os.path.join(SKILLS_DIR, skill_name)
+            skill_md = os.path.join(sdir, 'SKILL.md')
+            self.assertTrue(os.path.isfile(skill_md))
+            # Bundled LICENSE for standalone npx skills add
+            self.assertTrue(os.path.isfile(os.path.join(sdir, 'LICENSE')))
+
+            fm, body, full = parse_frontmatter(skill_md)
+            self.assertEqual(fm.get('name'), skill_name)
+            self.assertEqual(fm.get('license'), 'MIT')
+
+            # Validate core vs allowlisted extension keys separately
+            keys = set(fm.keys())
+            extensions_used = keys - CORE_FRONTMATTER_KEYS
+            self.assertEqual(extensions_used, ALLOWLISTED_EXTENSION_KEYS, f'unexpected frontmatter keys in {skill_name}: {extensions_used}')
+            self.assertNotIn('user-invocable', keys)
+            self.assertEqual(fm.get('disable-model-invocation'), 'true')
+
+            # Tier 1 description: 3rd person, concise (<= 60 words / ~80 tokens), explicit invocation guard
+            desc = fm.get('description', '')
+            self.assertLessEqual(len(desc.split()), 60)
+            self.assertIn('Invoke explicitly', desc)
+            self.assertFalse(desc.lower().startswith(('you ', 'i ', 'we ')))
+
+            # Tier 2 body <= 500 lines and starts with NEVER block near top
+            lines = full.splitlines()
+            self.assertLessEqual(len(lines), 500)
+            never_idx = next((i for i, l in enumerate(lines) if '## Hard Invariants (NEVER)' in l), None)
+            self.assertIsNotNone(never_idx, f'Missing NEVER block in {skill_name}')
+            self.assertLess(never_idx, 25)
+
+            # Codex agents/openai.yaml policy without display_name
+            oai_path = os.path.join(sdir, 'agents', 'openai.yaml')
+            self.assertTrue(os.path.isfile(oai_path))
+            with open(oai_path, encoding='utf-8') as f:
+                oai = f.read()
+            self.assertIn('allow_implicit_invocation: false', oai)
+            self.assertNotIn('display_name', oai)
+
+        # Bundled generic sample roster inside refinery/assets/
+        roster_path = os.path.join(SKILLS_DIR, 'refinery', 'assets', 'sample-roster.json')
+        self.assertTrue(os.path.isfile(roster_path))
+        with open(roster_path, encoding='utf-8') as f:
+            roster = json.load(f)
+        self.assertEqual(roster.get('schema_version'), 1)
+
+    def test_t3_zero_hop_inline_invariants_present(self):
+        skill_md = os.path.join(SKILLS_DIR, 'refinery', 'SKILL.md')
+        with open(skill_md, encoding='utf-8') as f:
+            text = f.read()
+        required_snippets = (
+            'orchestrator_capabilities',
+            'T3_ACP_MCP_CALL',
+            'NEVER match `delegate_task` alone',
+            'target.options',
+            'mode: "async"',
+            'isolation: "shared"',
+            'task_cancel(taskId)',
+            't3_thread_read',
+            't3_thread_send',
+            'fresh `delegate_task`',
+            'server restart',
+            'isolation: "worktree"',
+            'Child role guard',
+            'Other / Ambiguous',
+        )
+        for snip in required_snippets:
+            self.assertIn(snip, text, f'Missing 0-hop T3 invariant in refinery/SKILL.md: {snip}')
+
+    def test_standalone_single_skill_copy_isolation(self):
+        """Installing either skill alone via `npx skills add --copy` must run with zero cross-skill imports."""
+        tmp = tempfile.mkdtemp(prefix='refinery-standalone-')
+        self.addCleanup(lambda: _rmtree_force(tmp))
+
+        # 1. Isolated refinery-init copy
+        init_copy = os.path.join(tmp, 'only-init')
+        shutil.copytree(os.path.join(SKILLS_DIR, 'refinery-init'), init_copy)
+        repo = os.path.join(tmp, 'sample-repo')
+        os.makedirs(repo)
+        subprocess.run(['git', '-C', repo, 'init', '-b', 'main'], check=True, capture_output=True)
+        subprocess.run(['git', '-C', repo, 'config', 'user.email', 't@example.com'], check=True, capture_output=True)
+        subprocess.run(['git', '-C', repo, 'config', 'user.name', 'Tester'], check=True, capture_output=True)
+        with open(os.path.join(repo, 'a.py'), 'w', encoding='utf-8') as f:
+            f.write('x = 1\n')
+        subprocess.run(['git', '-C', repo, 'add', '-A'], check=True, capture_output=True)
+        subprocess.run(['git', '-C', repo, 'commit', '-m', 'init'], check=True, capture_output=True)
+
+        r = subprocess.run(
+            [sys.executable, '-B', '-W', 'error', os.path.join(init_copy, 'scripts', 'discover.py'), '--repo', repo, '--json'],
+            capture_output=True, text=True, encoding='utf-8',
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('"git_ok": true', r.stdout)
+
+        # 2. Isolated refinery copy
+        ref_copy = os.path.join(tmp, 'only-refinery')
+        shutil.copytree(os.path.join(SKILLS_DIR, 'refinery'), ref_copy)
+        cp_tmp = os.path.join(tmp, 'cp-state')
+        os.makedirs(cp_tmp)
+        r2 = subprocess.run(
+            [sys.executable, '-B', '-W', 'error', os.path.join(ref_copy, 'scripts', 'cp.py'), cp_tmp, 'init'],
+            capture_output=True, text=True, encoding='utf-8',
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+
+    def test_zero_personal_leakage_and_optional_external_denylist(self):
+        external_tokens = []
+        deny_file = os.environ.get('REFINERY_LEAK_DENYLIST_FILE')
+        if deny_file and os.path.isfile(deny_file):
+            with open(deny_file, encoding='utf-8') as f:
+                external_tokens = [l.strip() for l in f if l.strip() and not l.strip().startswith('#')]
+
+        for root, dirs, files in os.walk(REPO_ROOT):
+            dirs[:] = [d for d in dirs if d not in ('.git', '__pycache__', '.pytest_cache')]
+            for fn in files:
+                fpath = os.path.join(root, fn)
+                rel = os.path.relpath(fpath, REPO_ROOT).replace('\\', '/')
+                if rel == 'tests/test_packaging_and_triggers.py':
+                    continue
+                with open(fpath, encoding='utf-8', errors='replace') as f:
+                    content = f.read()
+                for lineno, line in enumerate(content.splitlines(), 1):
+                    if 'HOME_PATH_RE' in line:
+                        continue
+                    for rx in STRUCTURAL_LEAK_PATTERNS:
+                        m = rx.search(line)
+                        self.assertIsNone(m, f'Structural path leak in {rel}:{lineno}: {m.group(0) if m else ""}')
+                if fn.endswith('.json'):
+                    hits = _find_decoded_json_leaks(content)
+                    self.assertEqual(hits, [], f'Decoded JSON path leak in {rel}: {hits}')
+                for tok in external_tokens:
+                    self.assertNotIn(tok.lower(), content.lower(), f'External denylist token leaked in {rel}')
+
+        # Verify scanner catches BOM JSON escaped newlines, quoted MSVC flags, bold Markdown, and mount paths
+        raw_json = '\ufeff{"gate_cmd":"echo ready\\n/' + 'home/' + 'alice/bin/test"}'
+        self.assertTrue(_find_decoded_json_leaks(raw_json), 'BOM escaped-newline JSON missed')
+        for sample in (
+            'clang -I/' + 'home/' + 'alice',
+            'clang-cl /I/' + 'home/' + 'alice/include /c main.cpp',
+            'clang-cl /I C:\\' + 'Users\\' + 'alice\\include /c main.cpp',
+            'Use **/' + 'home/' + 'alice/sdk** for local builds.',
+            '/mnt/c/' + 'Users/' + 'alice',
+        ):
+            self.assertTrue(any(rx.search(sample) for rx in STRUCTURAL_LEAK_PATTERNS), f'leak scanner missed {sample!r}')
+
+        # Verify release docs present
+        self.assertTrue(os.path.isfile(os.path.join(REPO_ROOT, 'SECURITY.md')))
+        self.assertTrue(os.path.isfile(os.path.join(REPO_ROOT, 'CHANGELOG.md')))
+
+    def test_trigger_baseline_and_five_host_eval_matrix(self):
+        # Verify README documents skills-ref extension behavior and all 5 hosts + wf-1 near-miss baseline
+        with open(os.path.join(REPO_ROOT, 'README.md'), encoding='utf-8') as f:
+            readme = f.read()
+        for required in ('skills-ref', 'T3 Code', 'Paseo', 'Claude Code', 'Codex CLI', 'Antigravity', 'wf-1', 'Manual 5-Host Evaluation Matrix'):
+            self.assertIn(required, readme)
+
+        # Verify worker-envelope template carries Child Role Guard & Step 1 git-write probe
+        with open(os.path.join(SKILLS_DIR, 'refinery-init', 'assets', 'worker-envelope.md.tmpl'), encoding='utf-8') as f:
+            env_tmpl = f.read()
+        self.assertIn('Child role guard', env_tmpl)
+        self.assertIn('Git-write preflight', env_tmpl)
+
+        # Verify all 5 adapter files exist and contain verified host signatures
+        adapters_dir = os.path.join(SKILLS_DIR, 'refinery', 'references', 'adapters')
+        expected_adapter_terms = {
+            't3-code.md': ('orchestrator_capabilities', 'delegate_task', 'task_cancel', 't3_thread_read'),
+            'paseo.md': ('create_agent', 'get_agent_status', 'cancel_agent', 'daemon.mcp.injectIntoAgents', 'notifyOnFinish'),
+            'claude-code.md': ('subagent_type: "Plan"', 'isolation: "worktree"', 'family_independent=false'),
+            'codex-cli.md': ('spawn_agent', 'fork_turns: "none"', '--probe-git-write', 'family_independent=false'),
+            'antigravity.md': ('invoke_subagent', 'Workspace: "inherit"', 'manage_subagents', 'family_independent=false'),
+        }
+        for fn, terms in expected_adapter_terms.items():
+            ap = os.path.join(adapters_dir, fn)
+            self.assertTrue(os.path.isfile(ap), f'missing adapter {fn}')
+            with open(ap, encoding='utf-8') as f:
+                txt = f.read()
+            for term in terms:
+                self.assertIn(term, txt, f'adapter {fn} missing {term!r}')
+
+
+if __name__ == '__main__':
+    unittest.main()

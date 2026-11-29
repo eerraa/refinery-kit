@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "repo_name": ${repo_name_json},
+  "mode": ${mode_json},
+  "default_branch": ${default_branch_json},
+  "integration_branch": ${integration_branch_json},
+  "protected_branches": ${protected_branches_json},
+  "worktrees_dir": ${worktrees_dir_json},
+  "worker_slots": ${worker_slots_json},
+  "staging_slot": "staging",
+  "checks": {
+    "fast_cmd": ${fast_cmd_json},
+    "gate_cmd": ${gate_cmd_json},
+    "gate_script": ${gate_script_json},
+    "gate_success_regex": ${gate_success_regex_json},
+    "gate_timeout_seconds": ${gate_timeout_seconds}
+  },
+  "heavy_lock": ${heavy_lock_json},
+  "no_fast_path_globs": ${no_fast_path_globs_json},
+  "gate_definition_globs": ${gate_definition_globs_json},
+  "generated_globs": ${generated_globs_json},
+  "hooks": {
+    "post_prepare": ${post_prepare_json}
+  },
+  "scanner_excludes_verified": ${scanner_excludes_verified_json}
+}
