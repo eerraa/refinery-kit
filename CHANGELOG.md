@@ -2,6 +2,12 @@
 
 All notable changes to `refinery-kit` are documented in this file.
 
+## [1.2.2] - 2026-11-29
+
+### Fixed
+- **T3 Code `target.options` object schema alignment (`skills/refinery/assets/sample-roster.json`, `refinery/SKILL.md`, `t3-code.md`, `refinery-council/SKILL.md`, `tests/test_packaging_and_triggers.py`)**: Aligned T3 roster `options` and dispatch instructions with the live `delegate_task` input schema (`{"<key>": "<val>"}` / `{}` object instead of `[{"id","value"}]` array), with a fallback note to convert legacy arrays when needed, and pinned dict validation in `test_packaging_and_triggers.py`.
+- **T3 host-policy alignment for absent-roster discovery (`refinery/SKILL.md`, `t3-code.md`)**: Start from the single `orchestrator_capabilities` call and report `omittedModels` counts, running targeted `search` calls only if host policy permits or the user asks to browse omitted models (resolving tension with T3's once-per-thread host instruction). Also quoted `model="<m>"` in `SKILL.md`'s `DISPATCH` example for model IDs containing spaces (e.g., `Vertex AI/gemini-4-neon`).
+
 ## [1.2.1] - 2026-11-29
 
 ### Fixed

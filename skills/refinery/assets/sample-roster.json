@@ -3,18 +3,18 @@
   "comment": "Copy to ~/.config/refinery/roster.json (or set REFINERY_USER_CONFIG) and keep only the harness blocks you use. Arrays are priority order (put your most abundant quota first). Entries are passed verbatim; model family is inferred from each model ID.",
   "harnesses": {
     "t3-code": {
-      "note": "Run orchestrator_capabilities to replace placeholder providerInstanceId, model, and options values with your enabled targets.",
+      "note": "Run orchestrator_capabilities to replace placeholder providerInstanceId, model, and options values with your enabled targets (use {} to clear inherited options).",
       "roles": {
         "workers": [
-          {"providerInstanceId": "provider-a", "model": "gemini-pro", "options": [{"id": "thought_level", "value": "high"}]},
-          {"providerInstanceId": "provider-b", "model": "openai/gpt-pro", "options": [{"id": "reasoningEffort", "value": "high"}]}
+          {"providerInstanceId": "provider-a", "model": "gemini-pro", "options": {"thought_level": "high"}},
+          {"providerInstanceId": "provider-b", "model": "openai/gpt-pro", "options": {"reasoningEffort": "high"}}
         ],
         "reviewers": [
-          {"providerInstanceId": "provider-c", "model": "anthropic/claude-opus", "options": [{"id": "effort", "value": "max"}]},
-          {"providerInstanceId": "provider-b", "model": "openai/gpt-pro", "options": [{"id": "reasoningEffort", "value": "max"}]},
-          {"providerInstanceId": "provider-a", "model": "gemini-pro", "options": [{"id": "thought_level", "value": "xhigh"}]}
+          {"providerInstanceId": "provider-c", "model": "anthropic/claude-opus", "options": {"effort": "max"}},
+          {"providerInstanceId": "provider-b", "model": "openai/gpt-pro", "options": {"reasoningEffort": "max"}},
+          {"providerInstanceId": "provider-a", "model": "gemini-pro", "options": {"thought_level": "xhigh"}}
         ],
-        "research": {"providerInstanceId": "provider-a", "model": "gemini-flash", "options": [{"id": "thought_level", "value": "medium"}]}
+        "research": {"providerInstanceId": "provider-a", "model": "gemini-flash", "options": {"thought_level": "medium"}}
       }
     },
     "paseo": {

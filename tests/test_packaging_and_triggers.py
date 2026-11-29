@@ -156,10 +156,10 @@ class TestPackagingAndTriggers(unittest.TestCase):
         infer_family = rev_mod.infer_family
 
         shapes = {
-            't3-code': ({'providerInstanceId', 'model', 'options'}, 'model'),
-            'paseo': ({'provider', 'settings'}, 'provider'),
+            't3-code': ({'providerInstanceId', 'model', 'options'}, 'model', 'options'),
+            'paseo': ({'provider', 'settings'}, 'provider', 'settings'),
         }
-        for host, (keys, id_key) in shapes.items():
+        for host, (keys, id_key, opt_key) in shapes.items():
             roles = roster['harnesses'][host]['roles']
             self.assertFalse({'worker', 'worker_alt', 'reviewer', 'reviewer_alt'} & set(roles), host)
             workers, reviewers = roles['workers'], roles['reviewers']
@@ -168,6 +168,7 @@ class TestPackagingAndTriggers(unittest.TestCase):
             all_entries = workers + reviewers + [roles[k] for k in ('integrator', 'research') if k in roles]
             for entry in all_entries:
                 self.assertEqual(set(entry.keys()), keys, f'{host}: unexpected entry keys {entry}')
+                self.assertIsInstance(entry[opt_key], dict, f'{host}: {opt_key} must be a dict in {entry}')
                 self.assertNotEqual(infer_family(entry[id_key]), 'unknown', f'{host}: unrecognized model family in {entry}')
             w_fam = infer_family(workers[0][id_key])
             self.assertTrue(
