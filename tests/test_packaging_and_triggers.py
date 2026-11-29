@@ -77,12 +77,25 @@ def parse_frontmatter(path):
 
 class TestPackagingAndTriggers(unittest.TestCase):
     def test_agentskills_frontmatter_core_vs_extensions_and_caps(self):
-        for skill_name in ('refinery-init', 'refinery'):
+        with open(os.path.join(REPO_ROOT, 'LICENSE'), 'rb') as f:
+            root_license = f.read()
+
+        discovered = sorted(
+            d for d in os.listdir(SKILLS_DIR)
+            if os.path.isdir(os.path.join(SKILLS_DIR, d))
+        )
+        self.assertEqual(discovered, ['refinery', 'refinery-council', 'refinery-init'])
+
+        explicit_only_skills = {'refinery-init', 'refinery'}
+        for skill_name in discovered:
             sdir = os.path.join(SKILLS_DIR, skill_name)
             skill_md = os.path.join(sdir, 'SKILL.md')
             self.assertTrue(os.path.isfile(skill_md))
-            # Bundled LICENSE for standalone npx skills add
-            self.assertTrue(os.path.isfile(os.path.join(sdir, 'LICENSE')))
+            # Bundled LICENSE for standalone npx skills add must be byte-identical to root LICENSE
+            lic_path = os.path.join(sdir, 'LICENSE')
+            self.assertTrue(os.path.isfile(lic_path))
+            with open(lic_path, 'rb') as f:
+                self.assertEqual(f.read(), root_license, f'LICENSE byte mismatch in {skill_name}')
 
             fm, body, full = parse_frontmatter(skill_md)
             self.assertEqual(fm.get('name'), skill_name)
@@ -91,14 +104,12 @@ class TestPackagingAndTriggers(unittest.TestCase):
             # Validate core vs allowlisted extension keys separately
             keys = set(fm.keys())
             extensions_used = keys - CORE_FRONTMATTER_KEYS
-            self.assertEqual(extensions_used, ALLOWLISTED_EXTENSION_KEYS, f'unexpected frontmatter keys in {skill_name}: {extensions_used}')
+            self.assertTrue(extensions_used <= ALLOWLISTED_EXTENSION_KEYS, f'unexpected frontmatter keys in {skill_name}: {extensions_used}')
             self.assertNotIn('user-invocable', keys)
-            self.assertEqual(fm.get('disable-model-invocation'), 'true')
 
-            # Tier 1 description: 3rd person, concise (<= 60 words / ~80 tokens), explicit invocation guard
+            # Tier 1 description: 3rd person, concise (<= 60 words / ~80 tokens)
             desc = fm.get('description', '')
             self.assertLessEqual(len(desc.split()), 60)
-            self.assertIn('Invoke explicitly', desc)
             self.assertFalse(desc.lower().startswith(('you ', 'i ', 'we ')))
 
             # Tier 2 body <= 500 lines and starts with NEVER block near top
@@ -113,8 +124,19 @@ class TestPackagingAndTriggers(unittest.TestCase):
             self.assertTrue(os.path.isfile(oai_path))
             with open(oai_path, encoding='utf-8') as f:
                 oai = f.read()
-            self.assertIn('allow_implicit_invocation: false', oai)
             self.assertNotIn('display_name', oai)
+
+            if skill_name in explicit_only_skills:
+                self.assertEqual(extensions_used, ALLOWLISTED_EXTENSION_KEYS)
+                self.assertEqual(fm.get('disable-model-invocation'), 'true')
+                self.assertIn('Invoke explicitly', desc)
+                self.assertIn('allow_implicit_invocation: false', oai)
+            else:
+                # Narrow-implicit council skill: explicit exclusions + positive allow_implicit_invocation
+                self.assertNotIn('disable-model-invocation', keys)
+                self.assertIn('allow_implicit_invocation: true', oai)
+                for exclusion in ('quick opinions', 'read-only reviews', 'agent-sent briefs', '/refinery'):
+                    self.assertIn(exclusion, desc, f'Missing negative boundary {exclusion!r} in {skill_name} description')
 
         # Bundled generic sample roster inside refinery/assets/
         roster_path = os.path.join(SKILLS_DIR, 'refinery', 'assets', 'sample-roster.json')
@@ -122,6 +144,44 @@ class TestPackagingAndTriggers(unittest.TestCase):
         with open(roster_path, encoding='utf-8') as f:
             roster = json.load(f)
         self.assertEqual(roster.get('schema_version'), 1)
+
+    def test_refinery_council_guardrails_and_markdown_only_packaging(self):
+        cdir = os.path.join(SKILLS_DIR, 'refinery-council')
+        # Markdown-only standalone skill: exact 3-file package (no scripts, references, or stray files)
+        rel_files = sorted(
+            os.path.relpath(os.path.join(r, fn), cdir).replace('\\', '/')
+            for r, _, fns in os.walk(cdir)
+            for fn in fns
+        )
+        self.assertEqual(rel_files, ['LICENSE', 'SKILL.md', 'agents/openai.yaml'])
+
+        with open(os.path.join(cdir, 'SKILL.md'), encoding='utf-8') as f:
+            council_md = f.read()
+        for tok in (
+            'Child role guard',
+            'Not inside `/refinery`',
+            'same-family',
+            'orchestrator_capabilities',
+            'providerInstanceId',
+            'settings',
+            'fork_turns: "none"',
+            'subagent_type: "fork"',
+            't3_thread_send',
+            'mode: "async"',
+            'isolation: "shared"',
+            'isolation: "worktree"',
+            'Workspace: "inherit"',
+            'git status --porcelain --untracked-files=all',
+            'git diff HEAD',
+            'You are a read-only, non-delegating participant; do not edit files, spawn subagents, and never load refinery-council.',
+        ):
+            self.assertIn(tok, council_md, f'Missing guardrail token in refinery-council/SKILL.md: {tok!r}')
+
+        # Refinery Hard Invariants (NEVER) block must explicitly forbid invoking refinery-council mid-run
+        with open(os.path.join(SKILLS_DIR, 'refinery', 'SKILL.md'), encoding='utf-8') as f:
+            ref_md = f.read()
+        never_section = ref_md.split('## Hard Invariants (NEVER)', 1)[1].split('## 1.', 1)[0]
+        self.assertIn('refinery-council', never_section)
 
     def test_t3_zero_hop_inline_invariants_present(self):
         skill_md = os.path.join(SKILLS_DIR, 'refinery', 'SKILL.md')
@@ -181,6 +241,14 @@ class TestPackagingAndTriggers(unittest.TestCase):
             capture_output=True, text=True, encoding='utf-8',
         )
         self.assertEqual(r2.returncode, 0, r2.stderr)
+
+        # 3. Isolated refinery-council copy (Markdown-only, self-contained)
+        council_copy = os.path.join(tmp, 'only-council')
+        shutil.copytree(os.path.join(SKILLS_DIR, 'refinery-council'), council_copy)
+        fm, _, _ = parse_frontmatter(os.path.join(council_copy, 'SKILL.md'))
+        self.assertEqual(fm.get('name'), 'refinery-council')
+        self.assertTrue(os.path.isfile(os.path.join(council_copy, 'LICENSE')))
+        self.assertTrue(os.path.isfile(os.path.join(council_copy, 'agents', 'openai.yaml')))
 
     def test_zero_personal_leakage_and_optional_external_denylist(self):
         external_tokens = []

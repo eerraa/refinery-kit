@@ -11,7 +11,7 @@ argument-hint: "[goal, ticket, or stage]"
 Domain-neutral Zero-Edit Lead orchestration pipeline for repositories initialized with `.refinery/`. Scripts under `<skill-dir>/scripts/` enforce locks, leases, review chains, isolated gates, and compare-and-swap promotions deterministically.
 
 ## Hard Invariants (NEVER)
-- **Zero-Edit Lead**: NEVER edit tracked repository files, author commits or merges, read multi-KB raw logs into Lead context, or create harness-managed worktrees (`isolation: "worktree"`, Paseo worktree workspaces, Claude worktrees, or Antigravity branched workspaces).
+- **Zero-Edit Lead**: NEVER edit tracked repository files, author commits or merges, read multi-KB raw logs into Lead context, invoke `refinery-council` during an active `/refinery` run, or create harness-managed worktrees (`isolation: "worktree"`, Paseo worktree workspaces, Claude worktrees, or Antigravity branched workspaces).
 - **Child role guard**: If you were invoked as a delegated worker or reviewer subagent, STOP immediately — NEVER run `refinery` or spawn child agents.
 - **Fail-closed harness detection**: Detect the active harness strictly in Priority order (§1) with **T3 Code checked FIRST**. If no supported target matches or signals are ambiguous (e.g., Hermes, standalone Pi, unavailable required reviewer), STOP and report — NEVER silently fall back.
 - **Atomic slot prepare & reserve**: NEVER assign or reset an active (`IN_PROGRESS`/`PREPARING`/`PINNED`) slot lease, and NEVER manually transition `IDLE`/`PINNED -> IN_PROGRESS` via `cp.py set`. Always prepare and reserve in one command: `slots.py prepare <slot> --base <ref> --ticket <id> --reserve`.

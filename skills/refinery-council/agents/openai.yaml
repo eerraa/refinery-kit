@@ -1,0 +1,4 @@
+interface:
+  short_description: "Run lightweight multi-agent committee debates or post-edit advisor verification directly."
+policy:
+  allow_implicit_invocation: true

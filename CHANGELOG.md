@@ -2,6 +2,19 @@
 
 All notable changes to `refinery-kit` are documented in this file.
 
+## [1.1.0] - 2026-11-29
+
+### Added
+- **Third standalone Markdown-only skill `skills/refinery-council/`**: Lightweight ad-hoc multi-agent protocol for ordinary edits where the Lead writes code directly and uses peers for 1–2 round committee debates or post-edit advisor verification against uncommitted changes (`git status --porcelain --untracked-files=all` + `git diff HEAD`), reading `~/.config/refinery/roster.json` read-only with zero `.refinery/` ceremony or scripts. Uses narrow implicit triggering by default with negative boundaries, a fixed non-delegating participant brief line, and explicit-only opt-out instructions for Claude Code, Codex CLI, and Antigravity.
+- **Cross-skill isolation guard**: Added `refinery-council` prohibition inside `refinery/SKILL.md`'s Zero-Edit Lead NEVER invariant so active `/refinery` runs retain exclusive escalation ownership.
+- **Packaging & guardrail tests**: Extended `tests/test_packaging_and_triggers.py` to auto-discover all skills under `skills/`, verify byte-identical `LICENSE` across root and all 3 skills, verify the exact 3-file standalone Markdown-only package, and pin `refinery-council`'s negative boundaries, full participant brief line, and fresh-context / same-working-tree dispatch tokens.
+
+### Changed
+- **Pre-run dirty gate diagnostics (`skills/refinery/scripts/_gate.py`)**: Include up to 3 sample dirty paths (capped at 400 characters) in the `isolated gate worktree not clean` error message, and note trailing-`/` symlink ignore behavior in `skills/refinery-init/references/interview-guide.md`.
+
+### Fixed
+- **POSIX symlink `.gitignore` in CI (`tests/test_slots.py`)**: Dropped the trailing `/` from `linked_sdk` in `.gitignore` so POSIX Git ignores directory symlinks the same way Windows Git ignores NTFS junctions (verified on Linux; targets macOS CI as well).
+
 ## [1.0.0] - 2026-11-29
 
 Initial public release of `refinery-kit` under the MIT License.

@@ -235,7 +235,8 @@ def run_gate(args):
                 if setup_err is None:
                     pre_dirty = [l for l in run_git(tmp_wt, 'status', '--porcelain', env=gate_env).stdout.splitlines() if l.strip()]
                     if pre_dirty or run_git(tmp_wt, 'rev-parse', 'HEAD', env=gate_env).stdout.strip() != cand_sha:
-                        setup_err = f'isolated gate worktree not clean at {cand_sha[:12]} before run (dirty={len(pre_dirty)})'
+                        sample = f': {", ".join(l.strip() for l in pre_dirty[:3])[:400]}' if pre_dirty else ''
+                        setup_err = f'isolated gate worktree not clean at {cand_sha[:12]} before run (dirty={len(pre_dirty)}{sample})'
                     else:
                         clean_before = True
                         argv = build_script_argv(gs_path, env=gate_env) if gs_path else build_command_argv(gate_cmd, env=gate_env)

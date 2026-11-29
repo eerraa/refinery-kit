@@ -13,7 +13,7 @@ Keep the interview to **one concise message** covering only unresolved decisions
 | 5 | **Fast check & Gate commands** | User explicitly supplied both commands | Use commands discovered from `package.json`/`pyproject.toml`/`Cargo.toml`/`go.mod`/`Makefile`/CI; suggest a `gate_success_regex` (e.g., `passed\|PASS\|ok`) so 0-test exit-0 runs cannot pass silently |
 | 6 | **Exclusive lock** | Small pure-software repo with fast isolated tests (confirm `null` alongside Q5) | `null` (or `"heavy"` for single-GPU, heavy native compiler, or hardware bench) |
 | 7 | **No-fast-path & Generated globs** | User explicitly confirmed globs | Discovered lockfiles/codegen in `generated_globs`; auth/migrations/schemas/CI in `no_fast_path_globs` (runner configs auto-join `gate_definition_globs`) |
-| 8 | **Post-prepare hook** | No setup script or env template discovered | `null` (only configure if fresh worktrees need deterministic bootstrap) |
+| 8 | **Post-prepare hook** | No setup script or env template discovered | `null` (only configure if fresh worktrees need deterministic bootstrap; ignore linked symlinks/junctions in `.gitignore` without a trailing `/`) |
 
 ## Re-Run (`--update`) Rules
 - Inspect existing `.refinery/config.json` and `.refinery/.manifest.json` via `discover.py`.

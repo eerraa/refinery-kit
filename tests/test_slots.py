@@ -433,7 +433,7 @@ class TestSlotsAndPromotion(unittest.TestCase):
         git(repo, 'config', 'user.email', 'test@example.com')
         git(repo, 'config', 'user.name', 'Test User')
         with open(os.path.join(repo, '.gitignore'), 'w', encoding='utf-8') as f:
-            f.write('linked_sdk/\n')
+            f.write('linked_sdk\n')
         with open(os.path.join(repo, 'app.py'), 'w', encoding='utf-8') as f:
             f.write('V = 1\n')
         git(repo, 'add', '-A')
