@@ -58,7 +58,7 @@ Because model quotas and role preferences are personal, `refinery-kit` never har
 | 4 | **Codex CLI** | **Degraded** | Native `spawn_agent` (`fork_turns: "none"` + `.git` write probe) | `family_independent=false` enforced; no Lead fast-path or self-approval |
 | 5 | **Antigravity** | **Degraded** | Native `invoke_subagent` (`Workspace: "inherit"`, strictly outside T3) | `family_independent=false` enforced; no Lead fast-path or self-approval |
 
-Unrecognized or ambiguous hosts fail closed (`STOP`).
+For `/refinery`, unrecognized or ambiguous hosts fail closed (`STOP`); `refinery-council` uses any available fresh-context, same-working-tree delegation tool and stops before editing if none exists.
 
 ## Security, Compatibility & Platform Notes
 

@@ -2,6 +2,16 @@
 
 All notable changes to `refinery-kit` are documented in this file.
 
+## [1.2.1] - 2026-11-29
+
+### Fixed
+- **Model-family inference for multi-family wrappers (`skills/refinery/scripts/_review.py`)**: `infer_family()` now classifies the final `/` model component first with word-boundary token checks (including `gemma`, `devstral`, `codestral`, and strict `o1`/`o3`/`o4` boundaries) and falls back only to the immediately preceding single-vendor namespace, removing the multi-family `antigravity/` wrapper mapping that could misattribute `antigravity/claude-*` as `google` and preventing wrapper names like `ollama/` or `codex/` from overriding the model family. *(Upgrade note: in-flight `APPROVED` reviews whose recomputed family becomes equal or `unknown` may be rejected on promote and require a fresh cross-family re-review.)*
+- **T3 `orchestrator_capabilities` short-list handling (`skills/refinery/SKILL.md`, `t3-code.md`, `refinery-council/SKILL.md`)**: Clarified that omitted catalog models (`omittedModels`) are not unavailable during dispatch (only a `delegate_task` error counts as an outage), and during absent-roster drafting inspect all `canRunChildTask: true` providers (including multi-family wrappers like `pi` and `antigravity`) with bounded per-family `search` calls while flagging `unknown`-family IDs (e.g., Pi `default`) as ineligible.
+- **Other-host & no-delegation-tool fallback (`skills/refinery-council/SKILL.md`, `README.md`)**: Scoped `roster.json` reading to active T3 Code / Paseo hosts, added an explicit rule for non-listed hosts (e.g., Cursor, OpenCode, standalone Pi with a subagent extension) to require fresh-context same-working-tree delegation or `STOP` before editing if no delegation tool exists, and qualified `README.md`'s 5-host `STOP` note to `/refinery`.
+
+### Changed
+- **Regression tests (`tests/test_cp_and_metrics.py`, `tests/test_packaging_and_triggers.py`)**: Added `TestInferFamily` unit coverage plus an end-to-end `cp.py` review-chain check refusing `antigravity/claude-opus-5-5` vs `anthropic/claude-opus-5-5` as same-family (`claude`), and pinned `omittedModels`, `canRunChildTask`, and `no delegation tool` guardrails.
+
 ## [1.2.0] - 2026-11-29
 
 ### Changed

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Unit tests for Refinery v1 enforced control-plane (cp.py, _review.py, run_metrics.py, shared locks)."""
+import importlib.util
 import json
 import os
 import shutil
@@ -366,6 +367,63 @@ class TestEnforcedControlPlane(unittest.TestCase):
             self.assertIn('while slots.py gate is running', r_ud.stderr)
             r_dec = run_tool(CP_PY, self.tmp, 'event', 'DECISION', 'what=allowed during gate')
             self.assertEqual(r_dec.returncode, 0, r_dec.stderr)
+
+    def test_11_wrapper_qualified_same_family_review_rejected_as_not_independent(self):
+        sha1 = 'a' * 40
+        self.assertEqual(run_tool(CP_PY, self.tmp, 'event', 'RUN_START', 'harness=t3-code', 'lead_model=gemini-4-neon', 'goal=g').returncode, 0)
+        self._reserve_slot('w1', 'TW1')
+        self.assertEqual(run_tool(CP_PY, self.tmp, 'event', 'DISPATCH', 'ticket=TW1', 'task_id=ww-1', 'role=implementation', 'model=antigravity/claude-opus-5-5', 'slot=w1').returncode, 0)
+        self.assertEqual(run_tool(CP_PY, self.tmp, 'event', 'RECEIPT', 'ticket=TW1', 'task_id=ww-1', 'status=READY', f'worker_sha={sha1}').returncode, 0)
+        self.assertEqual(run_tool(CP_PY, self.tmp, 'event', 'DISPATCH', 'ticket=TW1', 'task_id=wr-1', 'role=review', 'model=anthropic/claude-opus-5-5', 'slot=w1-readonly', f'review_sha={sha1}').returncode, 0)
+        self.assertEqual(run_tool(CP_PY, self.tmp, 'event', 'RECEIPT', 'ticket=TW1', 'task_id=wr-1', 'status=APPROVED').returncode, 0)
+        r = run_tool(CP_PY, self.tmp, 'event', 'REVIEW', 'ticket=TW1', 'task_id=wr-1', f'candidate_sha={sha1}', 'verdict=APPROVED')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("author='claude'", r.stderr)
+        self.assertIn("reviewer='claude'", r.stderr)
+
+
+class TestInferFamily(unittest.TestCase):
+    def test_wrapper_router_boundary_and_unknown_model_ids(self):
+        spec = importlib.util.spec_from_file_location('_refinery_review_family', os.path.join(REF_SCRIPTS, '_review.py'))
+        review = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(review)
+        cases = {
+            'antigravity/claude-opus-5-5': 'claude',
+            'antigravity/future-unknown': 'unknown',
+            'google/antigravity/future-unknown': 'unknown',
+            'google/octopus-9': 'google',
+            'octopus': 'unknown',
+            'o10': 'unknown',
+            'o3-mini': 'openai',
+            'codex/gemini-4-neon': 'google',
+            'claudeAgent/gpt-6.2-astra': 'openai',
+            'ollama/qwen3-coder:30b': 'qwen',
+            'ollama/mistral-small3.2': 'mistral',
+            'ollama/gemma3:27b': 'google',
+            'ollama/future-unknown': 'unknown',
+            'mistral.rs/qwen3': 'qwen',
+            'openrouter/mistralai/devstral-medium': 'mistral',
+            'openrouter/mistralai/future-9': 'mistral',
+            'AIS/gemini-4-neon': 'google',
+            'AIS/future-9': 'unknown',
+            'Vertex AI/gemini-4-neon': 'google',
+            'Vertex AI/future-9': 'unknown',
+            'pi/anthropic/future-9': 'claude',
+            'pi/anthropic/openai/future-9': 'openai',
+            'pi/default': 'unknown',
+            'default': 'unknown',
+            'claude/future-9': 'claude',
+            'gemini/default': 'google',
+            'google/future-worker-9': 'google',
+            'openai/future-x9': 'openai',
+            'Meta-Llama-3': 'meta',
+            'qwen2.5': 'qwen',
+            'anthropic/': 'unknown',
+            '': 'unknown',
+        }
+        for model, expected in cases.items():
+            with self.subTest(model=model):
+                self.assertEqual(review.infer_family(model), expected)
 
 
 if __name__ == '__main__':

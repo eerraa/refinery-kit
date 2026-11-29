@@ -9,7 +9,8 @@
 
 ## 2. Roster & Options
 - Read the single Layer 3 user roster `~/.config/refinery/roster.json` (`$REFINERY_USER_CONFIG`, see `assets/sample-roster.json`, roster `schema_version: 2`). Follow [SKILL.md §1 rule 2](../../SKILL.md) for `workers`/`reviewers` priority selection, legacy v1 compatibility, and the manual-first absent-roster flow (never auto-pick roles).
-- Call `orchestrator_capabilities` **once** per thread before the first `delegate_task` to confirm `providerInstanceId`, `model`, and exact option keys (`effort`, `reasoningEffort`, `thought_level`, `thinking`, etc.).
+- Call `orchestrator_capabilities` **once** per thread before the first `delegate_task` to confirm `providerInstanceId` and exact option keys (`effort`, `reasoningEffort`, `thought_level`, `thinking`, etc.). Its per-provider `models` are a short list (`omittedModels`): a roster model absent there is not unavailable (any catalog model works) — only a `delegate_task` error counts as an outage.
+- **Roster drafting only** (absent/incomplete roster): inspect every provider with `canRunChildTask: true` (including multi-family wrappers such as `pi` and `antigravity`). If any reports `omittedModels`, run bounded `orchestrator_capabilities(search="<term>")` calls per family term (`claude`, `gpt`, `gemini`, …), merge by `(providerInstanceId, model.id)`, ignore empty `models` on non-matching providers during filtered searches, report any remaining omissions (the user can still name any catalog model), group strictly by model-ID family, and flag `unknown`-family IDs (e.g., Pi `default`) as ineligible.
 - Infer model family strictly from model ID (`cp.py` enforces `author_family != reviewer_family` for `family_independent=true`).
 - Always pass `target.options` as `[{"id": "<key>", "value": "<val>"}]` (never omit; omit `runtimeMode`).
 

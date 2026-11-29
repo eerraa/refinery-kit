@@ -9,28 +9,30 @@ READ_ONLY_ROLES = frozenset(('review', 'research', 'advisor', 'audit'))
 POS_DECISIONS = frozenset(('APPROVE', 'APPROVED', 'ALLOW', 'ALLOWED'))
 CONSENT_SHA_KEYS = ('candidate_sha', 'governance_sha', 'config_sha', 'post_prepare_sha', 'gate_script_sha')
 
-_PROVIDER_PREFIX_FAMILIES = (
-    ('anthropic/', 'claude'),
-    ('claudeagent/', 'claude'),
-    ('openai/', 'openai'),
-    ('codex/', 'openai'),
-    ('google/', 'google'),
-    ('antigravity/', 'google'),
-    ('deepseek/', 'deepseek'),
-    ('xai/', 'xai'),
-    ('meta/', 'meta'),
-    ('mistral/', 'mistral'),
-    ('qwen/', 'qwen'),
-)
+_VENDOR_SEGMENTS = {
+    'anthropic': 'claude',
+    'claude': 'claude',
+    'claudeagent': 'claude',
+    'openai': 'openai',
+    'codex': 'openai',
+    'google': 'google',
+    'gemini': 'google',
+    'deepseek': 'deepseek',
+    'xai': 'xai',
+    'meta': 'meta',
+    'mistral': 'mistral',
+    'mistralai': 'mistral',
+    'qwen': 'qwen',
+}
 _MODEL_TOKEN_FAMILIES = (
-    (re.compile(r'(claude|opus|sonnet|haiku)'), 'claude'),
-    (re.compile(r'(^|[^a-z])(gpt|o1|o3|o4|codex)([^a-z]|$)'), 'openai'),
-    (re.compile(r'(gemini|palm)'), 'google'),
-    (re.compile(r'deepseek'), 'deepseek'),
-    (re.compile(r'grok'), 'xai'),
-    (re.compile(r'llama'), 'meta'),
-    (re.compile(r'mistral|mixtral'), 'mistral'),
-    (re.compile(r'qwen'), 'qwen'),
+    (re.compile(r'(^|[^a-z])(claude|opus|sonnet|haiku)([^a-z]|$)'), 'claude'),
+    (re.compile(r'(^|[^a-z])((gpt|codex)([^a-z]|$)|o[134]([^a-z0-9]|$))'), 'openai'),
+    (re.compile(r'(^|[^a-z])(gemini|gemma|palm)([^a-z]|$)'), 'google'),
+    (re.compile(r'(^|[^a-z])deepseek([^a-z]|$)'), 'deepseek'),
+    (re.compile(r'(^|[^a-z])grok([^a-z]|$)'), 'xai'),
+    (re.compile(r'(^|[^a-z])llama([^a-z]|$)'), 'meta'),
+    (re.compile(r'(^|[^a-z])(mistral|mixtral|devstral|codestral)([^a-z]|$)'), 'mistral'),
+    (re.compile(r'(^|[^a-z])qwen([^a-z]|$)'), 'qwen'),
 )
 
 
@@ -45,16 +47,21 @@ def sha_eq(a, b):
 
 
 def infer_family(model):
-    """Infer provider model family; honors explicit provider prefix even for unknown model IDs."""
+    """Infer model family from the final model component first, then its immediate single-vendor namespace."""
     s = str(model or '').strip().lower()
     if not s:
         return 'unknown'
-    for prefix, fam in _PROVIDER_PREFIX_FAMILIES:
-        if s.startswith(prefix):
-            return fam
+    parts = s.split('/')
+    leaf = parts[-1].strip()
+    if not leaf:
+        return 'unknown'
     for pat, fam in _MODEL_TOKEN_FAMILIES:
-        if pat.search(s):
+        if pat.search(leaf):
             return fam
+    if len(parts) >= 2:
+        vendor = parts[-2].strip()
+        if vendor in _VENDOR_SEGMENTS:
+            return _VENDOR_SEGMENTS[vendor]
     return 'unknown'
 
 

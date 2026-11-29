@@ -205,6 +205,7 @@ class TestPackagingAndTriggers(unittest.TestCase):
             'Workspace: "inherit"',
             'git status --porcelain --untracked-files=all',
             'git diff HEAD',
+            'no delegation tool',
             'You are a read-only, non-delegating participant; do not edit files, spawn subagents, and never load refinery-council.',
         ):
             self.assertIn(tok, council_md, f'Missing guardrail token in refinery-council/SKILL.md: {tok!r}')
@@ -221,6 +222,8 @@ class TestPackagingAndTriggers(unittest.TestCase):
             text = f.read()
         required_snippets = (
             'orchestrator_capabilities',
+            'omittedModels',
+            'canRunChildTask',
             'T3_ACP_MCP_CALL',
             'NEVER match `delegate_task` alone',
             '`workers`',
