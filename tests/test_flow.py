@@ -201,6 +201,7 @@ class TestFlow(unittest.TestCase):
             'missing key': {k: v for k, v in good.items() if k != 'tests'},
             'wrong type': dict(good, scope='app.py'),
             'empty goal': dict(good, goal='   '),
+            'goal type': dict(good, goal=3),
             'empty scope': dict(good, scope=[]),
             'empty glob': dict(good, scope=['app.py', '']),
             'bad by': dict(good, criteria=[{'id': 'R1', 'by': 'vote', 'text': 'x'}]),
@@ -208,6 +209,9 @@ class TestFlow(unittest.TestCase):
             'empty criterion text': dict(good, criteria=[{'id': 'R1', 'by': 'review', 'text': ' '}]),
             'duplicate id': dict(good, criteria=[{'id': 'R1', 'by': 'review', 'text': 'x'}, {'id': 'R1', 'by': 'check', 'text': 'y'}]),
             'no review': dict(good, criteria=[{'id': 'K1', 'by': 'check', 'text': 'x'}]),
+            'finding id': dict(good, criteria=[{'id': 'F1', 'by': 'review', 'text': 'x'}]),
+            'finding id, lower case': dict(good, criteria=[{'id': 'R1', 'by': 'review', 'text': 'x'},
+                                                           {'id': 'f12', 'by': 'check', 'text': 'y'}]),
             'empty criteria': dict(good, criteria=[]),
             'test type': dict(good, tests=[3]),
             'empty test': dict(good, tests=['']),
@@ -319,20 +323,26 @@ class TestFlow(unittest.TestCase):
             self.assertIn(needle, text)
         self.assertEqual(self.next_fields('C1')['state'], 'BUILDING')
 
-        # --task-id names the writer task; the staging slot is not a worker slot; no envelope, no envelope line.
+        # --task-id names the writer task; --base is the base; the staging slot is not a worker slot; no envelope, no envelope line.
         self.plan('C2')
         r = self.flow('start', 'C2', '--slot', 'staging', '--base', 'main', '--model', WRITER)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('staging', r.stderr)
+        r = self.flow('start', 'C2', '--slot', 'w2', '--base', 'main', '--model', WRITER, '--task-id', 'nul.brief')
+        self.assertIn("invalid task id 'nul.brief'", r.stderr)
+        side = git(self.repo, 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'side base')
+        git(self.repo, 'update-ref', 'refs/heads/side', side)
         envelope = os.path.join(self.repo, '.refinery', 'worker-envelope.md')
         os.rename(envelope, envelope + '.away')
         try:
-            r = self.ok(self.flow('start', 'C2', '--slot', 'w2', '--base', 'main', '--model', WRITER, '--task-id', 'C2-writer'))
+            r = self.ok(self.flow('start', 'C2', '--slot', 'w2', '--base', 'side', '--model', WRITER, '--task-id', 'C2-writer'))
         finally:
             os.rename(envelope + '.away', envelope)
-        task2, brief2, _ = r.stdout.splitlines()
+        task2, brief2, spath2 = r.stdout.splitlines()
         self.assertEqual(task2, 'C2-writer')
-        self.assertEqual(self.queue()['slots']['w2']['task_id'], 'C2-writer')
+        self.assertEqual({k: self.queue()['slots']['w2'].get(k) for k in ('task_id', 'base_sha')}, {'task_id': 'C2-writer', 'base_sha': side})
+        self.assertEqual(git(spath2, 'rev-parse', 'HEAD'), side)
+        self.assertIn(f'Base commit: {side}', self.read(brief2))
         self.assertNotIn('Worker envelope', self.read(brief2))
         self.assertIn('Worker envelope', text)
 
@@ -372,10 +382,14 @@ class TestFlow(unittest.TestCase):
         self.assertNotIn('FAIL fast_cmd', r.stdout)
 
         git(self.w1, 'reset', '--hard', self.base)
-        sha = self.commit({'app.py': APP + '\n\ndef sub(a, b):\n    return a + b\n', 'test_app.py': TESTS + SUB_TEST})
+        noisy = 'print("\\n".join("noise %d" % n for n in range(30)))\n'
+        sha = self.commit({'app.py': APP + '\n\ndef sub(a, b):\n    return a + b\n', 'test_app.py': noisy + TESTS + SUB_TEST})
         r = refused(sha, 'FAIL fast_cmd: exit 1', f'log: {log}', 'FAILED (failures=1)')
         self.assertNotIn('FAIL scope', r.stdout)
+        logged = self.read(log).splitlines()
         self.assertIn('test_sub', self.read(log))
+        self.assertGreater(len(logged), 20)
+        self.assertEqual(r.stdout.split(f'log: {log}\n', 1)[1].splitlines(), logged[-20:])
 
         git(self.w1, 'reset', '--hard', self.base)
         touch = '\n    def test_touch(self):\n        with open("app.py", "a", encoding="utf-8") as f:\n            f.write("# touched\\n")\n'
@@ -404,8 +418,14 @@ class TestFlow(unittest.TestCase):
         self.assertEqual(self.next_fields('C1')['state'], 'BUILDING')
 
     def test_submit_records_ready_receipt(self):
-        self.plan(tests=['def test_sub', 'def test_add'])
+        self.plan(tests=['def test_sub', 'def test_env'])
         self.start()
+        first = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST})
+        before = self.snap()
+        r = self.flow('submit', 'C1', '--sha', first)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f'FAIL tests: not found in any file of {first[:12]}: def test_env\n', r.stdout)
+        self.assertEqual(self.snap(), before)
         probe = os.path.join(self.tmp, 'probe.json')
         env_test = ('\n    def test_env(self):\n'
                     '        import json, os\n'
@@ -413,7 +433,7 @@ class TestFlow(unittest.TestCase):
                     '        with open(os.environ["FLOW_PROBE"], "w", encoding="utf-8") as f:\n'
                     '            json.dump(dict({k: os.environ.get(k) for k in keys}, cwd=os.getcwd()), f)\n'
                     '        open("untracked.out", "w").close()\n')
-        sha = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST + env_test})
+        sha = self.commit({'test_app.py': TESTS + SUB_TEST + env_test})
         env = dict(os.environ, FLOW_PROBE=probe, OPENAI_API_KEY='sk-do-not-leak')
         r = self.ok(self.flow('submit', 'C1', '--sha', sha.upper(), env=env))
         self.assertIn('SUBMITTED', r.stdout)
@@ -466,10 +486,17 @@ class TestFlow(unittest.TestCase):
 
         self.ok(self.verdict('C1', sha, [('R1', 'pass', ''), ('R2', 'fail', 'test_app.py:9 has no negative case'),
                                          ('R3', 'uncertain', 'cannot see callers')], rules=['R3=fail:show the callers']))
-        self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER))
+        self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', 'mistral-large'))
         sha2 = self.commit({'test_app.py': TESTS + SUB_TEST + NEG_TEST})
         self.ok(self.flow('submit', 'C1', '--sha', sha2))
         self.ok(run_py(CP_PY, self.sdir, 'event', 'RUN_START', 'harness=t3-code', 'lead_model=gemini-pro', 'goal=full again'))
+        # Every writer of the change counts, not only the latest.
+        before = self.snap()
+        for model in ('openai/gpt-mini', 'devstral-small'):
+            r = self.flow('review', 'C1', '--model', model)
+            self.assertNotEqual(r.returncode, 0, model)
+            self.assertIn("reviewer's family", r.stderr)
+        self.assertEqual(self.snap(), before)
         r = self.ok(self.flow('review', 'C1', '--model', REVIEWER))
         task2, brief2 = r.stdout.splitlines()
         self.assertEqual(task2, 'C1-r2')
@@ -501,6 +528,7 @@ class TestFlow(unittest.TestCase):
             ('uncertain without rule', {}, [], 'needs --rule R3=pass:REASON'),
             ('rule on a pass', {}, rule + ['--rule', 'R1=fail:too thin'], 'not uncertain: R1'),
             ('rule form', {}, ['--rule', 'R3=maybe:x'], 'must be ID=pass:REASON'),
+            ('blank rule reason', {}, ['--rule', 'R3=pass: \t '], 'must be ID=pass:REASON'),
             ('extra key', {'verdict': 'APPROVED'}, rule, 'keys must be exactly'),
             ('notes type', {'notes': 'fine'}, rule, 'notes must be a list'),
         )
@@ -542,7 +570,7 @@ class TestFlow(unittest.TestCase):
                           'verdict_sha256': hashlib.sha256(raw).hexdigest(), 'family_independent': True})
         with open(os.path.join(self.sdir, 'verdicts', 'C1-r2.json'), 'rb') as f:
             self.assertEqual(f.read(), raw)
-        with open(os.path.join(self.sdir, 'verdicts', 'C1-r2.rules.json'), encoding='utf-8') as f:
+        with open(os.path.join(self.sdir, 'rulings', 'C1-r2.json'), encoding='utf-8') as f:
             self.assertEqual(json.load(f), {'R2': {'outcome': 'pass', 'reason': 'the new test covers sub(1, 4)'}})
         info, err = _load('_flow_test_review', '_review.py').resolve_review(rows, 'C1', sha2)
         self.assertIsNone(err)
@@ -564,23 +592,24 @@ class TestFlow(unittest.TestCase):
         self.assertIn('fix runs in slot w1', r.stderr)
         self.assertEqual(self.snap(), before)
 
-        r = self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER))
+        r = self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER, '--task-id', 'C1-fixer'))
         task, brief, spath = r.stdout.splitlines()
-        self.assertEqual(task, 'C1-w2')
+        self.assertEqual(task, 'C1-fixer')
         lease = self.queue()['slots']['w1']
         self.assertEqual({k: lease.get(k) for k in ('status', 'ticket_id', 'task_id', 'base_sha', 'branch')},
-                         {'status': 'IN_PROGRESS', 'ticket_id': 'C1', 'task_id': 'C1-w2', 'base_sha': sha, 'branch': 'slot/w1'})
+                         {'status': 'IN_PROGRESS', 'ticket_id': 'C1', 'task_id': 'C1-fixer', 'base_sha': sha, 'branch': 'slot/w1'})
         self.assertEqual(git(self.w1, 'rev-parse', 'HEAD'), sha)
         self.assertEqual(git(self.w1, 'rev-parse', '--abbrev-ref', 'HEAD'), 'slot/w1')
         d = self.rows()[-1]
-        self.assertEqual((d['event'], d['flow'], d['task_id'], d['role'], d['base_sha']), ('DISPATCH', 'fix', 'C1-w2', 'implementation', sha))
+        self.assertEqual((d['event'], d['flow'], d['task_id'], d['role'], d['base_sha']),
+                         ('DISPATCH', 'fix', 'C1-fixer', 'implementation', sha))
         text = self.read(brief)
         self.assertIn('- R1: sub(a, b) returns a - b. | evidence: app.py:5 ignores b', text)
         self.assertIn('- R3: No other behaviour changes. | evidence: unclear | ruling: needs a test for callers', text)
         self.assertNotIn('- R2:', text)
         self.assertIn(f'Base commit: {sha}', text)
         fields = self.next_fields('C1')
-        self.assertEqual((fields['state'], fields['waits'], fields['builds']), ('FIXING', 'C1-w2', '2'))
+        self.assertEqual((fields['state'], fields['waits'], fields['builds']), ('FIXING', 'C1-fixer', '2'))
 
         sha2 = self.commit({'test_app.py': TESTS + SUB_TEST + NEG_TEST})
         self.ok(self.flow('submit', 'C1', '--sha', sha2))
@@ -601,11 +630,13 @@ class TestFlow(unittest.TestCase):
         sha = self.submitted()
         self.ok(self.flow('review', 'C1', '--model', REVIEWER))
         passes = [{'id': i, 'answer': 'pass', 'evidence': ''} for i in ('R1', 'R2', 'R3')]
+        r2_fails = [passes[0], {'id': 'R2', 'answer': 'fail', 'evidence': 'test_app.py:9 has no negative case'}, passes[2]]
         f1 = {'location': 'app.py:5', 'trigger': 'sub(1, True)', 'consequence': 'returns 0 instead of refusing a bool'}
         f2 = {'location': 'test_app.py:9', 'trigger': 'python -m unittest -v', 'consequence': 'the test name repeats test_add'}
 
         def vfile(answers, findings, review_sha=None):
-            return self.json_file({'review_sha': review_sha or sha, 'answers': answers, 'notes': [], 'findings': findings})
+            obj = {'review_sha': review_sha or sha, 'answers': answers, 'notes': [], 'findings': findings}
+            return self.json_file(None, raw=json.dumps(obj, separators=(',', ':')).encode('utf-8'))
         shape = 'findings must be a list of objects with exactly location, trigger and consequence'
         cases = (
             ('not a list', {'location': 'app.py:5'}, [], shape),
@@ -625,31 +656,33 @@ class TestFlow(unittest.TestCase):
             self.assertEqual(self.snap(), before, label)
         self.assertFalse(os.path.exists(os.path.join(self.sdir, 'verdicts')))
 
-        # Every asked criterion passes, yet the finding that is not dismissed blocks; ids follow file order.
-        r = self.ok(self.flow('verdict', 'C1', '--file', vfile(passes, [f1, f2]), '--dismiss', 'F2:naming only, no wrong result'))
-        self.assertIn('REWORK -> REWORK findings=F1', r.stdout)
+        # A failed criterion and a finding that is not dismissed both block; ids follow file order.
+        r = self.ok(self.flow('verdict', 'C1', '--file', vfile(r2_fails, [f1, f2]), '--dismiss', 'F2:naming only, no wrong result'))
+        self.assertIn('REWORK -> REWORK failed=R2 findings=F1', r.stdout)
         rv = self.rows()[-1]
         self.assertEqual((rv['event'], rv['verdict'], rv['failed'], rv['findings'], rv['dismissed']),
-                         ('REVIEW', 'REWORK', [], ['F1'], ['F2']))
-        stored = os.path.join(self.sdir, 'verdicts', 'C1-r1.findings.json')
+                         ('REVIEW', 'REWORK', ['R2'], ['F1'], ['F2']))
+        stored = os.path.join(self.sdir, 'findings', 'C1-r1.json')
+        c1_findings = {'F1': dict(f1, dismissed=None), 'F2': dict(f2, dismissed='naming only, no wrong result')}
         with open(stored, encoding='utf-8') as f:
-            self.assertEqual(json.load(f), {'F1': dict(f1, dismissed=None), 'F2': dict(f2, dismissed='naming only, no wrong result')})
+            self.assertEqual(json.load(f), c1_findings)
 
         text = self.read(self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER)).stdout.splitlines()[1])
+        self.assertIn('- R2: The new test covers a negative result. | evidence: test_app.py:9 has no negative case', text)
         self.assertIn('- F1: app.py:5 | trigger: sub(1, True) | consequence: returns 0 instead of refusing a bool', text)
         self.assertNotIn('F2', text)
         sha2 = self.commit({'test_app.py': TESTS + SUB_TEST + NEG_TEST})
         self.ok(self.flow('submit', 'C1', '--sha', sha2))
 
-        # The second review asks the blocking finding by its id and reads the difference from the commit the first review read.
+        # The second review asks the failed criterion and the blocking finding, against the commit the first review read.
         text2 = self.read(self.ok(self.flow('review', 'C1', '--model', REVIEWER)).stdout.splitlines()[1])
-        self.assertEqual(self.rows()[-1]['asked'], ['F1'])
+        self.assertEqual(self.rows()[-1]['asked'], ['R2', 'F1'])
         self.assertLessEqual(len(text2.splitlines()), 30)
-        for needle in ('Ids to answer: F1', f'The first review read {sha}', f'diff {sha} {sha2}', stored):
+        for needle in ('Ids to answer: R2, F1', f'The first review read {sha}', f'diff {sha} {sha2}', stored):
             self.assertIn(needle, text2)
-        closed = [{'id': 'F1', 'answer': 'pass', 'evidence': ''}]
+        closed = [{'id': 'R2', 'answer': 'pass', 'evidence': ''}, {'id': 'F1', 'answer': 'pass', 'evidence': ''}]
         before = self.snap()
-        for answers, extra, needle in ((passes, [], "'R1' was not asked"), ([], [], 'asked ids without an answer: F1'),
+        for answers, extra, needle in (([passes[0]] + closed, [], "'R1' was not asked"), ([], [], 'asked ids without an answer: R2, F1'),
                                        (closed, ['--dismiss', 'F1:closed'], 'F1 names no finding of this verdict file')):
             r = self.flow('verdict', 'C1', '--file', vfile(answers, [], sha2), *extra)
             self.assertNotEqual(r.returncode, 0, needle)
@@ -662,17 +695,36 @@ class TestFlow(unittest.TestCase):
         rv = self.rows()[-1]
         self.assertEqual((rv['verdict'], rv['failed'], rv['findings'], rv['dismissed']), ('REWORK', [], ['F3'], []))
 
-        # A dismissed finding does not block.
+        # C2: every criterion passes, yet findings block. Its review task id would have named C1's findings file under a
+        # suffix scheme; 800 compact findings make a stored findings file over 64 KB that fix still reads.
         self.plan('C2')
         self.start('C2', slot='w2')
-        sha3 = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST},
-                           wt=os.path.realpath(os.path.join(self.repo, '.refinery', 'worktrees', 'w2')))
+        w2 = os.path.realpath(os.path.join(self.repo, '.refinery', 'worktrees', 'w2'))
+        sha3 = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST}, wt=w2)
         self.ok(self.flow('submit', 'C2', '--sha', sha3))
+        self.ok(self.flow('review', 'C2', '--model', REVIEWER, '--task-id', 'C1-r1.findings'))
+        path = vfile(passes, [f1] + [{'location': 'x', 'trigger': 'y', 'consequence': 'z'}] * 800, sha3)
+        self.assertLess(os.path.getsize(path), 64 * 1024)
+        r = self.ok(self.flow('verdict', 'C2', '--file', path, '--dismiss', 'F1:a bool is not supported input'))
+        self.assertIn('REWORK -> REWORK findings=F2,F3,', r.stdout)
+        self.assertNotIn('failed=', r.stdout)
+        with open(stored, encoding='utf-8') as f:
+            self.assertEqual(json.load(f), c1_findings)
+        self.assertGreater(os.path.getsize(os.path.join(self.sdir, 'findings', 'C1-r1.findings.json')), 64 * 1024)
+        text3 = self.read(self.ok(self.flow('fix', 'C2', '--slot', 'w2', '--model', WRITER)).stdout.splitlines()[1])
+        self.assertIn('- F801: x | trigger: y | consequence: z', text3)
+        sha4 = self.commit({'test_app.py': TESTS + SUB_TEST + NEG_TEST}, wt=w2)
+        self.ok(self.flow('submit', 'C2', '--sha', sha4))
         self.ok(self.flow('review', 'C2', '--model', REVIEWER))
-        r = self.ok(self.flow('verdict', 'C2', '--file', vfile(passes, [f1], sha3), '--dismiss', 'F1:a bool is not supported input'))
+        asked = [f'F{n}' for n in range(2, 802)]
+        self.assertEqual(self.rows()[-1]['asked'], asked)
+
+        # A dismissed finding does not block.
+        answers = [{'id': i, 'answer': 'pass', 'evidence': ''} for i in asked]
+        r = self.ok(self.flow('verdict', 'C2', '--file', vfile(answers, [f2], sha4), '--dismiss', 'F802:naming only'))
         self.assertIn('APPROVED -> READY', r.stdout)
         rv = self.rows()[-1]
-        self.assertEqual((rv['verdict'], rv['findings'], rv['dismissed']), ('APPROVED', [], ['F1']))
+        self.assertEqual((rv['verdict'], rv['findings'], rv['dismissed']), ('APPROVED', [], ['F802']))
 
     # A7
 
@@ -700,12 +752,29 @@ class TestFlow(unittest.TestCase):
         self.assertEqual(self.next_fields('C2')['state'], 'STOPPED')
         self.assertEqual(self.queue()['slots']['w1']['ticket_id'], 'OTHER')
 
+        # stop in FIXING releases the lease the fix round holds.
+        self.plan('C3')
+        self.start('C3', slot='w2')
+        sha = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST},
+                          wt=os.path.realpath(os.path.join(self.repo, '.refinery', 'worktrees', 'w2')))
+        self.ok(self.flow('submit', 'C3', '--sha', sha))
+        self.ok(self.flow('review', 'C3', '--model', REVIEWER))
+        self.ok(self.verdict('C3', sha, [('R1', 'fail', 'app.py:5 wrong'), ('R2', 'pass', ''), ('R3', 'pass', '')]))
+        self.ok(self.flow('fix', 'C3', '--slot', 'w2', '--model', WRITER))
+        self.assertEqual((self.next_fields('C3')['state'], self.queue()['slots']['w2']['status']), ('FIXING', 'IN_PROGRESS'))
+        self.ok(self.flow('stop', 'C3', '--reason', 'owner withdrew it'))
+        lease = self.queue()['slots']['w2']
+        self.assertEqual((lease['status'], lease.get('ticket_id'), lease.get('task_id')), ('IDLE', None, None))
+        self.assertEqual(self.next_fields('C3')['state'], 'STOPPED')
+
     # A8
 
     def test_next_reports_state_and_minutes(self):
         self.plan('C1')
         sha = self.submitted('C2')
         self.ok(self.flow('review', 'C2', '--model', REVIEWER))
+        fields = self.next_fields('C2')
+        self.assertEqual((fields['state'], fields['next'], fields['waits']), ('REVIEWING', 'verdict', 'C2-r1'))
         self.ok(self.verdict('C2', sha, [('R1', 'fail', 'app.py:5 wrong'), ('R2', 'pass', ''), ('R3', 'pass', '')]))
         self.ok(self.flow('fix', 'C2', '--slot', 'w1', '--model', WRITER))
 
@@ -791,26 +860,26 @@ class TestFlow(unittest.TestCase):
         r = self.flow('plan', self.json_file(self.contract_obj()))
         self.assertIn('refused: C1 is STOPPED; allowed: next', r.stderr)
 
-        # The state is read and the row appended under one hold of the state lock. A correct plan cannot finish while the
-        # lock is held, whatever the runner's speed. The hold is several times a measured lock-free run, so a plan that
-        # skipped the lock would finish inside it on a slow runner too; 20 s stays below the 30 s flow.py waits for it.
+        # The state is read and the row appended under one hold of the state lock (probed for plan and stop). A correct verb
+        # cannot finish while the lock is held, whatever the runner's speed. The hold is several times a measured lock-free
+        # run, so a verb that skipped the lock would finish inside it on a slow runner too; 20 s stays below flow.py's 30 s wait.
         fs = _load('_flow_test_fs', '_fs.py')
-        path = self.json_file(self.contract_obj('C2'))
         t = time.monotonic()
         self.ok(self.flow('next'))
         hold = min(20.0, max(1.5, 4 * (time.monotonic() - t)))
-        before = self.snap()
-        with fs.file_lock(os.path.join(self.sdir, '.cp.lock'), timeout=5):
-            p = subprocess.Popen([sys.executable, '-B', '-W', 'error', FLOW_PY, '--repo', self.repo, 'plan', path],
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8')
-            time.sleep(hold)
-            waiting = p.poll() is None
-            unchanged = self.snap() == before
-        out, err = p.communicate()
-        self.assertTrue(waiting, out + err)
-        self.assertTrue(unchanged)
-        self.assertEqual(p.returncode, 0, out + err)
-        self.assertEqual((self.rows()[-1]['ticket'], self.rows()[-1]['flow']), ('C2', 'plan'))
+        for args in (('plan', self.json_file(self.contract_obj('C2'))), ('stop', 'C2', '--reason', 'probe')):
+            before = self.snap()
+            with fs.file_lock(os.path.join(self.sdir, '.cp.lock'), timeout=5):
+                p = subprocess.Popen([sys.executable, '-B', '-W', 'error', FLOW_PY, '--repo', self.repo, *args],
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8')
+                time.sleep(hold)
+                waiting = p.poll() is None
+                unchanged = self.snap() == before
+            out, err = p.communicate()
+            self.assertTrue(waiting, args[0] + out + err)
+            self.assertTrue(unchanged, args[0])
+            self.assertEqual(p.returncode, 0, out + err)
+            self.assertEqual((self.rows()[-1]['ticket'], self.rows()[-1]['flow']), ('C2', args[0]))
 
     # A10
 

@@ -67,14 +67,14 @@ def _unique_keys(pairs):
     return dict(pairs)
 
 
-def read_json(path):
-    """Return (bytes, value) of a UTF-8 JSON file of at most 64 KB; duplicate keys are refused."""
+def read_json(path, limit=MAX_BYTES):
+    """Return (bytes, value) of a UTF-8 JSON file; duplicate keys are refused. limit=None reads a file flow.py wrote itself."""
     try:
         with open(path, 'rb') as f:
-            raw = f.read(MAX_BYTES + 1)
+            raw = f.read() if limit is None else f.read(limit + 1)
     except OSError as e:
         fail(f'cannot read {path}: {e}')
-    if len(raw) > MAX_BYTES:
+    if limit is not None and len(raw) > limit:
         fail(f'{path} is larger than 64 KB')
     try:
         return raw, json.loads(raw.decode('utf-8-sig'), object_pairs_hook=_unique_keys)
@@ -118,6 +118,8 @@ def check_contract(c, label):
             bad(f'each criterion needs exactly id (an id), by (check or review) and text: {json.dumps(k)[:200]}')
     if len({k['id'] for k in crit}) != len(crit):
         bad('criteria ids must be unique')
+    if any(re.fullmatch(r'[Ff][0-9]+', k['id']) for k in crit):
+        bad('criterion ids made of F (either case) and digits are reserved for findings')
     if all(k['by'] != 'review' for k in crit):
         bad('at least one criterion must be by review')
     return c
@@ -127,9 +129,14 @@ def contract_path(sdir, change):
     return os.path.join(sdir, 'contracts', f'{change}.json')
 
 
+def stored(sdir, kind, task):
+    """One directory per kind of stored file, named by task id, so no two tasks share a path."""
+    return os.path.join(sdir, kind, f'{task}.json')
+
+
 def load_contract(sdir, change, s):
     path = contract_path(sdir, change)
-    raw, c = read_json(path)
+    raw, c = read_json(path, None)
     if sha256_bytes(raw) != (s['plan'] or {}).get('contract_sha256'):
         fail(f'refused: {path} differs from the contract recorded by plan; plan it again')
     return path, check_contract(c, path)
@@ -171,7 +178,8 @@ def expect(rows, change, states):
 
 
 def new_task(rows, task):
-    if not ID_RE.match(task):
+    # A Windows device name (NUL, NUL.x, ...) would make the files of two tasks the same device.
+    if not ID_RE.match(task) or re.fullmatch(r'(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?', task, re.I):
         fail(f'invalid task id {task!r}')
     if any(r.get('event') == 'DISPATCH' and str(r.get('task_id')).lower() == task.lower() for r in rows):
         fail(f'refused: task id {task} is already used; pass another --task-id')
@@ -247,9 +255,9 @@ def writer_brief(primary, cpath, change, task, spath, lease, extra):
 
 def fix_lines(sdir, s, c):
     """Fix brief lines: the last review's failed criteria (evidence, Lead's ruling) and its blocking findings."""
-    vpath = os.path.join(sdir, 'verdicts', s['review']['task_id'])
-    answers = {x['id']: x for x in read_json(f'{vpath}.json')[1]['answers']}
-    rules, found = read_json(f'{vpath}.rules.json')[1], read_json(f'{vpath}.findings.json')[1]
+    task = s['review']['task_id']
+    answers = {x['id']: x for x in read_json(stored(sdir, 'verdicts', task), None)[1]['answers']}
+    rules, found = (read_json(stored(sdir, kind, task), None)[1] for kind in ('rulings', 'findings'))
     texts = {k['id']: k['text'] for k in c['criteria']}
     lines = [f"The base commit is the previous submission {s['sha']}: add commits on top of it.",
              "Fix each failed criterion (with the reviewer's evidence) and each blocking finding:"]
@@ -414,7 +422,7 @@ def cmd_review(a, primary, sdir):
         if not text(a.model) or not asked:
             fail('refused: --model must be non-empty and the review must have criteria to ask')
         prev = s['review']['review_sha'] if s['reviews'] else None
-        fpath = os.path.join(sdir, 'verdicts', f"{s['review']['task_id']}.findings.json") if s['findings'] else None
+        fpath = stored(sdir, 'findings', s['review']['task_id']) if s['findings'] else None
         brief = write_brief(sdir, task, review_brief(primary, cpath, a.change, task, s['sha'], s['first']['base_sha'], prev, asked,
                                                      fpath))
         append_event_unlocked(sdir, 'DISPATCH', [('ticket', a.change), ('task_id', task), ('role', 'review'), ('model', a.model.strip()),
@@ -509,10 +517,9 @@ def cmd_verdict(a, primary, sdir):
         _, err = resolve_review(rows + [dict(rcpt, event='RECEIPT')], a.change, sha, pending_review=dict(rev, event='REVIEW'))
         if err:
             fail(f'refused: {err}')
-        vpath = os.path.join(sdir, 'verdicts', task)
-        write_bytes(f'{vpath}.json', raw)
-        write_json(f'{vpath}.rules.json', {i: {'outcome': o, 'reason': w} for i, (o, w) in rules.items()})
-        write_json(f'{vpath}.findings.json', {i: dict(f, dismissed=dismiss.get(i)) for i, f in zip(ids, found)})
+        write_bytes(stored(sdir, 'verdicts', task), raw)
+        write_json(stored(sdir, 'rulings', task), {i: {'outcome': o, 'reason': w} for i, (o, w) in rules.items()})
+        write_json(stored(sdir, 'findings', task), {i: dict(f, dismissed=dismiss.get(i)) for i, f in zip(ids, found)})
         append_event_unlocked(sdir, 'RECEIPT', rcpt)
         append_event_unlocked(sdir, 'REVIEW', rev)
         state = derive(iter_ledger_unlocked(sdir), a.change)['state']
