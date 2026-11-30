@@ -9,12 +9,14 @@ from _review import (
     FULL_HARNESSES,
     READ_ONLY_ROLES,
     REVIEW_RECEIPT_STATUSES,
+    REWORK_BUDGET,
     VALID_HARNESSES,
     _json_id_eq,
     find_malformed_field,
     infer_family,
     is_full_sha,
     resolve_review,
+    rework_units,
     role_kind,
     sha_eq,
 )
@@ -276,6 +278,11 @@ def append_event_unlocked(state_dir, event, fields, _internal=False):
         eff_slot = str(rec['slot']).strip()
         if role_kind(eff_role) == 'review' and not is_full_sha(rec.get('review_sha')):
             fail('review DISPATCH requires full 40-hex review_sha')
+        units, grants = rework_units(rows, rec['ticket'])
+        budget = REWORK_BUDGET + grants
+        if units >= budget and rework_units(rows + [rec], rec['ticket'])[0] > units:
+            t = rec['ticket']
+            fail(f"DISPATCH refused: ticket {t!r} used {units}/{budget} rework units; cancel any run already launched for the refused DISPATCH, then split the open part off into a new ticket or record the owner's decision (one decision allows one more unit): event USER_DECISION ticket={t} decision=APPROVE action=rework-past-cap what=\"<the owner's words>\"")
         is_ro = role_kind(eff_role) in READ_ONLY_ROLES or is_readonly_slot(eff_slot) or bool(rec.get('read_only'))
         if not is_ro:
             cname, lease, exact = find_lease(q, eff_slot)
