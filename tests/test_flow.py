@@ -339,15 +339,6 @@ class TestFlow(unittest.TestCase):
     # A3
 
     def test_submit_refuses_scope_tests_and_failed_checks(self):
-        # The fast check runs under the gate's timeout: commit a short one to the trusted config first.
-        cfg_path = os.path.join(self.repo, '.refinery', 'config.json')
-        with open(cfg_path, encoding='utf-8') as f:
-            cfg = json.load(f)
-        cfg['checks']['gate_timeout_seconds'] = 4
-        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
-            json.dump(cfg, f, indent=2)
-        git(self.repo, 'commit', '-am', 'chore: short gate timeout')
-        self.base = git(self.repo, 'rev-parse', 'HEAD')
         self.plan()
         self.start()
         log = os.path.join(self.sdir, 'logs', 'C1-w1.log')
@@ -392,12 +383,20 @@ class TestFlow(unittest.TestCase):
         refused(sha, 'FAIL fast_cmd: changed 1 tracked file(s)')
         git(self.w1, 'checkout', '--', 'app.py')
 
+        # The fast check runs under the gate's timeout. Only this case gets a short one, committed to the trusted config, and
+        # its test outlasts it by far, so a slow runner can only reach the timeout sooner.
+        cfg_path = os.path.join(self.repo, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+        cfg['checks']['gate_timeout_seconds'] = 2
+        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(cfg, f, indent=2)
+        git(self.repo, 'commit', '-am', 'chore: short gate timeout')
         git(self.w1, 'reset', '--hard', self.base)
         slow = '\n    def test_slow(self):\n        import time\n        time.sleep(60)\n'
         sha = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST + slow})
-        started = time.monotonic()
         refused(sha, 'FAIL fast_cmd: exit 124; timed out', f'log: {log}')
-        self.assertLess(time.monotonic() - started, 50)
+        self.assertIn('timed_out=True', self.read(log))
 
         self.assertNotIn('RECEIPT', [row['event'] for row in self.rows()])
         lease = self.queue()['slots']['w1']
@@ -461,7 +460,8 @@ class TestFlow(unittest.TestCase):
         text = self.read(brief)
         self.assertLessEqual(len(text.splitlines()), 30)
         for needle in (os.path.join(self.sdir, 'contracts', 'C1.json'), f'Commit to review: {sha}', f'Base: {self.base}',
-                       'Criteria to answer: R1, R2, R3', '"answer": "pass|fail|uncertain"', '"evidence"', '"notes"', 'Read only'):
+                       'Ids to answer: R1, R2, R3', '"answer": "pass|fail|uncertain"', '"evidence"', '"findings"', '"notes"',
+                       'Read only', f'diff {self.base} {sha}'):
             self.assertIn(needle, text)
 
         self.ok(self.verdict('C1', sha, [('R1', 'pass', ''), ('R2', 'fail', 'test_app.py:9 has no negative case'),
@@ -476,8 +476,9 @@ class TestFlow(unittest.TestCase):
         d2 = self.rows()[-1]
         self.assertEqual((d2['review_sha'], d2['asked']), (sha2, ['R2', 'R3']))
         text2 = self.read(brief2)
-        self.assertIn('Criteria to answer: R2, R3', text2)
-        self.assertIn(sha, text2)
+        self.assertLessEqual(len(text2.splitlines()), 30)
+        self.assertIn('Ids to answer: R2, R3', text2)
+        self.assertIn(f'diff {sha} {sha2}', text2)
 
     # A5
 
@@ -594,6 +595,85 @@ class TestFlow(unittest.TestCase):
         self.assertIn('refused: C1 is STOPPED; allowed: next', r.stderr)
         self.assertEqual(self.snap(), before)
 
+    # A4, A5, A6: findings
+
+    def test_findings_block_and_are_asked_again(self):
+        sha = self.submitted()
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+        passes = [{'id': i, 'answer': 'pass', 'evidence': ''} for i in ('R1', 'R2', 'R3')]
+        f1 = {'location': 'app.py:5', 'trigger': 'sub(1, True)', 'consequence': 'returns 0 instead of refusing a bool'}
+        f2 = {'location': 'test_app.py:9', 'trigger': 'python -m unittest -v', 'consequence': 'the test name repeats test_add'}
+
+        def vfile(answers, findings, review_sha=None):
+            return self.json_file({'review_sha': review_sha or sha, 'answers': answers, 'notes': [], 'findings': findings})
+        shape = 'findings must be a list of objects with exactly location, trigger and consequence'
+        cases = (
+            ('not a list', {'location': 'app.py:5'}, [], shape),
+            ('missing key', [{'location': 'app.py:5', 'trigger': 'sub(1, 2)'}], [], shape),
+            ('extra key', [dict(f1, severity='high')], [], shape),
+            ('empty text', [dict(f1, consequence=' ')], [], shape),
+            ('text type', [dict(f1, trigger=3)], [], shape),
+            ('unknown id', [f1, f2], ['--dismiss', 'F3:not a defect'], 'F3 names no finding of this verdict file (its findings: F1, F2)'),
+            ('empty reason', [f1, f2], ['--dismiss', 'F2: '], 'must be Fn:REASON with a non-empty reason'),
+            ('twice', [f1, f2], ['--dismiss', 'F2:naming', '--dismiss', 'F2:again'], 'once per finding'),
+        )
+        before = self.snap()
+        for label, findings, extra, needle in cases:
+            r = self.flow('verdict', 'C1', '--file', vfile(passes, findings), *extra)
+            self.assertNotEqual(r.returncode, 0, label)
+            self.assertIn(needle, r.stderr, label)
+            self.assertEqual(self.snap(), before, label)
+        self.assertFalse(os.path.exists(os.path.join(self.sdir, 'verdicts')))
+
+        # Every asked criterion passes, yet the finding that is not dismissed blocks; ids follow file order.
+        r = self.ok(self.flow('verdict', 'C1', '--file', vfile(passes, [f1, f2]), '--dismiss', 'F2:naming only, no wrong result'))
+        self.assertIn('REWORK -> REWORK findings=F1', r.stdout)
+        rv = self.rows()[-1]
+        self.assertEqual((rv['event'], rv['verdict'], rv['failed'], rv['findings'], rv['dismissed']),
+                         ('REVIEW', 'REWORK', [], ['F1'], ['F2']))
+        stored = os.path.join(self.sdir, 'verdicts', 'C1-r1.findings.json')
+        with open(stored, encoding='utf-8') as f:
+            self.assertEqual(json.load(f), {'F1': dict(f1, dismissed=None), 'F2': dict(f2, dismissed='naming only, no wrong result')})
+
+        text = self.read(self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER)).stdout.splitlines()[1])
+        self.assertIn('- F1: app.py:5 | trigger: sub(1, True) | consequence: returns 0 instead of refusing a bool', text)
+        self.assertNotIn('F2', text)
+        sha2 = self.commit({'test_app.py': TESTS + SUB_TEST + NEG_TEST})
+        self.ok(self.flow('submit', 'C1', '--sha', sha2))
+
+        # The second review asks the blocking finding by its id and reads the difference from the commit the first review read.
+        text2 = self.read(self.ok(self.flow('review', 'C1', '--model', REVIEWER)).stdout.splitlines()[1])
+        self.assertEqual(self.rows()[-1]['asked'], ['F1'])
+        self.assertLessEqual(len(text2.splitlines()), 30)
+        for needle in ('Ids to answer: F1', f'The first review read {sha}', f'diff {sha} {sha2}', stored):
+            self.assertIn(needle, text2)
+        closed = [{'id': 'F1', 'answer': 'pass', 'evidence': ''}]
+        before = self.snap()
+        for answers, extra, needle in ((passes, [], "'R1' was not asked"), ([], [], 'asked ids without an answer: F1'),
+                                       (closed, ['--dismiss', 'F1:closed'], 'F1 names no finding of this verdict file')):
+            r = self.flow('verdict', 'C1', '--file', vfile(answers, [], sha2), *extra)
+            self.assertNotEqual(r.returncode, 0, needle)
+            self.assertIn(needle, r.stderr)
+            self.assertEqual(self.snap(), before)
+
+        # A new finding of the second review is numbered after the first review's and, not dismissed, stops the change.
+        r = self.ok(self.flow('verdict', 'C1', '--file', vfile(closed, [f2], sha2)))
+        self.assertIn('REWORK -> STOPPED findings=F3', r.stdout)
+        rv = self.rows()[-1]
+        self.assertEqual((rv['verdict'], rv['failed'], rv['findings'], rv['dismissed']), ('REWORK', [], ['F3'], []))
+
+        # A dismissed finding does not block.
+        self.plan('C2')
+        self.start('C2', slot='w2')
+        sha3 = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST},
+                           wt=os.path.realpath(os.path.join(self.repo, '.refinery', 'worktrees', 'w2')))
+        self.ok(self.flow('submit', 'C2', '--sha', sha3))
+        self.ok(self.flow('review', 'C2', '--model', REVIEWER))
+        r = self.ok(self.flow('verdict', 'C2', '--file', vfile(passes, [f1], sha3), '--dismiss', 'F1:a bool is not supported input'))
+        self.assertIn('APPROVED -> READY', r.stdout)
+        rv = self.rows()[-1]
+        self.assertEqual((rv['verdict'], rv['findings'], rv['dismissed']), ('APPROVED', [], ['F1']))
+
     # A7
 
     def test_stop_releases_lease(self):
@@ -638,9 +718,8 @@ class TestFlow(unittest.TestCase):
                     row['ts'] = ts
             with open(path, 'w', encoding='utf-8', newline='\n') as f:
                 f.writelines(json.dumps(row, ensure_ascii=False) + '\n' for row in rows)
-        age('C1', 'plan', 40)
-        age('C2', 'start', 95)
-        age('C2', 'fix', 20)
+            return datetime.datetime.fromisoformat(ts)
+        planned, started, fixed = age('C1', 'plan', 40), age('C2', 'start', 95), age('C2', 'fix', 20)
 
         def files():
             out = {}
@@ -649,24 +728,31 @@ class TestFlow(unittest.TestCase):
                     with open(os.path.join(root, name), 'rb') as f:
                         out[os.path.join(root, name)] = f.read()
             return out
-        before = files()
-        r = self.ok(self.flow('next'))
-        lines = r.stdout.splitlines()
-        self.assertEqual([ln.split()[0] for ln in lines], ['C1', 'C2'])
-        parsed = [dict(kv.split('=', 1) for kv in ln.split()[1:]) for ln in lines]
 
-        def minutes(v):
-            return int(v[:-1])
-        c1, c2 = parsed
+        def run_next(*args):
+            # next reads the clock between t0 and t1; minutes are checked against both, so runner speed cannot flip them.
+            t0 = datetime.datetime.now().astimezone()
+            lines = self.ok(self.flow('next', *args)).stdout.splitlines()
+            t1 = datetime.datetime.now().astimezone()
+
+            def within(v, since, least):
+                lo, hi = (int((t - since).total_seconds() // 60) for t in (t0, t1))
+                self.assertTrue(least <= lo <= int(v[:-1]) <= hi, (v, lo, hi))
+            return [ln.split()[0] for ln in lines], [dict(kv.split('=', 1) for kv in ln.split()[1:]) for ln in lines], within
+        before = files()
+        names, (c1, c2), within = run_next()
+        self.assertEqual(names, ['C1', 'C2'])
         self.assertEqual({k: c1[k] for k in ('state', 'next', 'waits', 'since_start', 'builds', 'reviews')},
                          {'state': 'PLANNED', 'next': 'start', 'waits': '-', 'since_start': '-', 'builds': '0', 'reviews': '0'})
-        self.assertIn(minutes(c1['in_state']), (40, 41))
-        self.assertEqual({k: c2[k] for k in ('state', 'next', 'waits', 'builds', 'reviews')},
-                         {'state': 'FIXING', 'next': 'submit', 'waits': 'C2-w2', 'builds': '2', 'reviews': '1'})
-        self.assertIn(minutes(c2['in_state']), (20, 21))
-        self.assertIn(minutes(c2['since_start']), (95, 96))
-        r = self.ok(self.flow('next', 'C2'))
-        self.assertEqual(r.stdout.splitlines(), [lines[1]])
+        within(c1['in_state'], planned, 40)
+        fixing = {'state': 'FIXING', 'next': 'submit', 'waits': 'C2-w2', 'builds': '2', 'reviews': '1'}
+        self.assertEqual({k: c2[k] for k in fixing}, fixing)
+        within(c2['in_state'], fixed, 20)
+        within(c2['since_start'], started, 95)
+        names, (c2b,), within = run_next('C2')
+        self.assertEqual((names, {k: c2b[k] for k in fixing}), (['C2'], fixing))
+        within(c2b['in_state'], fixed, 20)
+        within(c2b['since_start'], started, 95)
         self.assertEqual(files(), before)
 
     # A9
@@ -705,17 +791,22 @@ class TestFlow(unittest.TestCase):
         r = self.flow('plan', self.json_file(self.contract_obj()))
         self.assertIn('refused: C1 is STOPPED; allowed: next', r.stderr)
 
-        # The state is read and the row appended under one hold of the state lock.
+        # The state is read and the row appended under one hold of the state lock. A correct plan cannot finish while the
+        # lock is held, whatever the runner's speed. The hold is several times a measured lock-free run, so a plan that
+        # skipped the lock would finish inside it on a slow runner too; 20 s stays below the 30 s flow.py waits for it.
         fs = _load('_flow_test_fs', '_fs.py')
         path = self.json_file(self.contract_obj('C2'))
+        t = time.monotonic()
+        self.ok(self.flow('next'))
+        hold = min(20.0, max(1.5, 4 * (time.monotonic() - t)))
         before = self.snap()
         with fs.file_lock(os.path.join(self.sdir, '.cp.lock'), timeout=5):
             p = subprocess.Popen([sys.executable, '-B', '-W', 'error', FLOW_PY, '--repo', self.repo, 'plan', path],
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8')
-            time.sleep(1.5)
+            time.sleep(hold)
             waiting = p.poll() is None
             unchanged = self.snap() == before
-        out, err = p.communicate(timeout=60)
+        out, err = p.communicate()
         self.assertTrue(waiting, out + err)
         self.assertTrue(unchanged)
         self.assertEqual(p.returncode, 0, out + err)

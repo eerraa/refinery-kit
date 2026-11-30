@@ -5,7 +5,7 @@
   flow.py [--repo R] [--primary P] start CHANGE --slot S --base REF --model M [--task-id T]
   flow.py [--repo R] [--primary P] submit CHANGE --sha SHA
   flow.py [--repo R] [--primary P] review CHANGE --model M [--task-id T]
-  flow.py [--repo R] [--primary P] verdict CHANGE --file F [--rule ID=pass:REASON | --rule ID=fail:REASON ...]
+  flow.py [--repo R] [--primary P] verdict CHANGE --file F [--rule ID=pass:REASON | --rule ID=fail:REASON ...] [--dismiss Fn:REASON ...]
   flow.py [--repo R] [--primary P] fix CHANGE --slot S --model M [--task-id T]
   flow.py [--repo R] [--primary P] stop CHANGE --reason TEXT
   flow.py [--repo R] [--primary P] next [CHANGE]
@@ -137,7 +137,8 @@ def load_contract(sdir, change, s):
 
 def derive(rows, change):
     """Fold the change's rows written by flow.py into its state; rows without a `flow` field never move it."""
-    s = dict(state=None, since=None, plan=None, first=None, writer=None, review=None, sha=None, failed=[], builds=0, reviews=0)
+    s = dict(state=None, since=None, plan=None, first=None, writer=None, review=None, sha=None, failed=[], findings=[], found=0,
+             builds=0, reviews=0)
     for r in rows:
         if r.get('ticket') != change or not isinstance(r.get('flow'), str):
             continue
@@ -152,7 +153,8 @@ def derive(rows, change):
         elif (ev, verb, st) == ('DISPATCH', 'review', 'SUBMITTED'):
             s['review'], s['reviews'], new = r, s['reviews'] + 1, 'REVIEWING'
         elif (ev, verb, st) == ('REVIEW', 'verdict', 'REVIEWING') and r.get('task_id') == s['review'].get('task_id'):
-            s['failed'] = list(r.get('failed') or [])
+            s['failed'], s['findings'] = list(r.get('failed') or []), list(r.get('findings') or [])
+            s['found'] += len(s['findings']) + len(r.get('dismissed') or [])  # F ids stay unique within the change
             new = 'READY' if r.get('verdict') == 'APPROVED' else 'REWORK' if s['reviews'] == 1 else 'STOPPED'
         elif (ev, verb) == ('BLOCKED', 'stop') and st in LIVE:
             new = 'STOPPED'
@@ -244,16 +246,19 @@ def writer_brief(primary, cpath, change, task, spath, lease, extra):
 
 
 def fix_lines(sdir, s, c):
-    """Fix brief lines: each failed criterion of the last review with the reviewer's evidence and the Lead's ruling."""
-    task = s['review']['task_id']
-    answers = {x['id']: x for x in read_json(os.path.join(sdir, 'verdicts', f'{task}.json'))[1]['answers']}
-    rules = read_json(os.path.join(sdir, 'verdicts', f'{task}.rules.json'))[1]
+    """Fix brief lines: the last review's failed criteria (evidence, Lead's ruling) and its blocking findings."""
+    vpath = os.path.join(sdir, 'verdicts', s['review']['task_id'])
+    answers = {x['id']: x for x in read_json(f'{vpath}.json')[1]['answers']}
+    rules, found = read_json(f'{vpath}.rules.json')[1], read_json(f'{vpath}.findings.json')[1]
     texts = {k['id']: k['text'] for k in c['criteria']}
     lines = [f"The base commit is the previous submission {s['sha']}: add commits on top of it.",
-             "Failed criteria with the reviewer's evidence:"]
+             "Fix each failed criterion (with the reviewer's evidence) and each blocking finding:"]
     for i in s['failed']:
         ruling = f" | ruling: {flat(rules[i]['reason'])}" if i in rules else ''
         lines.append(f"- {i}: {flat(texts.get(i, ''))} | evidence: {flat(answers[i]['evidence'])}{ruling}")
+    for i in s['findings']:
+        lines.append(f"- {i}: {flat(found[i]['location'])} | trigger: {flat(found[i]['trigger'])} | "
+                     f"consequence: {flat(found[i]['consequence'])}")
     return lines
 
 
@@ -371,22 +376,25 @@ def cmd_submit(a, primary, sdir):
     return 0
 
 
-def review_brief(primary, cpath, change, task, sha, base, prev, asked):
+def review_brief(primary, cpath, change, task, sha, base, prev, asked, fpath):
     return [f'# Review brief: change {change}, task {task}',
             f'Contract (goal, scope, criteria): {cpath}',
             f'Repository: {primary}',
             f'Commit to review: {sha}',
             f'Base: {base}',
-            *([f'Previous submission (the first review failed it): {prev}'] if prev else []),
-            f"Criteria to answer: {', '.join(asked)}",
+            *([f'The first review read {prev} and failed it: review the difference between the two commits.'] if prev else []),
+            f"Ids to answer: {', '.join(asked)}",
+            *([f'F ids are blocking findings of the first review; pass means closed: {fpath}'] if fpath else []),
             'Read only: do not edit, create or delete files, commit, switch branches or start other agents.',
-            f'Read the change with: git -C "{primary}" diff {base} {sha}',
-            'Answer each listed criterion exactly once with pass, fail or uncertain; a fail or uncertain needs',
+            f'Read the change with: git -C "{primary}" diff {prev or base} {sha}',
+            'Answer each listed id exactly once with pass, fail or uncertain; a fail or uncertain needs',
             'evidence (file:line and why). Ids that are not listed are refused; the Lead rules on each uncertain.',
-            'Put any other finding in notes: notes never change the verdict.',
-            'Return only this JSON object (UTF-8, at most 64 KB):',
-            f'{{"review_sha": "{sha}", "answers": [{{"id": "<criterion id>", "answer": "pass|fail|uncertain",',
-            '  "evidence": "<text>"}], "notes": ["<text>"]}']
+            'Report a concrete defect outside the listed ids as a finding with location, trigger and consequence;',
+            'each finding blocks unless the Lead dismisses it. Put anything else in notes: notes never change the verdict.',
+            'Return only this JSON object (UTF-8, at most 64 KB; findings may be empty):',
+            f'{{"review_sha": "{sha}", "answers": [{{"id": "<listed id>", "answer": "pass|fail|uncertain",',
+            '  "evidence": "<text>"}], "findings": [{"location": "<file:line>", "trigger": "<input or steps>",',
+            '  "consequence": "<what goes wrong>"}], "notes": ["<text>"]}']
 
 
 def cmd_review(a, primary, sdir):
@@ -402,11 +410,13 @@ def cmd_review(a, primary, sdir):
         if full and (fam == 'unknown' or fam in writers):
             fail(f"refused: on a Full host the reviewer's family ({fam}) must be known and differ from every writer's "
                  f"({', '.join(sorted(writers))})")
-        asked = list(s['failed']) if s['reviews'] else [k['id'] for k in c['criteria'] if k['by'] == 'review']
+        asked = s['failed'] + s['findings'] if s['reviews'] else [k['id'] for k in c['criteria'] if k['by'] == 'review']
         if not text(a.model) or not asked:
             fail('refused: --model must be non-empty and the review must have criteria to ask')
         prev = s['review']['review_sha'] if s['reviews'] else None
-        brief = write_brief(sdir, task, review_brief(primary, cpath, a.change, task, s['sha'], s['first']['base_sha'], prev, asked))
+        fpath = os.path.join(sdir, 'verdicts', f"{s['review']['task_id']}.findings.json") if s['findings'] else None
+        brief = write_brief(sdir, task, review_brief(primary, cpath, a.change, task, s['sha'], s['first']['base_sha'], prev, asked,
+                                                     fpath))
         append_event_unlocked(sdir, 'DISPATCH', [('ticket', a.change), ('task_id', task), ('role', 'review'), ('model', a.model.strip()),
                                                  ('slot', f"{s['first']['slot']}-readonly"), ('review_sha', s['sha']),
                                                  ('read_only', True), ('flow', 'review'), ('asked', asked)])
@@ -424,16 +434,32 @@ def parse_rules(items):
     return rules
 
 
+def parse_dismiss(items, ids):
+    out = {}
+    for item in items:
+        m = re.fullmatch(r'(F[1-9][0-9]*):(.*\S.*)', item, re.S)
+        if not m or m.group(1) in out:
+            fail(f'--dismiss {item!r} must be Fn:REASON with a non-empty reason, once per finding')
+        if m.group(1) not in ids:
+            fail(f"--dismiss {m.group(1)} names no finding of this verdict file (its findings: {', '.join(ids) or 'none'})")
+        out[m.group(1)] = m.group(2).strip()
+    return out
+
+
 def check_verdict(v, rules, asked, sha, label):
-    """Return the asked ids that are not pass after the Lead's rulings; refuse a verdict file outside the form."""
+    """Return (asked ids that are not pass after the Lead's rulings, findings); refuse a verdict file outside the form."""
     def bad(msg):
         fail(f'refused verdict {label}: {msg}')
-    if not isinstance(v, dict) or sorted(v) != ['answers', 'notes', 'review_sha']:
-        bad('keys must be exactly review_sha, answers, notes')
+    if not isinstance(v, dict) or not {'answers', 'notes', 'review_sha'} <= set(v) <= {'answers', 'findings', 'notes', 'review_sha'}:
+        bad('keys must be exactly review_sha, answers, notes and optionally findings')
     if not sha_eq(v['review_sha'], sha):
         bad(f'review_sha must be the submitted commit {sha}')
     if not isinstance(v['notes'], list) or not all(isinstance(n, str) for n in v['notes']):
         bad('notes must be a list of text')
+    found = v.get('findings', [])
+    if not isinstance(found, list) or not all(isinstance(f, dict) and sorted(f) == ['consequence', 'location', 'trigger']
+                                              and all(text(x) for x in f.values()) for f in found):
+        bad('findings must be a list of objects with exactly location, trigger and consequence, each non-empty text')
     if not isinstance(v['answers'], list):
         bad('answers must be a list')
     got = {}
@@ -458,7 +484,7 @@ def check_verdict(v, rules, asked, sha, label):
     wrong = [i for i in rules if got.get(i) != 'uncertain']
     if wrong:
         bad(f"--rule names an answer that is not uncertain: {', '.join(wrong)}")
-    return [i for i in asked if (rules[i][0] if got[i] == 'uncertain' else got[i]) != 'pass']
+    return [i for i in asked if (rules[i][0] if got[i] == 'uncertain' else got[i]) != 'pass'], found
 
 
 def cmd_verdict(a, primary, sdir):
@@ -471,20 +497,27 @@ def cmd_verdict(a, primary, sdir):
         if not sha_eq(d.get('review_sha'), sha) or not d.get('asked'):
             fail(f'refused: review {task} does not ask criteria about the submitted commit {sha}')
         raw, v = read_json(a.file)
-        failed = check_verdict(v, rules, list(d.get('asked') or []), sha, a.file)
-        verdict = 'REWORK' if failed else 'APPROVED'
+        failed, found = check_verdict(v, rules, list(d.get('asked') or []), sha, a.file)
+        ids = [f"F{s['found'] + n}" for n in range(1, len(found) + 1)]
+        dismiss = parse_dismiss(a.dismiss, ids)
+        blocking = [i for i in ids if i not in dismiss]
+        verdict = 'REWORK' if failed or blocking else 'APPROVED'
         rcpt = [('ticket', a.change), ('task_id', task), ('status', verdict), ('review_sha', sha), ('flow', 'verdict')]
         rev = [('ticket', a.change), ('task_id', task), ('candidate_sha', sha), ('verdict', verdict), ('flow', 'verdict'),
-               ('failed', failed), ('verdict_sha256', sha256_bytes(raw))]
+               ('failed', failed), ('findings', blocking), ('dismissed', [i for i in ids if i in dismiss]),
+               ('verdict_sha256', sha256_bytes(raw))]
         _, err = resolve_review(rows + [dict(rcpt, event='RECEIPT')], a.change, sha, pending_review=dict(rev, event='REVIEW'))
         if err:
             fail(f'refused: {err}')
-        write_bytes(os.path.join(sdir, 'verdicts', f'{task}.json'), raw)
-        write_json(os.path.join(sdir, 'verdicts', f'{task}.rules.json'), {i: {'outcome': o, 'reason': w} for i, (o, w) in rules.items()})
+        vpath = os.path.join(sdir, 'verdicts', task)
+        write_bytes(f'{vpath}.json', raw)
+        write_json(f'{vpath}.rules.json', {i: {'outcome': o, 'reason': w} for i, (o, w) in rules.items()})
+        write_json(f'{vpath}.findings.json', {i: dict(f, dismissed=dismiss.get(i)) for i, f in zip(ids, found)})
         append_event_unlocked(sdir, 'RECEIPT', rcpt)
         append_event_unlocked(sdir, 'REVIEW', rev)
         state = derive(iter_ledger_unlocked(sdir), a.change)['state']
-    print(f'[verdict] {a.change} {verdict} -> {state}' + (f" failed={','.join(failed)}" if failed else ''))
+    print(f'[verdict] {a.change} {verdict} -> {state}' + (f" failed={','.join(failed)}" if failed else '')
+          + (f" findings={','.join(blocking)}" if blocking else ''))
     return 0
 
 
@@ -551,6 +584,7 @@ def main(argv=None):
             sp.add_argument('--task-id', default=None)
         if verb == 'verdict':
             sp.add_argument('--rule', action='append', default=[])
+            sp.add_argument('--dismiss', action='append', default=[])
     sub.add_parser('next').add_argument('change', nargs='?')
     a = p.parse_args(argv)
     if a.verb != 'plan' and a.change is not None and not ID_RE.match(a.change):
