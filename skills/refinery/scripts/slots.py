@@ -309,7 +309,8 @@ def cmd_prepare(args):
     return 0
 
 
-def cmd_receipt(args):
+def cmd_receipt(args, record=None, tracked_only=False):
+    # flow.py: `record` replaces the RECEIPT append inside the same lock hold; `tracked_only` ignores untracked slot files.
     primary = resolve_repo_context(args.repo, args.primary)['primary']
     cfg, cfg_sha, gov_ref = load_trusted_governance(primary, allow_uncommitted_team=False)
     sdir = state_dir_of(primary)
@@ -353,7 +354,8 @@ def cmd_receipt(args):
         cur_ref = p.stdout.strip() if (p := run_git(spath, 'symbolic-ref', '--quiet', 'HEAD', check=False)).returncode == 0 else ''
         chk('branch', cur_ref == f'refs/heads/{branch}', f'detached HEAD (expected {branch!r})' if not cur_ref else f'on {cur_ref.removeprefix("refs/heads/")!r}, expected {branch!r}')
         for label, path in (('slot clean', spath), ('primary clean', primary)):
-            dirty = [l for l in run_git(path, 'status', '--porcelain').stdout.splitlines() if l.strip()]
+            only = ('--untracked-files=no',) if tracked_only and path == spath else ()
+            dirty = [l for l in run_git(path, 'status', '--porcelain', *only).stdout.splitlines() if l.strip()]
             chk(label, not dirty, f'{len(dirty)} dirty entries')
         changed = []
         if head_ok:
@@ -366,6 +368,8 @@ def cmd_receipt(args):
             chk('generated', has_base and not hits, f'base {base_norm[:12]} missing' if not has_base else f'matches generated_globs: {", ".join(hits[:5])}')
         if failed:
             return refuse()
+        if record is not None:
+            return record(rows, tid, base_norm, wsha)
         append_event_unlocked(sdir, 'RECEIPT', [('ticket', tid), ('task_id', args.task_id), ('status', 'READY'), ('worker_sha', wsha), ('base_sha', base_norm)])
 
     commits = int(run_git(primary, 'rev-list', '--count', f'{base_norm}..{wsha}').stdout.strip())
