@@ -985,6 +985,42 @@ class TestSlotsAndPromotion(unittest.TestCase):
         self.assertEqual(len(res['warnings']), 1, res['warnings'])
         self.assertIn('unreadable', res['warnings'][0])
 
+    def test_check_strict_warns_on_deeply_nested_task_id_without_traceback(self):
+        repo = make_team_repo(self.tmp, name='chkdeep', integration_branch='dev')
+        sdir = self._bootstrap_and_start(repo, harness='t3-code', lead_model='claude-opus')
+        base = git(repo, 'rev-parse', 'refs/heads/dev')
+
+        self.assertEqual(run_py(CP_PY, sdir, 'add', 'T_DEEP', f'base_sha={base}').returncode, 0)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'T_DEEP', '--reserve').returncode, 0)
+        w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
+        with open(os.path.join(w1, 'deep.py'), 'w', encoding='utf-8') as f:
+            f.write('DEEP = 1\n')
+        git(w1, 'add', 'deep.py')
+        git(w1, 'commit', '-m', 'feat: deep task id')
+        sha_deep = git(w1, 'rev-parse', 'HEAD')
+        self.assertEqual(run_py(CP_PY, sdir, 'set', 'slot:w1', 'status=IDLE').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'set', 'T_DEEP', 'status=APPROVED', f'approved_sha={sha_deep}').returncode, 0)
+
+        deep_tid = json.loads('[' * 600 + '1' + ']' * 600)
+        ledger_path = os.path.join(sdir, 'MERGE_LEDGER.jsonl')
+        with open(ledger_path, 'a', encoding='utf-8', newline='\n') as f:
+            for row in (
+                {'event': 'DISPATCH', 'ticket': 'T_DEEP', 'task_id': deep_tid, 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
+                {'event': 'RECEIPT', 'ticket': 'T_DEEP', 'task_id': deep_tid, 'status': 'READY', 'worker_sha': sha_deep},
+                {'event': 'REVIEW', 'ticket': 'T_DEEP', 'candidate_sha': sha_deep, 'verdict': 'APPROVED', 'lead_fast_path': True},
+            ):
+                f.write(json.dumps(row) + '\n')
+
+        r = run_py(CHECK_PY, '--repo', repo, '--strict', '--json')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stderr, '')
+        data = json.loads(r.stdout)
+        self.assertTrue(data['ok'], data)
+        self.assertEqual(data['errors'], [])
+        self.assertEqual(len(data['warnings']), 1, data['warnings'])
+        self.assertIn('T_DEEP', data['warnings'][0])
+        self.assertIn(sha_deep[:12], data['warnings'][0])
+
 
 if __name__ == '__main__':
     unittest.main()

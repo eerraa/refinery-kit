@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REF_SCRIPTS = os.path.join(REPO_ROOT, 'skills', 'refinery', 'scripts')
@@ -911,35 +912,29 @@ class TestReviewRecordIntegrity(unittest.TestCase):
         self.assertIsNone(info_p)
         self.assertIn('writer DISPATCH+RECEIPT', err_p)
 
-        # Receipt selection and DISPATCH lookup both distinguish JSON bool vs int ticket identifiers.
+        # Non-string ticket arguments (bool, int) are refused under rev-4 B2.
         rows_tkt = [
             {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'claude-opus'},
             {'event': 'DISPATCH', 'ticket': 1, 'task_id': 'w-num', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
             {'event': 'RECEIPT', 'ticket': 1, 'task_id': 'w-num', 'status': 'READY', 'worker_sha': sha},
         ]
-        info_tkt, err_tkt = self.review.resolve_review(
-            rows_tkt, True, sha,
-            pending_review={'event': 'REVIEW', 'ticket': True, 'candidate_sha': sha, 'verdict': 'APPROVED', 'lead_fast_path': True},
-        )
-        self.assertIsNone(info_tkt)
-        self.assertIn('writer DISPATCH+RECEIPT', err_tkt)
+        for bad_tkt in (True, 1):
+            info_tkt, err_tkt = self.review.resolve_review(
+                rows_tkt, bad_tkt, sha,
+                pending_review={'event': 'REVIEW', 'ticket': bad_tkt, 'candidate_sha': sha, 'verdict': 'APPROVED', 'lead_fast_path': True},
+            )
+            self.assertIsNone(info_tkt)
+            self.assertIn('non-empty string', err_tkt)
 
-        rows_tkt_disp = [
+        # Same JSON type non-string writer task_id identifiers still match cleanly on a string ticket.
+        rows_num_tid = [
             {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'claude-opus'},
-            {'event': 'DISPATCH', 'ticket': 1, 'task_id': 'w-num', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
-            {'event': 'RECEIPT', 'ticket': True, 'task_id': 'w-num', 'status': 'READY', 'worker_sha': sha},
+            {'event': 'DISPATCH', 'ticket': 'T', 'task_id': 1, 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': 'T', 'task_id': 1, 'status': 'READY', 'worker_sha': sha},
         ]
-        info_td, err_td = self.review.resolve_review(
-            rows_tkt_disp, True, sha,
-            pending_review={'event': 'REVIEW', 'ticket': True, 'candidate_sha': sha, 'verdict': 'APPROVED', 'lead_fast_path': True},
-        )
-        self.assertIsNone(info_td)
-        self.assertIn('writer DISPATCH+RECEIPT', err_td)
-
-        # Same JSON type non-string identifiers still match cleanly.
         info_same, err_same = self.review.resolve_review(
-            rows_tkt, 1, sha,
-            pending_review={'event': 'REVIEW', 'ticket': 1, 'candidate_sha': sha, 'verdict': 'APPROVED', 'lead_fast_path': True},
+            rows_num_tid, 'T', sha,
+            pending_review={'event': 'REVIEW', 'ticket': 'T', 'candidate_sha': sha, 'verdict': 'APPROVED', 'lead_fast_path': True},
         )
         self.assertIsNone(err_same)
         self.assertEqual(info_same['author_family'], 'openai')
@@ -977,6 +972,125 @@ class TestReviewRecordIntegrity(unittest.TestCase):
         info_stored, err_stored = self.review.resolve_review(stored_rows, 'T', sha)
         self.assertIsNone(err_stored)
         self.assertTrue(info_stored['lead_fast_path'])
+
+    def test_a8_deeply_nested_task_id_append_and_internal_error_refused(self):
+        sha = '3' * 40
+        deep_json = '[' * 600 + '1' + ']' * 600
+        self.assertEqual(self._cp('event', 'RUN_START', 'harness=t3-code', 'lead_model=claude-opus', 'goal=a8-deep').returncode, 0)
+        self._reserve_slot('w1', 'TDEEP')
+        self.assertEqual(
+            self._cp('event', 'DISPATCH', 'ticket=TDEEP', f'task_id:={deep_json}', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode,
+            0,
+        )
+        self.assertEqual(
+            self._cp('event', 'RECEIPT', 'ticket=TDEEP', f'task_id:={deep_json}', 'status=READY', f'worker_sha={sha}').returncode,
+            0,
+        )
+
+        # Known A8 case on append path: must be refused cleanly without RecursionError or traceback.
+        r_rev = self._cp('event', 'REVIEW', 'ticket=TDEEP', f'candidate_sha={sha}', 'verdict=APPROVED', 'lead_fast_path:=true')
+        self.assertNotEqual(r_rev.returncode, 0)
+        self.assertIn('REVIEW refused:', r_rev.stderr)
+        self.assertNotIn('Traceback', r_rev.stderr)
+        self.assertNotIn('RecursionError', r_rev.stderr)
+
+        rows_deep = self._load_rows()
+        rev_deep = {'event': 'REVIEW', 'ticket': 'TDEEP', 'candidate_sha': sha, 'verdict': 'APPROVED', 'lead_fast_path': True}
+        info_app, err_app = self.review.resolve_review(rows_deep, 'TDEEP', sha, pending_review=rev_deep)
+        self.assertIsNone(info_app)
+        self.assertIn('writer DISPATCH+RECEIPT', err_app)
+        info_prom, err_prom = self.review.resolve_review(rows_deep + [rev_deep], 'TDEEP', sha)
+        self.assertIsNone(info_prom)
+        self.assertIn('writer DISPATCH+RECEIPT', err_prom)
+
+        # An internal error raised during evaluation becomes a refusal naming the error type.
+        valid_rows = [
+            {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'claude-opus'},
+            {'event': 'DISPATCH', 'ticket': 'T1', 'task_id': 'w1', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': 'T1', 'task_id': 'w1', 'status': 'READY', 'worker_sha': sha},
+        ]
+        valid_rev = {'event': 'REVIEW', 'ticket': 'T1', 'candidate_sha': sha, 'verdict': 'APPROVED', 'lead_fast_path': True}
+        with unittest.mock.patch.object(self.review, 'infer_family', side_effect=RuntimeError('synthetic boom')):
+            info_boom, err_boom = self.review.resolve_review(valid_rows, 'T1', sha, pending_review=valid_rev)
+        self.assertIsNone(info_boom)
+        self.assertIsNotNone(err_boom)
+        self.assertIn('RuntimeError', err_boom)
+
+        # Neighbouring malformed rows and arguments never raise.
+        deep_val = json.loads(deep_json)
+        for bad_rows, bad_pending in (
+            (None, valid_rev),
+            (42, None),
+            ([None, 123, 'bad'] + valid_rows, 'not-a-dict'),
+            ([{'event': 'RUN_START', 'harness': deep_val, 'lead_model': deep_val}], valid_rev),
+            (valid_rows, {'event': 'REVIEW', 'ticket': 'T1', 'candidate_sha': sha, 'verdict': deep_val, 'lead_fast_path': True}),
+        ):
+            info_m, err_m = self.review.resolve_review(bad_rows, 'T1', sha, pending_review=bad_pending)
+            self.assertIsNone(info_m)
+            self.assertIsInstance(err_m, str)
+
+    def test_b2_non_scalar_ids_non_string_ticket_and_delegated_task_id_refused(self):
+        sha = '4' * 40
+        # List, object, and null task_id on DISPATCH and RECEIPT are never a writer pair.
+        for bad_tid in (['w1'], {'id': 'w1'}, None):
+            with self.subTest(writer_task_id=bad_tid):
+                rows_bad = [
+                    {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'claude-opus'},
+                    {'event': 'DISPATCH', 'ticket': 'T', 'task_id': bad_tid, 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
+                    {'event': 'RECEIPT', 'ticket': 'T', 'task_id': bad_tid, 'status': 'READY', 'worker_sha': sha},
+                ]
+                rev = {'event': 'REVIEW', 'ticket': 'T', 'candidate_sha': sha, 'verdict': 'APPROVED', 'lead_fast_path': True}
+                for path_name, rlist, pend in (('append', rows_bad, rev), ('promote', rows_bad + [rev], None)):
+                    info, err = self.review.resolve_review(rlist, 'T', sha, pending_review=pend)
+                    self.assertIsNone(info, f'{path_name} should refuse {bad_tid!r}')
+                    self.assertIn('writer DISPATCH+RECEIPT', err)
+
+        # resolve_review with non-string or blank ticket (1, True, False, '', '   ', None, ['T']) is refused.
+        for bad_tkt in (1, True, False, '', '   ', None, ['T']):
+            with self.subTest(ticket=bad_tkt):
+                rows_t = [
+                    {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'claude-opus'},
+                    {'event': 'DISPATCH', 'ticket': bad_tkt, 'task_id': 'w1', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
+                    {'event': 'RECEIPT', 'ticket': bad_tkt, 'task_id': 'w1', 'status': 'READY', 'worker_sha': sha},
+                ]
+                rev_t = {'event': 'REVIEW', 'ticket': bad_tkt, 'candidate_sha': sha, 'verdict': 'APPROVED', 'lead_fast_path': True}
+                for path_name, rlist, pend in (('append', rows_t, rev_t), ('promote', rows_t + [rev_t], None)):
+                    info, err = self.review.resolve_review(rlist, bad_tkt, sha, pending_review=pend)
+                    self.assertIsNone(info, f'{path_name} should refuse ticket={bad_tkt!r}')
+                    self.assertIn('non-empty string', err)
+
+        # Delegated REVIEW with task_id:=1 is refused although its DISPATCH and RECEIPT carry "1".
+        self.assertEqual(self._cp('event', 'RUN_START', 'harness=t3-code', 'lead_model=claude-opus', 'goal=b2-del').returncode, 0)
+        self._reserve_slot('w1', 'T')
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=T', 'task_id=w-1', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=T', 'task_id=w-1', 'status=READY', f'worker_sha={sha}').returncode, 0)
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=T', 'task_id=1', 'role=review', 'model=gemini-pro', 'slot=w1-readonly', f'review_sha={sha}').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=T', 'task_id=1', 'status=APPROVED').returncode, 0)
+
+        for bad_arg in ('task_id:=1', 'task_id:=true', 'task_id:=["1"]', 'task_id:={"id":"1"}', 'task_id:=null', 'task_id=   '):
+            r_bad = self._cp('event', 'REVIEW', 'ticket=T', bad_arg, f'candidate_sha={sha}', 'verdict=APPROVED')
+            self.assertNotEqual(r_bad.returncode, 0, f'should refuse delegated REVIEW with {bad_arg}; stdout={r_bad.stdout!r}')
+            self.assertIn('REVIEW refused:', r_bad.stderr)
+
+        # Promote path also refuses stored delegated REVIEW with integer task_id=1 even when DISPATCH/RECEIPT carry "1".
+        base_rows = self._load_rows()
+        info_int_rev, err_int_rev = self.review.resolve_review(
+            base_rows + [{'event': 'REVIEW', 'ticket': 'T', 'task_id': 1, 'candidate_sha': sha, 'verdict': 'APPROVED'}],
+            'T', sha,
+        )
+        self.assertIsNone(info_int_rev)
+        self.assertIn('non-empty string', err_int_rev)
+
+        # A prior stored REVIEW with integer task_id=1 does not collide with delegated REVIEW task_id="1".
+        rows_with_int_prior = base_rows + [
+            {'event': 'REVIEW', 'ticket': 'OTHER', 'task_id': 1, 'candidate_sha': sha, 'verdict': 'REWORK'},
+        ]
+        info_ok, err_ok = self.review.resolve_review(
+            rows_with_int_prior, 'T', sha,
+            pending_review={'event': 'REVIEW', 'ticket': 'T', 'task_id': '1', 'candidate_sha': sha, 'verdict': 'APPROVED'},
+        )
+        self.assertIsNone(err_ok)
+        self.assertTrue(info_ok['family_independent'])
 
 
 if __name__ == '__main__':
