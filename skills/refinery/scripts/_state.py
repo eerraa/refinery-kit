@@ -10,6 +10,7 @@ from _review import (
     READ_ONLY_ROLES,
     REVIEW_RECEIPT_STATUSES,
     VALID_HARNESSES,
+    _json_id_eq,
     infer_family,
     is_full_sha,
     resolve_review,
@@ -295,16 +296,25 @@ def append_event_unlocked(state_dir, event, fields, _internal=False):
             warn(f"RECEIPT task_id {rec['task_id']!r} has no prior DISPATCH")
         elif disp.get('ticket') != rec['ticket']:
             warn(f"RECEIPT ticket {rec['ticket']!r} differs from DISPATCH ticket {disp.get('ticket')!r}")
-        if disp is not None and role_kind(disp.get('role')) == 'review':
+        d1_disp = None
+        for r in reversed(rows):
+            if (
+                r.get('event') == 'DISPATCH'
+                and _json_id_eq(r.get('task_id'), rec['task_id'])
+                and _json_id_eq(r.get('ticket'), rec['ticket'])
+            ):
+                d1_disp = r
+                break
+        if d1_disp is not None and role_kind(d1_disp.get('role')) == 'review':
             st_tok = (str(rec.get('status') or '').strip().split() or [''])[0].upper()
             if st_tok not in REVIEW_RECEIPT_STATUSES:
                 allowed = ', '.join(REVIEW_RECEIPT_STATUSES)
                 fail(f"review RECEIPT status must start with one of {allowed} (got {rec.get('status')!r})")
             if 'review_sha' in rec:
-                if not sha_eq(rec.get('review_sha'), disp.get('review_sha')):
+                if not sha_eq(rec.get('review_sha'), d1_disp.get('review_sha')):
                     fail(
                         f"review RECEIPT review_sha {rec.get('review_sha')!r} does not match "
-                        f"DISPATCH review_sha {disp.get('review_sha')!r}"
+                        f"DISPATCH review_sha {d1_disp.get('review_sha')!r}"
                     )
         # Auto-release matching writer IN_PROGRESS lease (never releases PINNED or read-only dispatches).
         is_ro_disp = disp is not None and (

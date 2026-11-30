@@ -1185,6 +1185,56 @@ class TestReviewRecordIntegrity(unittest.TestCase):
         r_ok = self._cp('event', 'RECEIPT', 'ticket=TD1N', 'task_id=r-d1n', 'status=APPROVED')
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
 
+    def test_d1_same_ticket_dispatch_cross_ticket_review_does_not_block_writer_receipt(self):
+        sha = '7' * 40
+        self.assertEqual(self._cp('event', 'RUN_START', 'harness=t3-code', 'lead_model=claude-opus', 'goal=d1-w1').returncode, 0)
+        self._reserve_slot('w1', 'T')
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=T', 'task_id=x', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=U', 'task_id=x', 'role=review', 'model=gemini-pro', 'slot=w2-readonly', f'review_sha={sha}').returncode, 0)
+
+        r_writer = self._cp('event', 'RECEIPT', 'ticket=T', 'task_id=x', 'status=READY', f'worker_sha={sha}')
+        self.assertEqual(r_writer.returncode, 0, r_writer.stderr)
+        rec = json.loads(r_writer.stdout.splitlines()[0])
+        self.assertEqual(rec['ticket'], 'T')
+        self.assertEqual(rec['task_id'], 'x')
+        self.assertEqual(rec['status'], 'READY')
+        self.assertEqual(rec['worker_sha'], sha)
+
+        # When no DISPATCH has the same task_id and ticket, D1 does not apply.
+        r_other = self._cp('event', 'RECEIPT', 'ticket=V', 'task_id=x', 'status=READY', f'worker_sha={sha}')
+        self.assertEqual(r_other.returncode, 0, r_other.stderr)
+
+    def test_d1_same_ticket_dispatch_later_writer_does_not_bypass_review_receipt_check(self):
+        sha = '8' * 40
+        other_sha = '9' * 40
+        self.assertEqual(self._cp('event', 'RUN_START', 'harness=t3-code', 'lead_model=claude-opus', 'goal=d1-w2').returncode, 0)
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=U', 'task_id=x', 'role=review', 'model=gemini-pro', 'slot=w2-readonly', f'review_sha={sha}').returncode, 0)
+        self._reserve_slot('w1', 'T')
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=T', 'task_id=x', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
+
+        r_bad_sha = self._cp('event', 'RECEIPT', 'ticket=U', 'task_id=x', 'status=APPROVED', f'review_sha={other_sha}')
+        self.assertNotEqual(r_bad_sha.returncode, 0, f'should refuse mismatched review_sha; stdout={r_bad_sha.stdout!r}')
+        self.assertIn('review_sha', r_bad_sha.stderr)
+
+        r_null_sha = self._cp('event', 'RECEIPT', 'ticket=U', 'task_id=x', 'status=APPROVED', 'review_sha:=null')
+        self.assertNotEqual(r_null_sha.returncode, 0, f'should refuse null review_sha; stdout={r_null_sha.stdout!r}')
+        self.assertIn('review_sha', r_null_sha.stderr)
+
+        r_bad_st = self._cp('event', 'RECEIPT', 'ticket=U', 'task_id=x', 'status=READY')
+        self.assertNotEqual(r_bad_st.returncode, 0, f'should refuse non-verdict status; stdout={r_bad_st.stdout!r}')
+        self.assertIn('APPROVED', r_bad_st.stderr)
+
+        r_ok = self._cp('event', 'RECEIPT', 'ticket=U', 'task_id=x', 'status=APPROVED', f'review_sha={sha}')
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+
+        # B2 identifier comparison in D1: task_id 1 (int) and true (bool) are distinct JSON identifiers.
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=U', 'task_id:=1', 'role=review', 'model=gemini-pro', 'slot=w2-readonly', f'review_sha={sha}').returncode, 0)
+        self._reserve_slot('w2', 'U')
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=U', 'task_id:=true', 'role=implementation', 'model=openai/gpt-pro', 'slot=w2').returncode, 0)
+        r_typed = self._cp('event', 'RECEIPT', 'ticket=U', 'task_id:=1', 'status=APPROVED', 'review_sha:=null')
+        self.assertNotEqual(r_typed.returncode, 0, f'should refuse null review_sha for task_id:=1; stdout={r_typed.stdout!r}')
+        self.assertIn('review_sha', r_typed.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()
