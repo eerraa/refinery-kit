@@ -671,6 +671,17 @@ class TestReviewRecordIntegrity(unittest.TestCase):
         self.assertEqual(info_fp_ok['author_family'], 'openai')
         self.assertEqual(info_fp_ok['author_families'], ['google', 'openai'])
 
+        # B4: lead_fast_path where lead_family equals earliest writer (openai) and differs from latest (google) must be refused naming both
+        rows_fp_earliest = [dict(r) for r in rows_fp_ok]
+        rows_fp_earliest[0] = {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'openai/gpt-pro'}
+        info_fp_earliest, err_fp_earliest = self.review.resolve_review(
+            rows_fp_earliest, 'TFP', sha1,
+            pending_review={'event': 'REVIEW', 'ticket': 'TFP', 'candidate_sha': sha1, 'verdict': 'APPROVED', 'lead_fast_path': True},
+        )
+        self.assertIsNone(info_fp_earliest)
+        self.assertIn('google', err_fp_earliest)
+        self.assertIn('openai', err_fp_earliest)
+
         # Distinct family reviewer (claude) is accepted; author_family stays earliest ('openai') and author_families is sorted list.
         self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TRB1', 'task_id=r-cl', 'role=review', 'model=claude-opus', 'slot=w1-readonly', f'review_sha={sha1}').returncode, 0)
         self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TRB1', 'task_id=r-cl', 'status=APPROVED').returncode, 0)
@@ -743,26 +754,89 @@ class TestReviewRecordIntegrity(unittest.TestCase):
         self.assertIn('openai', err_u)
         self.assertIn('unknown', err_u)
 
+    def test_b2_task_id_reuse_across_tickets_keeps_both_author_families(self):
+        sha = 'f' * 40
+        base_rows = [
+            {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'claude-opus'},
+            {'event': 'DISPATCH', 'ticket': 'T', 'task_id': 'x', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
+            {'event': 'DISPATCH', 'ticket': 'U', 'task_id': 'x', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w2'},
+            {'event': 'RECEIPT', 'ticket': 'T', 'task_id': 'x', 'status': 'READY', 'worker_sha': sha},
+            {'event': 'DISPATCH', 'ticket': 'T', 'task_id': 'y', 'role': 'implementation', 'model': 'gemini-pro', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': 'T', 'task_id': 'y', 'status': 'READY', 'worker_sha': sha},
+            {'event': 'DISPATCH', 'ticket': 'T', 'task_id': 'r1', 'role': 'review', 'model': 'openai/gpt-pro', 'slot': 'w1-readonly', 'review_sha': sha},
+            {'event': 'RECEIPT', 'ticket': 'T', 'task_id': 'r1', 'status': 'APPROVED'},
+        ]
+        rev = {'event': 'REVIEW', 'ticket': 'T', 'task_id': 'r1', 'candidate_sha': sha, 'verdict': 'APPROVED'}
+        for label, rows, pending in (
+            ('append', base_rows, rev),
+            ('promote', base_rows + [rev], None),
+        ):
+            with self.subTest(path=label):
+                info, err = self.review.resolve_review(rows, 'T', sha, pending_review=pending)
+                self.assertIsNone(info)
+                self.assertIn('google', err)
+                self.assertIn('openai', err)
+
+    def test_b2_task_id_reuse_across_tickets_single_writer_resolves(self):
+        sha = 'e' * 40
+        base_rows = [
+            {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'claude-opus'},
+            {'event': 'DISPATCH', 'ticket': 'T', 'task_id': 'x', 'role': 'implementation', 'model': 'gemini-pro', 'slot': 'w1'},
+            {'event': 'DISPATCH', 'ticket': 'U', 'task_id': 'x', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w2'},
+            {'event': 'RECEIPT', 'ticket': 'T', 'task_id': 'x', 'status': 'READY', 'worker_sha': sha},
+            {'event': 'DISPATCH', 'ticket': 'T', 'task_id': 'r1', 'role': 'review', 'model': 'openai/gpt-pro', 'slot': 'w1-readonly', 'review_sha': sha},
+            {'event': 'RECEIPT', 'ticket': 'T', 'task_id': 'r1', 'status': 'APPROVED'},
+        ]
+        rev = {'event': 'REVIEW', 'ticket': 'T', 'task_id': 'r1', 'candidate_sha': sha, 'verdict': 'APPROVED'}
+        for label, rows, pending in (
+            ('append', base_rows, rev),
+            ('promote', base_rows + [rev], None),
+        ):
+            with self.subTest(path=label):
+                info, err = self.review.resolve_review(rows, 'T', sha, pending_review=pending)
+                self.assertIsNone(err)
+                self.assertTrue(info['family_independent'])
+                self.assertEqual(info['author_family'], 'google')
+                self.assertEqual(info['author_families'], ['google'])
+
     def test_b5_run_metrics_evidence_dispatches(self):
         sha = 'c' * 40
         self.assertEqual(self._cp('event', 'RUN_START', 'harness=t3-code', 'lead_model=claude-opus', 'goal=m').returncode, 0)
         self._reserve_slot('w1', 'TM1')
         self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TM1', 'task_id=w-m1', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
         self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TM1', 'task_id=w-m1', 'status=READY', f'worker_sha={sha}').returncode, 0)
-        self._reserve_slot('w1', 'TM1')
-        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TM1', 'task_id=e-m1', 'role=evidence', 'model=gemini-pro', 'slot=w1').returncode, 0)
-        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TM1', 'task_id=e-m1', 'status=READY', f'worker_sha={sha}').returncode, 0)
+        for ev_tid in ('e-m1', 'e-m2'):
+            self._reserve_slot('w1', 'TM1')
+            self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TM1', f'task_id={ev_tid}', 'role=evidence', 'model=gemini-pro', 'slot=w1').returncode, 0)
+            self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TM1', f'task_id={ev_tid}', 'status=READY', f'worker_sha={sha}').returncode, 0)
         self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TM1', 'task_id=r-m1', 'role=review', 'model=gemini-pro', 'slot=w1-readonly', f'review_sha={sha}').returncode, 0)
         self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TM1', 'task_id=r-m1', 'status=APPROVED').returncode, 0)
         self.assertEqual(self._cp('event', 'REVIEW', 'ticket=TM1', 'task_id=r-m1', f'candidate_sha={sha}', 'verdict=APPROVED').returncode, 0)
+        # Add 1 genuine REWORK so even a single evidence dispatch counted as rework would hit the cap of 2.
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TM1', 'task_id=r-rw1', 'role=review', 'model=gemini-pro', 'slot=w1-readonly', f'review_sha={sha}').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TM1', 'task_id=r-rw1', 'status=REWORK').returncode, 0)
+        self.assertEqual(self._cp('event', 'REVIEW', 'ticket=TM1', 'task_id=r-rw1', f'candidate_sha={sha}', 'verdict=REWORK').returncode, 0)
 
         r = run_tool(RM_PY, self.tmp, '--json')
         self.assertEqual(r.returncode, 0, r.stderr)
         data = json.loads(r.stdout)
         self.assertEqual(data['delegates']['writer']['count'], 1)
-        self.assertEqual(data['delegates']['evidence']['count'], 1)
-        self.assertEqual(data['delegates']['review']['count'], 1)
+        self.assertEqual(data['delegates']['evidence']['count'], 2)
+        self.assertEqual(data['delegates']['review']['count'], 2)
         self.assertEqual(data['rework_at_cap'], [])
+
+        # A 2nd genuine REWORK reaches cap=2 immediately, pinning prior rework count to 1 (0 from evidence).
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TM1', 'task_id=r-rw2', 'role=review', 'model=gemini-pro', 'slot=w1-readonly', f'review_sha={sha}').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TM1', 'task_id=r-rw2', 'status=REWORK').returncode, 0)
+        self.assertEqual(self._cp('event', 'REVIEW', 'ticket=TM1', 'task_id=r-rw2', f'candidate_sha={sha}', 'verdict=REWORK').returncode, 0)
+
+        r2 = run_tool(RM_PY, self.tmp, '--json')
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        data2 = json.loads(r2.stdout)
+        self.assertEqual(data2['delegates']['writer']['count'], 1)
+        self.assertEqual(data2['delegates']['evidence']['count'], 2)
+        self.assertEqual(data2['delegates']['review']['count'], 3)
+        self.assertEqual(data2['rework_at_cap'], ['TM1'])
 
     def test_d1_d2_d3_review_receipt_status_review_sha_and_verdict_match(self):
         sha = 'd' * 40

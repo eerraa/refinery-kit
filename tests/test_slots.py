@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 
 def _rmtree_force(path):
@@ -955,6 +956,34 @@ class TestSlotsAndPromotion(unittest.TestCase):
         self.assertTrue(d_miss['ok'])
         self.assertEqual(d_miss['errors'], [])
         self.assertEqual(len(d_miss['warnings']), 1, d_miss['warnings'])
+
+    def test_check_strict_warns_on_ledger_recursion_error(self):
+        repo = make_team_repo(self.tmp, name='chkrec', integration_branch='dev')
+        sdir = self._bootstrap_and_start(repo, harness='t3-code', lead_model='claude-opus')
+        ledger_path = os.path.join(sdir, 'MERGE_LEDGER.jsonl')
+        with open(ledger_path, 'w', encoding='utf-8') as f:
+            f.write('{"event": "DECISION", "trigger_recursion": true}\n')
+
+        if REF_SCRIPTS not in sys.path:
+            sys.path.insert(0, REF_SCRIPTS)
+        import check as check_mod  # noqa: E402
+
+        real_loads = json.loads
+
+        def _boom_on_sentinel(s, *a, **kw):
+            if 'trigger_recursion' in s:
+                raise RecursionError('maximum recursion depth exceeded')
+            return real_loads(s, *a, **kw)
+
+        with unittest.mock.patch.object(check_mod.json, 'loads', side_effect=_boom_on_sentinel):
+            rows, err = check_mod._read_ledger_unlocked_safe(sdir)
+            self.assertIsNone(rows)
+            self.assertIn('unreadable', err)
+            res = check_mod.run_checks(repo, None, bootstrap=False)
+        self.assertTrue(res['ok'], res)
+        self.assertEqual(res['errors'], [])
+        self.assertEqual(len(res['warnings']), 1, res['warnings'])
+        self.assertIn('unreadable', res['warnings'][0])
 
 
 if __name__ == '__main__':

@@ -169,11 +169,11 @@ def resolve_review(rows, ticket, candidate_sha, *, pending_review=None, require_
             if gov_run[di] is None:
                 break
             d = rows[di]
-            if d.get('event') == 'DISPATCH' and d.get('task_id') == wtid:
+            if d.get('event') == 'DISPATCH' and d.get('task_id') == wtid and d.get('ticket') == ticket:
                 disp = d
                 disp_idx = di
                 break
-        if disp is not None and disp.get('ticket') == ticket and role_kind(disp.get('role')) not in NON_AUTHOR_ROLES:
+        if disp is not None and role_kind(disp.get('role')) not in NON_AUTHOR_ROLES:
             writer_pairs.append((disp_idx, disp, ri, r))
     if not writer_pairs:
         return None, f'no matching same-ticket writer DISPATCH+RECEIPT for ticket {ticket!r} at {candidate_sha[:12]}'

@@ -63,7 +63,7 @@ def _read_ledger_unlocked_safe(state_dir):
                 if not isinstance(obj, dict):
                     return None, f'non-object JSONL row in {path}:{i}'
                 rows.append(obj)
-    except (OSError, UnicodeDecodeError, ValueError) as e:
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as e:
         return None, f'unreadable {path}: {e}'
     return rows, None
 
