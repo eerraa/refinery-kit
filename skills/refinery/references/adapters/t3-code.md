@@ -18,7 +18,7 @@
 - **Writer / Wave Integrator**:
   - `delegate_task(mode="async", isolation="shared", role="implementation", target={providerInstanceId, model, options}, task=<self-contained brief>)`.
   - Because `delegate_task` accepts no `cwd`, the brief MUST state the slot's absolute path, `base_sha`, `owned_paths`, and `.refinery/worker-envelope.md` absolute path.
-  - At `RECEIPT`: verify primary checkout has clean `git status --porcelain` and `worker_sha` is on the assigned slot branch before recording `RECEIPT`.
+  - At `RECEIPT`: check and record writer `READY` receipts with `slots.py receipt <slot> --task-id <tid> --worker-sha <sha>` (use `cp.py event RECEIPT` for `BLOCKED`/`FAILED`, evidence, review, or inspected-failure receipts).
 - **Reviewer**:
   - Fresh `delegate_task(mode="async", isolation="shared", role="review", target={cross-family}, task=<read-only brief + review_sha + diff range + .refinery/review-checklist.md>)`.
   - Every re-review after `REWORK` is a brand-new `delegate_task` (never `t3_thread_send`).
