@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Refinery flow driver: carry one change from a fixed contract to an approved commit with narrow verbs.
+"""Refinery flow driver: carry changes from a fixed contract to an approved commit and on to the target branch with narrow verbs.
 
   flow.py [--repo R] [--primary P] plan FILE
-  flow.py [--repo R] [--primary P] start CHANGE --slot S --base REF --model M [--task-id T]
+  flow.py [--repo R] [--primary P] start CHANGE --slot S --base REF (--model M | --self) [--task-id T]
   flow.py [--repo R] [--primary P] submit CHANGE --sha SHA
   flow.py [--repo R] [--primary P] review CHANGE --model M [--task-id T]
   flow.py [--repo R] [--primary P] verdict CHANGE --file F [--rule ID=pass:REASON | --rule ID=fail:REASON ...] [--dismiss Fn:REASON ...]
-  flow.py [--repo R] [--primary P] fix CHANGE --slot S --model M [--task-id T]
+  flow.py [--repo R] [--primary P] fix CHANGE --slot S (--model M | --self) [--task-id T]
   flow.py [--repo R] [--primary P] stop CHANGE --reason TEXT
-  flow.py [--repo R] [--primary P] next [CHANGE]
+  flow.py [--repo R] [--primary P] charter FILE
+  flow.py [--repo R] [--primary P] rule TEXT [--change CHANGE]
+  flow.py [--repo R] [--primary P] land CHANGE [CHANGE ...] [--target BRANCH] [--dry-run] [--allow-governance-change]
+  flow.py [--repo R] [--primary P] next [CHANGE] [--all]
+  flow.py [--repo R] [--primary P] report
 
 A change's state is derived only from the ledger rows these verbs append; each carries a `flow` field.
 """
@@ -19,6 +23,7 @@ import io
 import json
 import os
 import re
+import statistics
 import sys
 import time
 
@@ -26,7 +31,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import slots  # noqa: E402
 from _fs import fail, file_lock, sha256_bytes, write_json  # noqa: E402
 from _gate import gate_lock  # noqa: E402
-from _git import git_diff_names_no_renames, glob_match, resolve_repo_context, run_git  # noqa: E402
+from _git import any_glob_match, git_diff_names_no_renames, glob_match, resolve_repo_context, run_git  # noqa: E402
 from _proc import build_command_argv, run_managed_process, sanitize_gate_env  # noqa: E402
 from _review import FULL_HARNESSES, POS_DECISIONS, active_run_slice, infer_family, resolve_review, role_kind, sha_eq  # noqa: E402
 from _state import (  # noqa: E402
@@ -49,8 +54,10 @@ ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
 MAX_BYTES = 64 * 1024
 LIVE = ('PLANNED', 'BUILDING', 'SUBMITTED', 'REVIEWING', 'REWORK', 'FIXING')
 ALLOWED = {None: 'plan', 'PLANNED': 'start', 'BUILDING': 'submit', 'SUBMITTED': 'review', 'REVIEWING': 'verdict',
-           'REWORK': 'fix', 'FIXING': 'submit', 'READY': 'next', 'STOPPED': 'next'}
+           'REWORK': 'fix', 'FIXING': 'submit', 'READY': 'next', 'STOPPED': 'next', 'PROMOTED': 'next'}
 RELEASE_KEYS = ('ticket_id', 'task_id', 'dispatch_state', 'reservation_id', 'release_on', 'pinned_at', 'base_sha', 'branch')
+CHARTER_MAX = 16 * 1024
+LAND_LEASE = 'flow-land'  # ticket_id of the staging lease land holds while it merges
 
 
 def text(v):
@@ -145,15 +152,16 @@ def load_contract(sdir, change, s):
 def derive(rows, change):
     """Fold the change's rows written by flow.py into its state; rows without a `flow` field never move it."""
     s = dict(state=None, since=None, plan=None, first=None, writer=None, review=None, sha=None, failed=[], findings=[], found=0,
-             builds=0, reviews=0)
+             builds=0, reviews=0, own=0, at={})
     for r in rows:
         if r.get('ticket') != change or not isinstance(r.get('flow'), str):
             continue
         st, ev, verb, new = s['state'], r.get('event'), r['flow'], None
-        if (ev, verb) == ('DECISION', 'plan') and st not in ('READY', 'STOPPED'):
+        if (ev, verb) == ('DECISION', 'plan') and st not in ('READY', 'STOPPED', 'PROMOTED'):
             s['plan'], new = r, st or 'PLANNED'
         elif ev == 'DISPATCH' and (verb, st) in (('start', 'PLANNED'), ('fix', 'REWORK')):
             s['writer'], s['first'], s['builds'] = r, s['first'] or r, s['builds'] + 1
+            s['own'] += r.get('self') is True  # builds by the Lead itself (--self)
             new = 'BUILDING' if verb == 'start' else 'FIXING'
         elif (ev, verb) == ('RECEIPT', 'submit') and st in ('BUILDING', 'FIXING') and r.get('task_id') == s['writer'].get('task_id'):
             s['sha'], new = r.get('worker_sha'), 'SUBMITTED'
@@ -165,8 +173,10 @@ def derive(rows, change):
             new = 'READY' if r.get('verdict') == 'APPROVED' else 'REWORK' if s['reviews'] == 1 else 'STOPPED'
         elif (ev, verb) == ('BLOCKED', 'stop') and st in LIVE:
             new = 'STOPPED'
+        elif (ev, verb, st) == ('DECISION', 'land', 'READY') and sha_eq(r.get('approved_sha'), s['sha']):
+            new = 'PROMOTED'
         if new and new != st:
-            s['state'], s['since'] = new, r.get('ts')
+            s['state'], s['since'], s['at'][new] = new, r.get('ts'), r.get('ts')
     return s
 
 
@@ -215,7 +225,7 @@ def cmd_plan(a, primary, sdir):
     with locked(sdir):
         rows = iter_ledger_unlocked(sdir)
         state = derive(rows, change)['state']
-        if state in ('READY', 'STOPPED'):
+        if state in ('READY', 'STOPPED', 'PROMOTED'):
             expect(rows, change, LIVE)
         if state not in (None, 'PLANNED') and not consented(rows, digest):
             fail(f"refused: {change} is {state}; a contract change after start needs the owner's decision: cp.py \"{sdir}\" event "
@@ -270,6 +280,19 @@ def fix_lines(sdir, s, c):
     return lines
 
 
+def writer_model(a, verb, s, run, run_rows):
+    """--self: the writer is the Lead of the current run. A --self round (start or fix) binds the run to its change."""
+    mode = s['first'].get('self') is True if verb == 'fix' else a.self
+    if a.self != mode:
+        fail(f"refused: fix uses the mode of {a.change}'s start; pass {'--self' if mode else '--model M'}")
+    others = sorted({str(r.get('ticket')) for r in run_rows if r.get('event') == 'DISPATCH' and r.get('flow') in ('start', 'fix')
+                     and r.get('ticket') != a.change and (a.self or r.get('self') is True)})
+    if others:
+        why = 'a --self round binds the run to one change, and it holds a writer round of' if a.self else 'this run is bound by --self to'
+        fail(f"refused: {why} {', '.join(others)}; record a new RUN_START in a fresh session to build another change")
+    return run.get('lead_model') if a.self else a.model
+
+
 def writer_round(a, primary, sdir, verb):
     """start and fix: reserve the slot as `slots.py prepare --reserve` does, then record the writer DISPATCH and brief."""
     want = 'PLANNED' if verb == 'start' else 'REWORK'
@@ -279,9 +302,11 @@ def writer_round(a, primary, sdir, verb):
         s = expect(rows, a.change, (want,))
         cpath, c = load_contract(sdir, a.change, s)
         task = new_task(rows, a.task_id or f"{a.change}-w{s['builds'] + 1}")
-        if active_run_slice(rows)[0] is None:
+        run, run_rows = active_run_slice(rows)
+        if run is None:
             fail(f'refused: record RUN_START first: cp.py "{sdir}" event RUN_START harness=<host> lead_model=<model>')
-        if not text(a.model) or a.slot == str(cfg.get('staging_slot') or 'staging'):
+        model = writer_model(a, verb, s, run, run_rows)
+        if not text(model) or a.slot == str(cfg.get('staging_slot') or 'staging'):
             fail('refused: --model must be non-empty and --slot must be a worker slot, not the staging slot')
         base, branch, extra = (a.base, None, []) if verb == 'start' else (s['sha'], s['first'].get('branch'), fix_lines(sdir, s, c))
         if verb == 'fix' and a.slot != s['first'].get('slot'):
@@ -298,11 +323,13 @@ def writer_round(a, primary, sdir, verb):
         lease = load_queue_unlocked(sdir)[1]['slots'].get(a.slot) or {}
         if lease.get('status') != 'IN_PROGRESS' or lease.get('ticket_id') != a.change or lease.get('task_id'):
             fail(f'refused: slot {a.slot} is not reserved for {a.change} by prepare')
-        brief = write_brief(sdir, task, writer_brief(primary, cpath, a.change, task, spath, lease, extra))
+        brief = None if a.self else write_brief(sdir, task, writer_brief(primary, cpath, a.change, task, spath, lease, extra))
         append_event_unlocked(sdir, 'DISPATCH', [('ticket', a.change), ('task_id', task), ('role', 'implementation'),
-                                                 ('model', a.model.strip()), ('slot', a.slot), ('flow', verb),
-                                                 ('base_sha', lease['base_sha']), ('branch', lease['branch'])])
-    print(task, brief, spath, sep='\n')
+                                                 ('model', model.strip()), ('slot', a.slot), ('flow', verb),
+                                                 ('base_sha', lease['base_sha']), ('branch', lease['branch']),
+                                                 *([('self', True)] if a.self else [])])
+    # --self writes no brief: the Lead reads the contract itself (and, in a fix, the lines a fix brief would hold).
+    print(task, *((cpath, spath, *extra) if a.self else (brief, spath)), sep='\n')
     return 0
 
 
@@ -547,13 +574,31 @@ def cmd_stop(a, primary, sdir):
     return 0
 
 
+def planned(sdir):
+    cdir = os.path.join(sdir, 'contracts')
+    return sorted(n[:-5] for n in (os.listdir(cdir) if os.path.isdir(cdir) else []) if n.endswith('.json') and ID_RE.match(n[:-5]))
+
+
+def direction(sdir, rows):
+    """The charter's path and first 12 lines (or `charter: none`), then the last five rulings; on stderr, as stdout lists changes."""
+    path = os.path.join(sdir, 'charter.md')
+    out = ['charter: none']
+    if os.path.isfile(path):
+        with open(path, encoding='utf-8', errors='replace') as f:
+            out = [f'charter: {path}', *f.read().splitlines()[:12]]
+    out += [f"rule {r.get('ts')} {r.get('ticket', '-')}: {flat(r.get('ruling'))}" for r in rows
+            if r.get('event') == 'DECISION' and r.get('flow') == 'rule'][-5:]
+    print(*out, sep='\n', file=sys.stderr, flush=True)
+
+
 def cmd_next(a, primary, sdir):
-    rows, cdir = iter_ledger_unlocked(sdir), os.path.join(sdir, 'contracts')
-    names = sorted(n[:-5] for n in (os.listdir(cdir) if os.path.isdir(cdir) else []) if n.endswith('.json') and ID_RE.match(n[:-5]))
+    rows, names = iter_ledger_unlocked(sdir), planned(sdir)
     if a.change:
         if a.change not in names:
             fail(f'no contract for {a.change}')
         names = [a.change]
+    else:
+        direction(sdir, rows)
     now = datetime.datetime.now().astimezone()
 
     def mins(ts):
@@ -562,40 +607,224 @@ def cmd_next(a, primary, sdir):
     for n in names:
         s = derive(rows, n)
         st = s['state']
+        if st in ('PROMOTED', 'STOPPED') and not (a.change or a.all):
+            continue
         waits = (s['review'] if st == 'REVIEWING' else s['writer'] if st in ('BUILDING', 'FIXING') else None) or {}
-        step = {'READY': 'gate', 'STOPPED': 'none'}.get(st, ALLOWED[st])
+        step = {'READY': 'gate', 'STOPPED': 'none', 'PROMOTED': 'none'}.get(st, ALLOWED[st])
         print(f"{n} state={st or 'UNPLANNED'} next={step} waits={waits.get('task_id', '-')} in_state={mins(s['since'])} "
               f"since_start={mins((s['first'] or {}).get('ts'))} builds={s['builds']} reviews={s['reviews']}")
     return 0
 
 
+def cmd_charter(a, primary, sdir):
+    try:
+        with open(a.file, 'rb') as f:
+            raw = f.read(CHARTER_MAX + 1)
+    except OSError as e:
+        fail(f'cannot read {a.file}: {e}')
+    if len(raw) > CHARTER_MAX:
+        fail(f'{a.file} is larger than 16 KB')
+    try:
+        raw.decode('utf-8')
+    except UnicodeDecodeError as e:
+        fail(f'{a.file} is not UTF-8 text: {e}')
+    path, digest = os.path.join(sdir, 'charter.md'), sha256_bytes(raw)
+    with locked(sdir):
+        load_queue_unlocked(sdir)
+        write_bytes(path, raw)
+        append_event_unlocked(sdir, 'DECISION', [('what', 'flow charter'), ('flow', 'charter'), ('charter_sha256', digest)])
+    print(f'[charter] {path} sha256={digest}')
+    return 0
+
+
+def cmd_rule(a, primary, sdir):
+    ruling = a.text.strip()
+    if len(ruling.splitlines()) != 1 or len(ruling) > 300:
+        fail('a ruling must be one non-empty line of at most 300 characters')
+    with locked(sdir):
+        if a.change:
+            expect(iter_ledger_unlocked(sdir), a.change, LIVE + ('READY',))
+        append_event_unlocked(sdir, 'DECISION', [*([('ticket', a.change)] if a.change else []), ('what', 'flow rule'), ('flow', 'rule'),
+                                                 ('ruling', ruling)])
+    print(f"[rule] {a.change or '-'}: {ruling}")
+    return 0
+
+
+def git_ok(cwd, *args):
+    return run_git(cwd, *args, check=False).returncode == 0
+
+
+def merge_all(primary, spath, head, shas):
+    """Merge each approved commit --no-ff, in the given order, onto the slot at head; return a refusal naming conflicts, or None."""
+    # Dates fixed by the inputs: the same head and approved commits give the same merge SHAs, so a later land of the same
+    # list builds the candidate whose stored gate result and owner decisions it can reuse.
+    ts = max(int(t) for t in run_git(primary, 'show', '-s', '--format=%ct', head, *shas.values()).stdout.split())
+    env = dict(os.environ, GIT_AUTHOR_DATE=f'{ts} +0000', GIT_COMMITTER_DATE=f'{ts} +0000')
+    for ch, sha in shas.items():
+        p = run_git(spath, 'merge', '--no-ff', '--no-edit', '-m', f'Merge {ch} ({sha[:12]}) by flow.py land', sha, check=False, env=env)
+        if p.returncode:
+            paths = run_git(spath, 'diff', '--name-only', '--diff-filter=U').stdout.splitlines()
+            return f"refused: merging {ch} conflicts in: {', '.join(paths) or flat(p.stdout + p.stderr)[:300]}; nothing was landed"
+    return None
+
+
+def park(sdir, staging, spath, head, promoted):
+    """Release land's staging lease to IDLE; unless its candidate was promoted, first reset the slot to the target's head."""
+    if not promoted:
+        run_git(spath, 'reset', '-q', '--hard', head, check=False)
+        run_git(spath, 'clean', '-fdq', check=False)
+    with locked(sdir):
+        q_path, q, seen = load_queue_unlocked(sdir)
+        ls = q['slots'].get(staging)
+        if isinstance(ls, dict) and ls.get('status') == 'IN_PROGRESS' and ls.get('ticket_id') == LAND_LEASE:
+            for k in RELEASE_KEYS:
+                ls.pop(k, None)
+            ls.update(status='IDLE', reason=f"flow land {'promoted' if promoted else 'refused'}")
+            write_json(q_path, q, backup=True, expect=seen)
+
+
+def gate_kept(sdir, cand, pargs):
+    """True when `slots.py promote --dry-run` passes with the stored gate result of cand, so the gate command need not run again."""
+    if not os.path.isfile(os.path.join(sdir, 'gates', f'{cand}.json')):
+        return False
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return slots.run_promote(pargs) == 0
+    except SystemExit:
+        return False
+
+
+def prepare_staging(a, primary, cfg, staging, head, shas):
+    """Refuse paths an integration writer must regenerate, then prepare and reserve the staging slot at the target's head."""
+    for ch, sha in shas.items():
+        mb = run_git(primary, 'merge-base', head, sha).stdout.strip()
+        hits = any_glob_match(git_diff_names_no_renames(primary, mb, sha) + git_diff_names_no_renames(primary, mb, head),
+                              cfg.get('generated_globs'))
+        if hits:
+            fail(f"refused: an integration writer is needed: merging {ch} meets generated path(s) {', '.join(sorted(set(hits))[:5])}")
+    with contextlib.redirect_stdout(sys.stderr):
+        slots.cmd_prepare(argparse.Namespace(repo=a.repo, primary=a.primary, slot=staging, base=head, ticket=LAND_LEASE, branch=None,
+                                             reserve=True, discard_dirty=False, force_reset_unpromoted=False))
+    return slot_path(primary, cfg, staging)
+
+
+def cmd_land(a, primary, sdir):
+    cfg = trusted_cfg(primary, sdir)
+    target = a.target or str(cfg.get('integration_branch') or cfg.get('default_branch') or 'main')
+    staging = str(cfg.get('staging_slot') or 'staging')
+    if len(set(a.changes)) != len(a.changes):
+        fail('refused: a change is named more than once')
+    with locked(sdir):
+        rows = iter_ledger_unlocked(sdir)
+        shas = {ch: expect(rows, ch, ('READY',))['sha'] for ch in a.changes}
+        lease = load_queue_unlocked(sdir)[1]['slots'].get(staging) or {}
+    if lease.get('status') != 'IDLE':
+        fail(f"refused: the staging slot {staging} is {lease.get('status') or 'missing'} (ticket {lease.get('ticket_id')}); "
+             'land needs it IDLE')
+    head = run_git(primary, 'rev-parse', '--verify', f'refs/heads/{target}^{{commit}}').stdout.strip()
+    tickets, cand, spath, promoted = ','.join(f'{ch}={sha}' for ch, sha in shas.items()), head, None, False
+
+    def landed(ch, sha):  # on the target already, promoted by slots.py promote or by a land stopped before its rows
+        return git_ok(primary, 'merge-base', '--is-ancestor', sha, head) and any(
+            r.get('event') == 'PROMOTE' and r.get('target_branch') == target and isinstance(r.get('tickets'), dict)
+            and sha_eq(r['tickets'].get(ch), sha) for r in rows)
+
+    def pargs(dry):
+        return argparse.Namespace(repo=a.repo, primary=a.primary, candidate=cand, expected_head=head, ticket=None, tickets=tickets,
+                                  target=a.target, wave_ticket=None, allow_governance_change=a.allow_governance_change, dry_run=dry)
+    if not all(landed(ch, sha) for ch, sha in shas.items()):
+        cand = next(iter(shas.values()))
+        if len(shas) > 1 or not git_ok(primary, 'merge-base', '--is-ancestor', head, cand):
+            spath = prepare_staging(a, primary, cfg, staging, head, shas)
+        try:
+            if spath:
+                err = merge_all(primary, spath, head, shas)
+                if err:
+                    fail(err)
+                cand = run_git(spath, 'rev-parse', 'HEAD').stdout.strip()
+            if not gate_kept(sdir, cand, pargs(True)):
+                slots.run_gate(argparse.Namespace(repo=a.repo, primary=a.primary, candidate=cand, base=head, ticket=None, tickets=tickets))
+            slots.run_promote(pargs(a.dry_run))
+            promoted = not a.dry_run
+        finally:
+            if spath:
+                park(sdir, staging, spath, head, promoted)
+    if not a.dry_run:
+        with locked(sdir):
+            for ch, sha in shas.items():
+                append_event_unlocked(sdir, 'DECISION', [('ticket', ch), ('what', f'flow land {ch}'), ('flow', 'land'),
+                                                         ('approved_sha', sha), ('candidate_sha', cand), ('target_branch', target)])
+    print(f"[land] {','.join(shas)} {'dry-run PASS' if a.dry_run else 'PROMOTED'} target={target} candidate={cand}")
+    return 0
+
+
+def when(ts):
+    d = datetime.datetime.fromisoformat(ts)
+    return d if d.tzinfo else d.astimezone()
+
+
+def cmd_report(a, primary, sdir):
+    rows, names, ready, first, runs = iter_ledger_unlocked(sdir), planned(sdir), [], 0, 0
+    for n in names:
+        s = derive(rows, n)
+        t0 = (s['first'] or {}).get('ts')
+        m = {k: int((when(s['at'][k]) - when(t0)).total_seconds() // 60) if t0 and k in s['at'] else None for k in ('READY', 'PROMOTED')}
+        ready += [] if m['READY'] is None else [m['READY']]
+        first += m['READY'] is not None and s['reviews'] == 1
+        runs += s['builds'] - s['own'] + s['reviews']  # --self builds are no model runs
+        to = {k: '-' if v is None else f'{v}m' for k, v in m.items()}
+        print(f"{n} to_ready={to['READY']} to_promoted={to['PROMOTED']} builds={s['builds']} reviews={s['reviews']} "
+              f"fix_round={'yes' if s['builds'] > 1 else 'no'} state={s['state'] or 'UNPLANNED'}")
+    median = f'{statistics.median(ready):g}m' if ready else '-'
+    print(f'total changes={len(names)} model_runs={runs} median_to_ready={median} approved_at_first_review={first}')
+    return 0
+
+
 VERBS = {'plan': cmd_plan, 'start': cmd_start, 'submit': cmd_submit, 'review': cmd_review, 'verdict': cmd_verdict,
-         'fix': cmd_fix, 'stop': cmd_stop, 'next': cmd_next}
+         'fix': cmd_fix, 'stop': cmd_stop, 'next': cmd_next, 'charter': cmd_charter, 'rule': cmd_rule, 'land': cmd_land,
+         'report': cmd_report}
 
 
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding='utf-8', errors='replace')
-    p = argparse.ArgumentParser(prog='flow.py', description='Refinery flow driver: one change from a fixed contract to an approved commit.')
+    p = argparse.ArgumentParser(prog='flow.py', description='Refinery flow driver: changes from a fixed contract to the target branch.')
     p.add_argument('--repo', default='.')
     p.add_argument('--primary', default=None)
     sub = p.add_subparsers(dest='verb', required=True)
     sub.add_parser('plan').add_argument('file')
-    for verb, opts in (('start', ('--slot', '--base', '--model')), ('submit', ('--sha',)), ('review', ('--model',)),
-                       ('verdict', ('--file',)), ('fix', ('--slot', '--model')), ('stop', ('--reason',))):
+    sub.add_parser('charter').add_argument('file')
+    for verb, opts in (('start', ('--slot', '--base')), ('submit', ('--sha',)), ('review', ('--model',)),
+                       ('verdict', ('--file',)), ('fix', ('--slot',)), ('stop', ('--reason',))):
         sp = sub.add_parser(verb)
         sp.add_argument('change')
         for opt in opts:
             sp.add_argument(opt, required=True)
+        if verb in ('start', 'fix'):
+            mode = sp.add_mutually_exclusive_group(required=True)
+            mode.add_argument('--model')
+            mode.add_argument('--self', action='store_true')
         if verb in ('start', 'review', 'fix'):
             sp.add_argument('--task-id', default=None)
         if verb == 'verdict':
             sp.add_argument('--rule', action='append', default=[])
             sp.add_argument('--dismiss', action='append', default=[])
-    sub.add_parser('next').add_argument('change', nargs='?')
+    sp = sub.add_parser('rule')
+    sp.add_argument('text')
+    sp.add_argument('--change', default=None)
+    sp = sub.add_parser('land')
+    sp.add_argument('changes', nargs='+')
+    sp.add_argument('--target', default=None)
+    sp.add_argument('--dry-run', action='store_true')
+    sp.add_argument('--allow-governance-change', action='store_true')
+    sp = sub.add_parser('next')
+    sp.add_argument('change', nargs='?')
+    sp.add_argument('--all', action='store_true')
+    sub.add_parser('report')
     a = p.parse_args(argv)
-    if a.verb != 'plan' and a.change is not None and not ID_RE.match(a.change):
-        fail(f'invalid change id {a.change!r}')
+    for change in [getattr(a, 'change', None), *getattr(a, 'changes', [])]:
+        if change is not None and not ID_RE.match(change):
+            fail(f'invalid change id {change!r}')
     primary = resolve_repo_context(a.repo, a.primary)['primary']
     return VERBS[a.verb](a, primary, state_dir_of(primary))
 
