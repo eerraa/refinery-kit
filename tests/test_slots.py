@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 
 def _rmtree_force(path):
@@ -869,6 +870,192 @@ class TestSlotsAndPromotion(unittest.TestCase):
                 cwd=decoy_cwd, capture_output=True, text=True, encoding='utf-8', env=shim_env,
             )
             self.assertEqual(r_pr.returncode, 0, r_pr.stdout + r_pr.stderr)
+
+    def test_check_strict_warns_unpromotable_approvals_and_missing_or_corrupt_ledger(self):
+        repo = make_team_repo(self.tmp, name='chkreview', integration_branch='dev')
+        sdir = self._bootstrap_and_start(repo, harness='t3-code', lead_model='claude-opus')
+        base = git(repo, 'rev-parse', 'refs/heads/dev')
+
+        # T_OK: approved in run 1, stays valid after a second RUN_START -> no warning.
+        self.assertEqual(run_py(CP_PY, sdir, 'add', 'T_OK', f'base_sha={base}').returncode, 0)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'T_OK', '--reserve').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T_OK', 'task_id=w-ok', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
+        w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
+        with open(os.path.join(w1, 'ok.py'), 'w', encoding='utf-8') as f:
+            f.write('OK = 1\n')
+        git(w1, 'add', 'ok.py')
+        git(w1, 'commit', '-m', 'feat: ok')
+        sha_ok = git(w1, 'rev-parse', 'HEAD')
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=T_OK', 'task_id=w-ok', 'status=READY', f'worker_sha={sha_ok}').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T_OK', 'task_id=r-ok', 'role=review', 'model=gemini-pro', 'slot=w1-readonly', f'review_sha={sha_ok}').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=T_OK', 'task_id=r-ok', 'status=APPROVED').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'REVIEW', 'ticket=T_OK', 'task_id=r-ok', f'candidate_sha={sha_ok}', 'verdict=APPROVED').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'set', 'T_OK', 'status=APPROVED', f'approved_sha={sha_ok}').returncode, 0)
+
+        # T_BAD: unpromoted commit with approved_sha set in QUEUE.json but no REVIEW in ledger -> 1 warning.
+        self.assertEqual(run_py(CP_PY, sdir, 'add', 'T_BAD', f'base_sha={base}').returncode, 0)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w2', '--base', base, '--ticket', 'T_BAD', '--reserve').returncode, 0)
+        w2 = os.path.join(repo, '.refinery', 'worktrees', 'w2')
+        with open(os.path.join(w2, 'bad.py'), 'w', encoding='utf-8') as f:
+            f.write('BAD = 1\n')
+        git(w2, 'add', 'bad.py')
+        git(w2, 'commit', '-m', 'feat: bad')
+        sha_bad = git(w2, 'rev-parse', 'HEAD')
+        self.assertEqual(run_py(CP_PY, sdir, 'set', 'slot:w2', 'status=IDLE').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'set', 'T_BAD', 'status=APPROVED', f'approved_sha={sha_bad}').returncode, 0)
+
+        # T_PROM: already an ancestor of dev (base) with no review -> skipped (already promoted).
+        self.assertEqual(run_py(CP_PY, sdir, 'add', 'T_PROM', 'status=PROMOTED', f'approved_sha={base}').returncode, 0)
+        # T_SHORT: non-full approved_sha -> skipped.
+        self.assertEqual(run_py(CP_PY, sdir, 'add', 'T_SHORT', 'status=IN_PROGRESS', 'approved_sha=deadbeef').returncode, 0)
+
+        # Second RUN_START: T_OK still resolves cleanly; only T_BAD warns!
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'RUN_START', 'harness=t3-code', 'lead_model=claude-opus', 'goal=s2').returncode, 0)
+
+        # Hold .cp.lock to prove check.py --strict adds no lock of its own (C1 read-only / unlocked).
+        sys.path.insert(0, REF_SCRIPTS)
+        import _fs as ref_fs  # noqa: E402
+        with open(os.path.join(sdir, 'QUEUE.json'), 'rb') as f:
+            q_before = f.read()
+        with open(os.path.join(sdir, 'MERGE_LEDGER.jsonl'), 'rb') as f:
+            l_before = f.read()
+        with ref_fs.file_lock(os.path.join(sdir, '.cp.lock'), timeout=2.0):
+            r = run_py(CHECK_PY, '--repo', repo, '--strict', '--json')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        self.assertTrue(data['ok'])
+        self.assertEqual(data['errors'], [])
+        self.assertEqual(len(data['warnings']), 1, data['warnings'])
+        w0 = data['warnings'][0]
+        self.assertIn('T_BAD', w0)
+        self.assertIn(sha_bad[:12], w0)
+        self.assertIn('no REVIEW event', w0)
+        with open(os.path.join(sdir, 'QUEUE.json'), 'rb') as f:
+            self.assertEqual(f.read(), q_before)
+        with open(os.path.join(sdir, 'MERGE_LEDGER.jsonl'), 'rb') as f:
+            self.assertEqual(f.read(), l_before)
+
+        # C2: corrupt ledger -> one warning, never a crash or error.
+        ledger_path = os.path.join(sdir, 'MERGE_LEDGER.jsonl')
+        with open(ledger_path, 'w', encoding='utf-8') as f:
+            f.write('{corrupt-json\n')
+        r_corrupt = run_py(CHECK_PY, '--repo', repo, '--strict', '--json')
+        self.assertEqual(r_corrupt.returncode, 0, r_corrupt.stdout + r_corrupt.stderr)
+        self.assertEqual(r_corrupt.stderr, '')
+        d_corrupt = json.loads(r_corrupt.stdout)
+        self.assertTrue(d_corrupt['ok'])
+        self.assertEqual(d_corrupt['errors'], [])
+        self.assertEqual(len(d_corrupt['warnings']), 1, d_corrupt['warnings'])
+
+        # C2: missing ledger -> one warning, never a crash or error.
+        os.remove(ledger_path)
+        r_miss = run_py(CHECK_PY, '--repo', repo, '--strict', '--json')
+        self.assertEqual(r_miss.returncode, 0, r_miss.stdout + r_miss.stderr)
+        self.assertEqual(r_miss.stderr, '')
+        d_miss = json.loads(r_miss.stdout)
+        self.assertTrue(d_miss['ok'])
+        self.assertEqual(d_miss['errors'], [])
+        self.assertEqual(len(d_miss['warnings']), 1, d_miss['warnings'])
+
+    def test_check_strict_warns_on_ledger_recursion_error(self):
+        repo = make_team_repo(self.tmp, name='chkrec', integration_branch='dev')
+        sdir = self._bootstrap_and_start(repo, harness='t3-code', lead_model='claude-opus')
+        ledger_path = os.path.join(sdir, 'MERGE_LEDGER.jsonl')
+        with open(ledger_path, 'w', encoding='utf-8') as f:
+            f.write('{"event": "DECISION", "trigger_recursion": true}\n')
+
+        if REF_SCRIPTS not in sys.path:
+            sys.path.insert(0, REF_SCRIPTS)
+        import check as check_mod  # noqa: E402
+
+        real_loads = json.loads
+
+        def _boom_on_sentinel(s, *a, **kw):
+            if 'trigger_recursion' in s:
+                raise RecursionError('maximum recursion depth exceeded')
+            return real_loads(s, *a, **kw)
+
+        with unittest.mock.patch.object(check_mod.json, 'loads', side_effect=_boom_on_sentinel):
+            rows, err = check_mod._read_ledger_unlocked_safe(sdir)
+            self.assertIsNone(rows)
+            self.assertIn('unreadable', err)
+            res = check_mod.run_checks(repo, None, bootstrap=False)
+        self.assertTrue(res['ok'], res)
+        self.assertEqual(res['errors'], [])
+        self.assertEqual(len(res['warnings']), 1, res['warnings'])
+        self.assertIn('unreadable', res['warnings'][0])
+
+    def test_check_strict_warns_on_deeply_nested_task_id_without_traceback(self):
+        repo = make_team_repo(self.tmp, name='chkdeep', integration_branch='dev')
+        sdir = self._bootstrap_and_start(repo, harness='t3-code', lead_model='claude-opus')
+        base = git(repo, 'rev-parse', 'refs/heads/dev')
+
+        self.assertEqual(run_py(CP_PY, sdir, 'add', 'T_DEEP', f'base_sha={base}').returncode, 0)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'T_DEEP', '--reserve').returncode, 0)
+        w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
+        with open(os.path.join(w1, 'deep.py'), 'w', encoding='utf-8') as f:
+            f.write('DEEP = 1\n')
+        git(w1, 'add', 'deep.py')
+        git(w1, 'commit', '-m', 'feat: deep task id')
+        sha_deep = git(w1, 'rev-parse', 'HEAD')
+        self.assertEqual(run_py(CP_PY, sdir, 'set', 'slot:w1', 'status=IDLE').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'set', 'T_DEEP', 'status=APPROVED', f'approved_sha={sha_deep}').returncode, 0)
+
+        deep_tid = json.loads('[' * 600 + '1' + ']' * 600)
+        ledger_path = os.path.join(sdir, 'MERGE_LEDGER.jsonl')
+        with open(ledger_path, 'a', encoding='utf-8', newline='\n') as f:
+            for row in (
+                {'event': 'DISPATCH', 'ticket': 'T_DEEP', 'task_id': deep_tid, 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
+                {'event': 'RECEIPT', 'ticket': 'T_DEEP', 'task_id': deep_tid, 'status': 'READY', 'worker_sha': sha_deep},
+                {'event': 'REVIEW', 'ticket': 'T_DEEP', 'candidate_sha': sha_deep, 'verdict': 'APPROVED', 'lead_fast_path': True},
+            ):
+                f.write(json.dumps(row) + '\n')
+
+        r = run_py(CHECK_PY, '--repo', repo, '--strict', '--json')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stderr, '')
+        data = json.loads(r.stdout)
+        self.assertTrue(data['ok'], data)
+        self.assertEqual(data['errors'], [])
+        self.assertEqual(len(data['warnings']), 1, data['warnings'])
+        self.assertIn('T_DEEP', data['warnings'][0])
+        self.assertIn(sha_deep[:12], data['warnings'][0])
+
+    def test_check_strict_warns_non_string_queue_ticket_id_without_borrowing_string_chain(self):
+        repo = make_team_repo(self.tmp, name='chkintid', integration_branch='dev')
+        sdir = self._bootstrap_and_start(repo, harness='t3-code', lead_model='claude-opus')
+        base = git(repo, 'rev-parse', 'refs/heads/dev')
+
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', '1', '--reserve').returncode, 0)
+        w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
+        with open(os.path.join(w1, 'one.py'), 'w', encoding='utf-8') as f:
+            f.write('ONE = 1\n')
+        git(w1, 'add', 'one.py')
+        git(w1, 'commit', '-m', 'feat: ticket one')
+        sha1 = git(w1, 'rev-parse', 'HEAD')
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=1', 'task_id=w-1', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=1', 'task_id=w-1', 'status=READY', f'worker_sha={sha1}').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=1', 'task_id=r-1', 'role=review', 'model=gemini-pro', 'slot=w1-readonly', f'review_sha={sha1}').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=1', 'task_id=r-1', 'status=APPROVED').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'REVIEW', 'ticket=1', 'task_id=r-1', f'candidate_sha={sha1}', 'verdict=APPROVED').returncode, 0)
+
+        # Store a queue ticket with integer id 1 and approved_sha=sha1 (not string "1").
+        q_path = os.path.join(sdir, 'QUEUE.json')
+        with open(q_path, encoding='utf-8') as f:
+            q = json.load(f)
+        q['tickets'].append({'id': 1, 'status': 'APPROVED', 'approved_sha': sha1})
+        with open(q_path, 'w', encoding='utf-8') as f:
+            json.dump(q, f, indent=2)
+
+        r = run_py(CHECK_PY, '--repo', repo, '--strict', '--json')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stderr, '')
+        data = json.loads(r.stdout)
+        self.assertTrue(data['ok'], data)
+        self.assertEqual(data['errors'], [])
+        self.assertEqual(len(data['warnings']), 1, data['warnings'])
+        self.assertIn(sha1[:12], data['warnings'][0])
+        self.assertIn('non-empty string', data['warnings'][0])
 
 
 if __name__ == '__main__':

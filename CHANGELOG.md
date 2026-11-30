@@ -2,6 +2,15 @@
 
 All notable changes to `refinery-kit` are documented in this file.
 
+## [1.2.3] - 2026-11-30
+
+### Fixed
+- **Review-chain persistence across `RUN_START` (`skills/refinery/scripts/_review.py`, `references/review.md`, `references/escalation.md`)**: Resolve the latest `REVIEW` for `(ticket, candidate_sha)` across the full ledger under its preceding `RUN_START` and allow chain rows from earlier runs, while ignoring rows without a preceding `RUN_START`, keeping cross-run `REWORK` invalidation, and requiring every chain row and the `REVIEW` to be under Full runs so degraded approvals never carry `family_independent=true` into a Full run.
+- **Writer author-family union and `role=evidence` (`skills/refinery/scripts/_review.py`, `_state.py`, `SKILL.md`, `references/review.md`)**: Compute independence (delegated and Lead fast-path) against the union of model families across all writer `DISPATCH`/`RECEIPT` pairs at `(ticket, candidate_sha)` (keeping `author_family` as the earliest writer's family, recording sorted `author_families` when multiple families exist, and refusing empty models), and add `role=evidence` for check-only runs that bind/release slot leases without counting as an author, reviewer, writer metric, or rework round.
+- **Read-only startup warning for unpromotable approvals (`skills/refinery/scripts/check.py`)**: In `--strict` mode, emit one warning (never an error) per unpromoted `QUEUE.json` ticket with a full-SHA `approved_sha` whose review chain fails promote-path validation, and emit one warning without crashing when `MERGE_LEDGER.jsonl` is missing or unreadable, using unlocked reads only.
+- **Verdict-status enforcement on review receipts (`skills/refinery/scripts/_state.py`, `_review.py`, `SKILL.md`, `references/review.md`)**: Require new review `RECEIPT` statuses to begin with `APPROVED`, `REWORK`, `BLOCKED`, `CANCELLED`, or `FAILED` (matching `review_sha` when supplied) and require delegated `REVIEW` appends to match the reviewer `RECEIPT` status token, without rewriting or re-validating stored rows on load; on the promote path, `APPROVED` still requires an `APPROVED` receipt and a non-`APPROVED` latest verdict is refused before any `REWORK` receipt-status check.
+- **Exact `REVIEW` `task_id` matching (`skills/refinery/scripts/_review.py`)**: A `REVIEW` `task_id` is compared exactly without stripping, so a value with surrounding spaces no longer matches its `DISPATCH`.
+
 ## [1.2.2] - 2026-11-29
 
 ### Fixed

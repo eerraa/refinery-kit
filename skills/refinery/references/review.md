@@ -19,10 +19,13 @@ Style preferences, speculative refactors, and unreachable synthetic contrivances
   - **No Lead fast-path** regardless of diff size.
   - **No self-approval**: Reviewer MUST be a fresh-context read-only subagent distinct from both Lead and Writer (`task_id != author_task_id`).
   - `cp.py` deterministically records `family_independent=false` and refuses forged `true`.
+- **Author attribution & `role=evidence`**:
+  - The author of `(ticket, candidate_sha)` is the writer `DISPATCH`/`RECEIPT` chain for that SHA; if multiple writer receipts exist at the SHA, independence is checked against the union of their model families (including Lead fast-path).
+  - Use `role=evidence` for check-only runs on an existing commit: it binds and releases a slot lease like a writer, commits nothing, and is never counted as an author or reviewer.
 - **Single-verdict SHA binding**:
   - Every review `DISPATCH` records `review_sha=<candidate_sha>` and `role=review`.
-  - Every review `task_id` emits at most ONE terminal `REVIEW` verdict matching its `RECEIPT` status and `review_sha`.
-  - Any subsequent `REWORK` on `(ticket, candidate_sha)` invalidates earlier `APPROVED` records for that SHA.
+  - Every new review `RECEIPT` must start with `status` in `APPROVED`, `REWORK`, `BLOCKED`, `CANCELLED`, or `FAILED` (and match the `DISPATCH`'s `review_sha` if provided); every review `task_id` emits at most ONE terminal `REVIEW` whose verdict equals its `RECEIPT` status token.
+  - Valid review chains survive later `RUN_START` events across restarts; any later `REWORK` on `(ticket, candidate_sha)` in any run invalidates earlier `APPROVED` records for that SHA, and degraded approvals (`family_independent=false`) do not carry into a Full run.
 
 ## 3. Re-Review & Cap-2 Termination Rules
 - **Re-review after `REWORK`**: Dispatch a **fresh** reviewer delegate (never reuse/message the old review thread) supplying prior finding IDs and the fix commit range (`old_sha..new_sha`). Audit only prior findings plus fix-induced regressions; do not re-run unchanged passing worker tests.
