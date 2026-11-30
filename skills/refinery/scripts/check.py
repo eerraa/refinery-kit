@@ -23,6 +23,7 @@ from _git import (  # noqa: E402
     run_git,
 )
 from _gate import gate_lock  # noqa: E402
+from _review import is_full_sha, resolve_review  # noqa: E402
 from _state import load_queue_unlocked, locked  # noqa: E402
 from _trust import (  # noqa: E402
     JOURNAL_FILENAME,
@@ -45,6 +46,26 @@ MAX_ENVELOPE_LINES = 40
 def _read_text(path):
     with open(path, encoding='utf-8') as f:
         return f.read()
+
+
+def _read_ledger_unlocked_safe(state_dir):
+    path = os.path.join(state_dir, 'MERGE_LEDGER.jsonl')
+    if not os.path.isfile(path):
+        return None, f'missing {path}'
+    rows = []
+    try:
+        with open(path, encoding='utf-8') as f:
+            for i, line in enumerate(f, 1):
+                s = line.strip()
+                if not s:
+                    continue
+                obj = json.loads(s)
+                if not isinstance(obj, dict):
+                    return None, f'non-object JSONL row in {path}:{i}'
+                rows.append(obj)
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        return None, f'unreadable {path}: {e}'
+    return rows, None
 
 
 def _iter_strings(obj):
@@ -258,10 +279,28 @@ def run_checks(repo, explicit_primary, bootstrap=False):
         reg_paths = {os.path.realpath(e['path']) for e in reg}
         managed = {os.path.realpath(primary)}
         integ_br = str(cfg.get('integration_branch') or cfg.get('default_branch') or 'main')
+        p_live = run_git(primary, 'rev-parse', '--verify', '--quiet', f'refs/heads/{integ_br}', check=False)
+        integ_head_live = p_live.stdout.strip() if p_live.returncode == 0 else None
         if q is not None and q.get('integration_head'):
-            p_live = run_git(primary, 'rev-parse', '--verify', '--quiet', f'refs/heads/{integ_br}', check=False)
-            if p_live.returncode == 0 and p_live.stdout.strip() != str(q['integration_head']).strip():
-                warnings.append(f'integration_head drift: QUEUE.json has {str(q["integration_head"])[:12]} vs refs/heads/{integ_br} at {p_live.stdout.strip()[:12]}')
+            if integ_head_live and integ_head_live != str(q['integration_head']).strip():
+                warnings.append(f'integration_head drift: QUEUE.json has {str(q["integration_head"])[:12]} vs refs/heads/{integ_br} at {integ_head_live[:12]}')
+        if q is not None:
+            ledger_rows, ledger_err = _read_ledger_unlocked_safe(sdir)
+            if ledger_err:
+                warnings.append(f'review check skipped: {ledger_err}')
+            else:
+                for t in q.get('tickets') or []:
+                    if not isinstance(t, dict):
+                        continue
+                    app_sha = str(t.get('approved_sha') or '').strip()
+                    if not is_full_sha(app_sha):
+                        continue
+                    if integ_head_live and run_git(primary, 'merge-base', '--is-ancestor', app_sha, integ_head_live, check=False).returncode == 0:
+                        continue
+                    tid = str(t.get('id') or '?')
+                    _, rev_err = resolve_review(ledger_rows, tid, app_sha, require_full_independence=True)
+                    if rev_err:
+                        warnings.append(f'unpromotable approved ticket {tid}@{app_sha[:12]}: {rev_err}')
         integ_wt = find_checked_out_worktree_for_branch(primary, integ_br)
         if integ_wt:
             managed.add(integ_wt)

@@ -426,5 +426,395 @@ class TestInferFamily(unittest.TestCase):
                 self.assertEqual(review.infer_family(model), expected)
 
 
+class TestReviewRecordIntegrity(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='refinery-r1-')
+        self.addCleanup(lambda: _rmtree_force(self.tmp))
+        self.q_path = os.path.join(self.tmp, 'QUEUE.json')
+        self.l_path = os.path.join(self.tmp, 'MERGE_LEDGER.jsonl')
+        self.assertEqual(run_tool(CP_PY, self.tmp, 'init').returncode, 0)
+        with open(self.q_path, encoding='utf-8') as f:
+            q = json.load(f)
+        q['slots'] = {
+            'w1': {'status': 'IDLE', 'ticket_id': None, 'reason': 'init'},
+            'w2': {'status': 'IDLE', 'ticket_id': None, 'reason': 'init'},
+        }
+        with open(self.q_path, 'w', encoding='utf-8') as f:
+            json.dump(q, f, indent=2)
+        spec = importlib.util.spec_from_file_location('_refinery_review_r1', os.path.join(REF_SCRIPTS, '_review.py'))
+        self.review = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.review)
+
+    def _load_q(self):
+        with open(self.q_path, encoding='utf-8') as f:
+            return json.load(f)
+
+    def _reserve_slot(self, slot, ticket):
+        q = self._load_q()
+        q['slots'][slot] = {'status': 'IN_PROGRESS', 'ticket_id': ticket, 'dispatch_state': 'PREPARED'}
+        with open(self.q_path, 'w', encoding='utf-8') as f:
+            json.dump(q, f, indent=2)
+
+    def _load_rows(self):
+        rows = []
+        with open(self.l_path, encoding='utf-8') as f:
+            for line in f:
+                s = line.strip()
+                if s:
+                    rows.append(json.loads(s))
+        return rows
+
+    def _cp(self, *args):
+        return run_tool(CP_PY, self.tmp, *args)
+
+    def test_ra_a1_a2_review_chain_survives_later_run_start(self):
+        sha = '1' * 40
+        sha_fp = '2' * 40
+        # R-A / A1: approved chain in run 1 survives a later RUN_START on the promote path.
+        self.assertEqual(self._cp('event', 'RUN_START', 'harness=t3-code', 'lead_model=claude-opus', 'goal=s1').returncode, 0)
+        self._reserve_slot('w1', 'T1')
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=T1', 'task_id=w-1', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=T1', 'task_id=w-1', 'status=READY', f'worker_sha={sha}').returncode, 0)
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=T1', 'task_id=r-1', 'role=review', 'model=gemini-pro', 'slot=w1-readonly', f'review_sha={sha}').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=T1', 'task_id=r-1', 'status=APPROVED').returncode, 0)
+        self.assertEqual(self._cp('event', 'REVIEW', 'ticket=T1', 'task_id=r-1', f'candidate_sha={sha}', 'verdict=APPROVED').returncode, 0)
+
+        info1, err1 = self.review.resolve_review(self._load_rows(), 'T1', sha)
+        self.assertIsNone(err1)
+        self.assertTrue(info1['family_independent'])
+
+        # Fast-path approval under run 1 (lead=claude-opus vs author=openai).
+        self._reserve_slot('w2', 'T2')
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=T2', 'task_id=w-2', 'role=implementation', 'model=openai/gpt-pro', 'slot=w2').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=T2', 'task_id=w-2', 'status=READY', f'worker_sha={sha_fp}').returncode, 0)
+        self.assertEqual(self._cp('event', 'REVIEW', 'ticket=T2', f'candidate_sha={sha_fp}', 'verdict=APPROVED', 'lead_fast_path:=true').returncode, 0)
+
+        # Second RUN_START with lead_model in the author's family (openai): both T1 and T2 still resolve under run 1 (A1, A2).
+        self.assertEqual(self._cp('event', 'RUN_START', 'harness=t3-code', 'lead_model=openai/gpt-pro', 'goal=s2').returncode, 0)
+        rows = self._load_rows()
+        info_after, err_after = self.review.resolve_review(rows, 'T1', sha)
+        self.assertIsNone(err_after)
+        self.assertTrue(info_after['family_independent'])
+        info_fp, err_fp = self.review.resolve_review(rows, 'T2', sha_fp)
+        self.assertIsNone(err_fp)
+        self.assertTrue(info_fp['family_independent'])
+        self.assertEqual(info_fp['reviewer_family'], 'claude')
+
+        # A2: a row that no RUN_START precedes is not a chain row.
+        sha_pre = '3' * 40
+        pre_rows = [
+            {'event': 'DISPATCH', 'ticket': 'TPRE', 'task_id': 'pre-w', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': 'TPRE', 'task_id': 'pre-w', 'status': 'READY', 'worker_sha': sha_pre},
+            {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'claude-opus'},
+            {'event': 'DISPATCH', 'ticket': 'TPRE', 'task_id': 'pre-r', 'role': 'review', 'model': 'gemini-pro', 'slot': 'w1-readonly', 'review_sha': sha_pre},
+            {'event': 'RECEIPT', 'ticket': 'TPRE', 'task_id': 'pre-r', 'status': 'APPROVED'},
+            {'event': 'REVIEW', 'ticket': 'TPRE', 'task_id': 'pre-r', 'candidate_sha': sha_pre, 'verdict': 'APPROVED'},
+        ]
+        info_pre, err_pre = self.review.resolve_review(pre_rows, 'TPRE', sha_pre)
+        self.assertIsNone(info_pre)
+        self.assertIn('writer DISPATCH+RECEIPT', err_pre)
+
+    def test_a3_append_path_accepts_chain_rows_before_latest_run_start(self):
+        sha = '4' * 40
+        self.assertEqual(self._cp('event', 'RUN_START', 'harness=t3-code', 'lead_model=claude-opus', 'goal=s1').returncode, 0)
+        self._reserve_slot('w1', 'T1')
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=T1', 'task_id=w-1', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=T1', 'task_id=w-1', 'status=READY', f'worker_sha={sha}').returncode, 0)
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=T1', 'task_id=r-1', 'role=review', 'model=gemini-pro', 'slot=w1-readonly', f'review_sha={sha}').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=T1', 'task_id=r-1', 'status=APPROVED').returncode, 0)
+        # Restart between receipt and verdict
+        self.assertEqual(self._cp('event', 'RUN_START', 'harness=t3-code', 'lead_model=claude-opus', 'goal=s2').returncode, 0)
+        r = self._cp('event', 'REVIEW', 'ticket=T1', 'task_id=r-1', f'candidate_sha={sha}', 'verdict=APPROVED')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rec = json.loads(r.stdout.strip())
+        self.assertTrue(rec['family_independent'])
+        self.assertEqual(rec['author_family'], 'openai')
+        self.assertEqual(rec['reviewer_family'], 'google')
+
+    def test_a4_later_rework_in_later_run_defeats_earlier_approved(self):
+        sha = '5' * 40
+        self.assertEqual(self._cp('event', 'RUN_START', 'harness=t3-code', 'lead_model=claude-opus', 'goal=s1').returncode, 0)
+        self._reserve_slot('w1', 'T1')
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=T1', 'task_id=w-1', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=T1', 'task_id=w-1', 'status=READY', f'worker_sha={sha}').returncode, 0)
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=T1', 'task_id=r-1', 'role=review', 'model=gemini-pro', 'slot=w1-readonly', f'review_sha={sha}').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=T1', 'task_id=r-1', 'status=APPROVED').returncode, 0)
+        self.assertEqual(self._cp('event', 'REVIEW', 'ticket=T1', 'task_id=r-1', f'candidate_sha={sha}', 'verdict=APPROVED').returncode, 0)
+
+        self.assertEqual(self._cp('event', 'RUN_START', 'harness=t3-code', 'lead_model=claude-opus', 'goal=s2').returncode, 0)
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=T1', 'task_id=r-2', 'role=review', 'model=gemini-pro', 'slot=w1-readonly', f'review_sha={sha}').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=T1', 'task_id=r-2', 'status=REWORK').returncode, 0)
+        self.assertEqual(self._cp('event', 'REVIEW', 'ticket=T1', 'task_id=r-2', f'candidate_sha={sha}', 'verdict=REWORK').returncode, 0)
+
+        info, err = self.review.resolve_review(self._load_rows(), 'T1', sha)
+        self.assertIsNone(info)
+        self.assertIn('not APPROVED', err)
+
+    def test_a5_a6_degraded_not_inherited_full_survives_degraded_and_no_run_start(self):
+        sha_deg = '6' * 40
+        sha_full = '7' * 40
+        # A6: no RUN_START refused as today
+        info_empty, err_empty = self.review.resolve_review([], 'T1', sha_deg)
+        self.assertIsNone(info_empty)
+        self.assertIn('missing RUN_START', err_empty)
+
+        # Degraded approval in run 1 -> valid while latest run is degraded, refused once latest run is Full (A5).
+        self.assertEqual(self._cp('event', 'RUN_START', 'harness=claude-code', 'lead_model=claude-opus', 'goal=deg').returncode, 0)
+        self._reserve_slot('w1', 'TDEG')
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TDEG', 'task_id=wd', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TDEG', 'task_id=wd', 'status=READY', f'worker_sha={sha_deg}').returncode, 0)
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TDEG', 'task_id=rd', 'role=review', 'model=gemini-pro', 'slot=w1-readonly', f'review_sha={sha_deg}').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TDEG', 'task_id=rd', 'status=APPROVED').returncode, 0)
+        self.assertEqual(self._cp('event', 'REVIEW', 'ticket=TDEG', 'task_id=rd', f'candidate_sha={sha_deg}', 'verdict=APPROVED').returncode, 0)
+
+        info_d1, err_d1 = self.review.resolve_review(self._load_rows(), 'TDEG', sha_deg)
+        self.assertIsNone(err_d1)
+        self.assertFalse(info_d1['family_independent'])
+
+        # Run 2 is Full: TDEG must now be refused when require_full_independence=True; TFULL recorded here is independent.
+        self.assertEqual(self._cp('event', 'RUN_START', 'harness=t3-code', 'lead_model=claude-opus', 'goal=full').returncode, 0)
+        info_d2, err_d2 = self.review.resolve_review(self._load_rows(), 'TDEG', sha_deg, require_full_independence=True)
+        self.assertIsNone(info_d2)
+        self.assertIn('family_independent=true', err_d2)
+
+        self._reserve_slot('w2', 'TFULL')
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TFULL', 'task_id=wf', 'role=implementation', 'model=openai/gpt-pro', 'slot=w2').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TFULL', 'task_id=wf', 'status=READY', f'worker_sha={sha_full}').returncode, 0)
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TFULL', 'task_id=rf', 'role=review', 'model=gemini-pro', 'slot=w2-readonly', f'review_sha={sha_full}').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TFULL', 'task_id=rf', 'status=APPROVED').returncode, 0)
+        self.assertEqual(self._cp('event', 'REVIEW', 'ticket=TFULL', 'task_id=rf', f'candidate_sha={sha_full}', 'verdict=APPROVED').returncode, 0)
+
+        # Run 3 is Degraded again: TFULL recorded under Full harness with independence true stays valid (A5).
+        self.assertEqual(self._cp('event', 'RUN_START', 'harness=codex-cli', 'lead_model=openai/gpt-pro', 'goal=deg2').returncode, 0)
+        info_f3, err_f3 = self.review.resolve_review(self._load_rows(), 'TFULL', sha_full, require_full_independence=True)
+        self.assertIsNone(err_f3)
+        self.assertTrue(info_f3['family_independent'])
+
+    def test_a7_degraded_run_anywhere_in_chain_disables_independence(self):
+        sha = '8' * 40
+        rs_full = {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'claude-opus'}
+        rs_deg = {'event': 'RUN_START', 'harness': 'claude-code', 'lead_model': 'claude-opus'}
+        w_disp = {'event': 'DISPATCH', 'ticket': 'T1', 'task_id': 'w1', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'}
+        w_rcpt = {'event': 'RECEIPT', 'ticket': 'T1', 'task_id': 'w1', 'status': 'READY', 'worker_sha': sha}
+        r_disp = {'event': 'DISPATCH', 'ticket': 'T1', 'task_id': 'r1', 'role': 'review', 'model': 'gemini-pro', 'slot': 'w1-readonly', 'review_sha': sha}
+        r_rcpt = {'event': 'RECEIPT', 'ticket': 'T1', 'task_id': 'r1', 'status': 'APPROVED'}
+        rev = {'event': 'REVIEW', 'ticket': 'T1', 'task_id': 'r1', 'candidate_sha': sha, 'verdict': 'APPROVED'}
+
+        cases = {
+            'writer_dispatch_degraded': [rs_deg, w_disp, rs_full, w_rcpt, r_disp, r_rcpt],
+            'writer_receipt_degraded': [rs_full, w_disp, rs_deg, w_rcpt, rs_full, r_disp, r_rcpt],
+            'reviewer_dispatch_degraded': [rs_full, w_disp, w_rcpt, rs_deg, r_disp, rs_full, r_rcpt],
+            'reviewer_receipt_degraded': [rs_full, w_disp, w_rcpt, r_disp, rs_deg, r_rcpt, rs_full],
+        }
+        for name, prefix in cases.items():
+            with self.subTest(case=name):
+                # Append path under Full latest RUN_START must refuse (and never yield family_independent=true)
+                info_req, err_req = self.review.resolve_review(prefix, 'T1', sha, pending_review=dict(rev), require_full_independence=True)
+                self.assertIsNone(info_req)
+                self.assertIn('family_independent=true', err_req)
+                info_noreq, err_noreq = self.review.resolve_review(prefix, 'T1', sha, pending_review=dict(rev), require_full_independence=False)
+                self.assertIsNone(err_noreq)
+                self.assertFalse(info_noreq['family_independent'])
+
+        # Degraded writer + Full lead_fast_path must also be refused
+        fp_prefix = [rs_deg, w_disp, w_rcpt, rs_full]
+        fp_rev = {'event': 'REVIEW', 'ticket': 'T1', 'candidate_sha': sha, 'verdict': 'APPROVED', 'lead_fast_path': True}
+        info_fp, err_fp = self.review.resolve_review(fp_prefix, 'T1', sha, pending_review=fp_rev, require_full_independence=True)
+        self.assertIsNone(info_fp)
+        self.assertIsNotNone(err_fp)
+
+    def test_rb_b1_b2_b3_b4_author_union_and_evidence_role(self):
+        sha1 = '9' * 40
+        sha2 = 'a' * 40
+        sha3 = 'b' * 40
+        # B1: role_kind('evidence') == 'evidence'
+        self.assertEqual(self.review.role_kind('evidence'), 'evidence')
+        self.assertEqual(self.review.role_kind('EVIDENCE'), 'evidence')
+
+        self.assertEqual(self._cp('event', 'RUN_START', 'harness=t3-code', 'lead_model=gemini-pro', 'goal=rb').returncode, 0)
+
+        # R-B part 1 + B2 + B3: writer(openai) + role=test(gemini) -> openai review refused naming both; claude accepted with author_families.
+        self._reserve_slot('w1', 'TRB1')
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TRB1', 'task_id=w-rb1', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TRB1', 'task_id=w-rb1', 'status=READY', f'worker_sha={sha1}').returncode, 0)
+        self._reserve_slot('w1', 'TRB1')
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TRB1', 'task_id=t-rb1', 'role=test', 'model=gemini-pro', 'slot=w1').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TRB1', 'task_id=t-rb1', 'status=READY', f'worker_sha={sha1}').returncode, 0)
+
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TRB1', 'task_id=r-oai', 'role=review', 'model=openai/gpt-pro', 'slot=w1-readonly', f'review_sha={sha1}').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TRB1', 'task_id=r-oai', 'status=APPROVED').returncode, 0)
+        r_ref = self._cp('event', 'REVIEW', 'ticket=TRB1', 'task_id=r-oai', f'candidate_sha={sha1}', 'verdict=APPROVED')
+        self.assertNotEqual(r_ref.returncode, 0)
+        self.assertIn('google', r_ref.stderr)
+        self.assertIn('openai', r_ref.stderr)
+
+        # B4: lead_fast_path with lead_model=gemini-pro (in writer union {google, openai}) is refused naming both
+        r_fp_bad = self._cp('event', 'REVIEW', 'ticket=TRB1', f'candidate_sha={sha1}', 'verdict=APPROVED', 'lead_fast_path:=true')
+        self.assertNotEqual(r_fp_bad.returncode, 0)
+        self.assertIn('google', r_fp_bad.stderr)
+        self.assertIn('openai', r_fp_bad.stderr)
+
+        # B4: lead_fast_path with lead_model outside writer union (claude) succeeds and records author_families
+        rows_fp_ok = [
+            {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'claude-opus'},
+            {'event': 'DISPATCH', 'ticket': 'TFP', 'task_id': 'wfp1', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': 'TFP', 'task_id': 'wfp1', 'status': 'READY', 'worker_sha': sha1},
+            {'event': 'DISPATCH', 'ticket': 'TFP', 'task_id': 'wfp2', 'role': 'test', 'model': 'gemini-pro', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': 'TFP', 'task_id': 'wfp2', 'status': 'READY', 'worker_sha': sha1},
+        ]
+        info_fp_ok, err_fp_ok = self.review.resolve_review(
+            rows_fp_ok, 'TFP', sha1,
+            pending_review={'event': 'REVIEW', 'ticket': 'TFP', 'candidate_sha': sha1, 'verdict': 'APPROVED', 'lead_fast_path': True},
+        )
+        self.assertIsNone(err_fp_ok)
+        self.assertTrue(info_fp_ok['family_independent'])
+        self.assertEqual(info_fp_ok['author_family'], 'openai')
+        self.assertEqual(info_fp_ok['author_families'], ['google', 'openai'])
+
+        # Distinct family reviewer (claude) is accepted; author_family stays earliest ('openai') and author_families is sorted list.
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TRB1', 'task_id=r-cl', 'role=review', 'model=claude-opus', 'slot=w1-readonly', f'review_sha={sha1}').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TRB1', 'task_id=r-cl', 'status=APPROVED').returncode, 0)
+        r_ok = self._cp('event', 'REVIEW', 'ticket=TRB1', 'task_id=r-cl', f'candidate_sha={sha1}', 'verdict=APPROVED')
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        rec = json.loads(r_ok.stdout.strip())
+        self.assertTrue(rec['family_independent'])
+        self.assertEqual(rec['author_family'], 'openai')
+        self.assertEqual(rec['author_families'], ['google', 'openai'])
+
+        # R-B parts 2 & 3 + B1 slot lease behavior: role=evidence binds and releases slot, is never author or reviewer.
+        self._reserve_slot('w2', 'TRB2')
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TRB2', 'task_id=w-rb2', 'role=implementation', 'model=openai/gpt-pro', 'slot=w2').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TRB2', 'task_id=w-rb2', 'status=READY', f'worker_sha={sha2}').returncode, 0)
+
+        self._reserve_slot('w2', 'TRB2')
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TRB2', 'task_id=ev-rb2', 'role=evidence', 'model=gemini-pro', 'slot=w2').returncode, 0)
+        slot_mid = self._load_q()['slots']['w2']
+        self.assertEqual(slot_mid['task_id'], 'ev-rb2')
+        self.assertEqual(slot_mid['dispatch_state'], 'DISPATCHED')
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TRB2', 'task_id=ev-rb2', 'status=READY', f'worker_sha={sha2}').returncode, 0)
+        self.assertEqual(self._load_q()['slots']['w2']['status'], 'IDLE')
+
+        # Part 3: with role=evidence, an openai reviewer is STILL refused.
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TRB2', 'task_id=r2-oai', 'role=review', 'model=openai/gpt-pro', 'slot=w2-readonly', f'review_sha={sha2}').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TRB2', 'task_id=r2-oai', 'status=APPROVED').returncode, 0)
+        self.assertNotEqual(self._cp('event', 'REVIEW', 'ticket=TRB2', 'task_id=r2-oai', f'candidate_sha={sha2}', 'verdict=APPROVED').returncode, 0)
+
+        # Part 2: with role=evidence, a google reviewer IS accepted, author_family=openai, no author_families key.
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TRB2', 'task_id=r2-gem', 'role=review', 'model=gemini-pro', 'slot=w2-readonly', f'review_sha={sha2}').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TRB2', 'task_id=r2-gem', 'status=APPROVED').returncode, 0)
+        r_ev_ok = self._cp('event', 'REVIEW', 'ticket=TRB2', 'task_id=r2-gem', f'candidate_sha={sha2}', 'verdict=APPROVED')
+        self.assertEqual(r_ev_ok.returncode, 0, r_ev_ok.stderr)
+        rec2 = json.loads(r_ev_ok.stdout.strip())
+        self.assertTrue(rec2['family_independent'])
+        self.assertEqual(rec2['author_family'], 'openai')
+        self.assertNotIn('author_families', rec2)
+
+        # B1: evidence is never an author (sole evidence receipt cannot satisfy writer requirement) and never a reviewer.
+        self._reserve_slot('w2', 'TEVONLY')
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TEVONLY', 'task_id=ev-only', 'role=evidence', 'model=openai/gpt-pro', 'slot=w2').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TEVONLY', 'task_id=ev-only', 'status=READY', f'worker_sha={sha3}').returncode, 0)
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TEVONLY', 'task_id=r3-gem', 'role=review', 'model=gemini-pro', 'slot=w2-readonly', f'review_sha={sha3}').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TEVONLY', 'task_id=r3-gem', 'status=APPROVED').returncode, 0)
+        r_no_author = self._cp('event', 'REVIEW', 'ticket=TEVONLY', 'task_id=r3-gem', f'candidate_sha={sha3}', 'verdict=APPROVED')
+        self.assertNotEqual(r_no_author.returncode, 0)
+        self.assertIn('writer DISPATCH+RECEIPT', r_no_author.stderr)
+        r_ev_as_rev = self._cp('event', 'REVIEW', 'ticket=TRB2', 'task_id=ev-rb2', f'candidate_sha={sha2}', 'verdict=APPROVED')
+        self.assertNotEqual(r_ev_as_rev.returncode, 0)
+        self.assertIn('review DISPATCH', r_ev_as_rev.stderr)
+
+        # B3: writer receipt with empty/whitespace model refused; unknown family in union makes independence false.
+        rows_missing = [
+            {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'claude-opus'},
+            {'event': 'DISPATCH', 'ticket': 'TM', 'task_id': 'wm1', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': 'TM', 'task_id': 'wm1', 'status': 'READY', 'worker_sha': sha3},
+            {'event': 'DISPATCH', 'ticket': 'TM', 'task_id': 'wm2', 'role': 'test', 'model': '   ', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': 'TM', 'task_id': 'wm2', 'status': 'READY', 'worker_sha': sha3},
+            {'event': 'DISPATCH', 'ticket': 'TM', 'task_id': 'rm1', 'role': 'review', 'model': 'claude-opus', 'slot': 'w1-readonly', 'review_sha': sha3},
+            {'event': 'RECEIPT', 'ticket': 'TM', 'task_id': 'rm1', 'status': 'APPROVED'},
+        ]
+        info_m, err_m = self.review.resolve_review(rows_missing, 'TM', sha3, pending_review={'event': 'REVIEW', 'ticket': 'TM', 'task_id': 'rm1', 'candidate_sha': sha3, 'verdict': 'APPROVED'})
+        self.assertIsNone(info_m)
+        self.assertIn('missing model', err_m)
+
+        rows_unk = [dict(r) for r in rows_missing]
+        rows_unk[3]['model'] = 'octopus'
+        info_u, err_u = self.review.resolve_review(rows_unk, 'TM', sha3, pending_review={'event': 'REVIEW', 'ticket': 'TM', 'task_id': 'rm1', 'candidate_sha': sha3, 'verdict': 'APPROVED'})
+        self.assertIsNone(info_u)
+        self.assertIn('openai', err_u)
+        self.assertIn('unknown', err_u)
+
+    def test_b5_run_metrics_evidence_dispatches(self):
+        sha = 'c' * 40
+        self.assertEqual(self._cp('event', 'RUN_START', 'harness=t3-code', 'lead_model=claude-opus', 'goal=m').returncode, 0)
+        self._reserve_slot('w1', 'TM1')
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TM1', 'task_id=w-m1', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TM1', 'task_id=w-m1', 'status=READY', f'worker_sha={sha}').returncode, 0)
+        self._reserve_slot('w1', 'TM1')
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TM1', 'task_id=e-m1', 'role=evidence', 'model=gemini-pro', 'slot=w1').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TM1', 'task_id=e-m1', 'status=READY', f'worker_sha={sha}').returncode, 0)
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TM1', 'task_id=r-m1', 'role=review', 'model=gemini-pro', 'slot=w1-readonly', f'review_sha={sha}').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TM1', 'task_id=r-m1', 'status=APPROVED').returncode, 0)
+        self.assertEqual(self._cp('event', 'REVIEW', 'ticket=TM1', 'task_id=r-m1', f'candidate_sha={sha}', 'verdict=APPROVED').returncode, 0)
+
+        r = run_tool(RM_PY, self.tmp, '--json')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(data['delegates']['writer']['count'], 1)
+        self.assertEqual(data['delegates']['evidence']['count'], 1)
+        self.assertEqual(data['delegates']['review']['count'], 1)
+        self.assertEqual(data['rework_at_cap'], [])
+
+    def test_d1_d2_d3_review_receipt_status_review_sha_and_verdict_match(self):
+        sha = 'd' * 40
+        other_sha = 'e' * 40
+        self.assertEqual(self._cp('event', 'RUN_START', 'harness=t3-code', 'lead_model=claude-opus', 'goal=d').returncode, 0)
+        self._reserve_slot('w1', 'TD1')
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TD1', 'task_id=w-d1', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TD1', 'task_id=w-d1', 'status=READY', f'worker_sha={sha}').returncode, 0)
+
+        # D1: non-verdict review receipt status refused naming allowed values
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TD1', 'task_id=r-d1', 'role=review', 'model=gemini-pro', 'slot=w1-readonly', f'review_sha={sha}').returncode, 0)
+        for bad_st in ('DONE', 'READY', 'OK'):
+            r_bad = self._cp('event', 'RECEIPT', 'ticket=TD1', 'task_id=r-d1', f'status={bad_st}')
+            self.assertNotEqual(r_bad.returncode, 0, f'should refuse review receipt status={bad_st}')
+            for allowed in ('APPROVED', 'REWORK', 'BLOCKED', 'CANCELLED', 'FAILED'):
+                self.assertIn(allowed, r_bad.stderr)
+
+        # D1: mismatched review_sha on review receipt refused; matching (case-insensitive) accepted
+        r_mism = self._cp('event', 'RECEIPT', 'ticket=TD1', 'task_id=r-d1', 'status=APPROVED', f'review_sha={other_sha}')
+        self.assertNotEqual(r_mism.returncode, 0)
+        self.assertIn('review_sha', r_mism.stderr)
+        r_short = self._cp('event', 'RECEIPT', 'ticket=TD1', 'task_id=r-d1', 'status=APPROVED', 'review_sha=dddd')
+        self.assertNotEqual(r_short.returncode, 0)
+
+        # D1: all 5 allowed statuses accepted (case-insensitive, first token) + D2: REWORK requires REWORK receipt
+        for idx, st in enumerate(('blocked waiting', 'Cancelled', 'failed timeout')):
+            rtid = f'r-nonrw-{idx}'
+            self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TD1', f'task_id={rtid}', 'role=review', 'model=gemini-pro', 'slot=w1-readonly', f'review_sha={sha}').returncode, 0)
+            r_rc = self._cp('event', 'RECEIPT', 'ticket=TD1', f'task_id={rtid}', f'status={st}', f'review_sha={sha.upper()}')
+            self.assertEqual(r_rc.returncode, 0, r_rc.stderr)
+            r_rev = self._cp('event', 'REVIEW', 'ticket=TD1', f'task_id={rtid}', f'candidate_sha={sha}', 'verdict=REWORK')
+            self.assertNotEqual(r_rev.returncode, 0, f'REVIEW REWORK must refuse receipt status={st}')
+
+        # Matching REWORK receipt -> REVIEW REWORK accepted
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TD1', 'task_id=r-rw', 'role=review', 'model=gemini-pro', 'slot=w1-readonly', f'review_sha={sha}').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TD1', 'task_id=r-rw', 'status=rework 2 findings', f'review_sha={sha}').returncode, 0)
+        self.assertEqual(self._cp('event', 'REVIEW', 'ticket=TD1', 'task_id=r-rw', f'candidate_sha={sha}', 'verdict=REWORK').returncode, 0)
+
+        # D2 + D3: stored legacy REWORK row with non-REWORK receipt status is NOT re-validated on load,
+        # and promote path fails with today's "not APPROVED" message before any receipt-status comparison for REWORK.
+        legacy_rows = [
+            {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'claude-opus'},
+            {'event': 'DISPATCH', 'ticket': 'TLEG', 'task_id': 'wl', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': 'TLEG', 'task_id': 'wl', 'status': 'READY', 'worker_sha': sha},
+            {'event': 'DISPATCH', 'ticket': 'TLEG', 'task_id': 'rl', 'role': 'review', 'model': 'gemini-pro', 'slot': 'w1-readonly', 'review_sha': sha},
+            {'event': 'RECEIPT', 'ticket': 'TLEG', 'task_id': 'rl', 'status': 'NEEDS_CHANGES'},
+            {'event': 'REVIEW', 'ticket': 'TLEG', 'task_id': 'rl', 'candidate_sha': sha, 'verdict': 'REWORK'},
+        ]
+        info_leg, err_leg = self.review.resolve_review(legacy_rows, 'TLEG', sha)
+        self.assertIsNone(info_leg)
+        self.assertIn("is 'REWORK', not APPROVED", err_leg)
+
+
 if __name__ == '__main__':
     unittest.main()

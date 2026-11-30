@@ -31,3 +31,4 @@ Load this reference when a ticket hits `REWORK` cap 2, a blocker stalls progress
 2. If `.promote.journal.json` exists, run `check.py --repo "<repo>" --reconcile` (stops safely if target ref drifted to an unexpected third OID).
 3. On T3 Code after a `server restart` notice: call `task_status` **once** on in-flight `taskId`s and inspect `git log -1` / `git status -sb` in assigned slots to salvage committed `worker_sha`s before releasing leases or re-dispatching.
 4. Salvage any already-committed `worker_sha` or `approved_sha` before preparing/resetting slots.
+5. Recording `RUN_START` after a restart does not invalidate earlier reviews.
