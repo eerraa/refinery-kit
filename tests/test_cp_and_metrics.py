@@ -889,6 +889,95 @@ class TestReviewRecordIntegrity(unittest.TestCase):
         self.assertIsNone(info_leg)
         self.assertIn("is 'REWORK', not APPROVED", err_leg)
 
+    def test_b2_json_type_distinct_identifiers_witness(self):
+        sha = '1' * 40
+        # Witness via cp.py: task_id:=1 (int) and task_id:=true (bool) are distinct JSON identifiers.
+        self.assertEqual(self._cp('event', 'RUN_START', 'harness=t3-code', 'lead_model=claude-opus', 'goal=b2-type').returncode, 0)
+        self._reserve_slot('w1', 'T')
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=T', 'task_id:=1', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
+        self._reserve_slot('w2', 'U')
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=U', 'task_id:=true', 'role=implementation', 'model=gemini-pro', 'slot=w2').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=T', 'task_id:=true', 'status=READY', f'worker_sha={sha}').returncode, 0)
+
+        r_bad = self._cp('event', 'REVIEW', 'ticket=T', f'candidate_sha={sha}', 'verdict=APPROVED', 'lead_fast_path:=true')
+        self.assertNotEqual(r_bad.returncode, 0, f'should refuse mismatched JSON types task_id=1 vs true; got stdout={r_bad.stdout!r}')
+        self.assertIn('writer DISPATCH+RECEIPT', r_bad.stderr)
+
+        # Promote path with the same witness rows must also refuse.
+        rows = self._load_rows() + [
+            {'event': 'REVIEW', 'ticket': 'T', 'candidate_sha': sha, 'verdict': 'APPROVED', 'lead_fast_path': True},
+        ]
+        info_p, err_p = self.review.resolve_review(rows, 'T', sha)
+        self.assertIsNone(info_p)
+        self.assertIn('writer DISPATCH+RECEIPT', err_p)
+
+        # Receipt selection and DISPATCH lookup both distinguish JSON bool vs int ticket identifiers.
+        rows_tkt = [
+            {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'claude-opus'},
+            {'event': 'DISPATCH', 'ticket': 1, 'task_id': 'w-num', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': 1, 'task_id': 'w-num', 'status': 'READY', 'worker_sha': sha},
+        ]
+        info_tkt, err_tkt = self.review.resolve_review(
+            rows_tkt, True, sha,
+            pending_review={'event': 'REVIEW', 'ticket': True, 'candidate_sha': sha, 'verdict': 'APPROVED', 'lead_fast_path': True},
+        )
+        self.assertIsNone(info_tkt)
+        self.assertIn('writer DISPATCH+RECEIPT', err_tkt)
+
+        rows_tkt_disp = [
+            {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'claude-opus'},
+            {'event': 'DISPATCH', 'ticket': 1, 'task_id': 'w-num', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': True, 'task_id': 'w-num', 'status': 'READY', 'worker_sha': sha},
+        ]
+        info_td, err_td = self.review.resolve_review(
+            rows_tkt_disp, True, sha,
+            pending_review={'event': 'REVIEW', 'ticket': True, 'candidate_sha': sha, 'verdict': 'APPROVED', 'lead_fast_path': True},
+        )
+        self.assertIsNone(info_td)
+        self.assertIn('writer DISPATCH+RECEIPT', err_td)
+
+        # Same JSON type non-string identifiers still match cleanly.
+        info_same, err_same = self.review.resolve_review(
+            rows_tkt, 1, sha,
+            pending_review={'event': 'REVIEW', 'ticket': 1, 'candidate_sha': sha, 'verdict': 'APPROVED', 'lead_fast_path': True},
+        )
+        self.assertIsNone(err_same)
+        self.assertEqual(info_same['author_family'], 'openai')
+
+    def test_d2_non_bool_lead_fast_path_refused_and_bool_false_checks_verdict(self):
+        sha = '2' * 40
+        self.assertEqual(self._cp('event', 'RUN_START', 'harness=t3-code', 'lead_model=claude-opus', 'goal=d2-fp').returncode, 0)
+        self._reserve_slot('w1', 'T')
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=T', 'task_id=w-1', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=T', 'task_id=w-1', 'status=READY', f'worker_sha={sha}').returncode, 0)
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=T', 'task_id=r', 'role=review', 'model=gemini-pro', 'slot=w1-readonly', f'review_sha={sha}').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=T', 'task_id=r', 'status=REWORK').returncode, 0)
+
+        # String "false" from CLI lead_fast_path=false must be refused for the flag, naming lead_fast_path:=true.
+        r_str = self._cp('event', 'REVIEW', 'ticket=T', 'task_id=r', f'candidate_sha={sha}', 'verdict=APPROVED', 'lead_fast_path=false')
+        self.assertNotEqual(r_str.returncode, 0, f'should refuse string lead_fast_path=false; got stdout={r_str.stdout!r}')
+        self.assertIn('lead_fast_path:=true', r_str.stderr)
+
+        # Other non-boolean JSON values (int 1, null) are also refused on the append path.
+        for bad_arg in ('lead_fast_path:=1', 'lead_fast_path:=null'):
+            r_bad = self._cp('event', 'REVIEW', 'ticket=T', 'task_id=r', f'candidate_sha={sha}', 'verdict=APPROVED', bad_arg)
+            self.assertNotEqual(r_bad.returncode, 0, f'should refuse {bad_arg}')
+            self.assertIn('lead_fast_path:=true', r_bad.stderr)
+
+        # JSON boolean false (lead_fast_path:=false) enters delegated review and is refused for verdict mismatch.
+        r_bool = self._cp('event', 'REVIEW', 'ticket=T', 'task_id=r', f'candidate_sha={sha}', 'verdict=APPROVED', 'lead_fast_path:=false')
+        self.assertNotEqual(r_bool.returncode, 0)
+        self.assertIn('RECEIPT status=APPROVED', r_bool.stderr)
+        self.assertIn("'REWORK'", r_bool.stderr)
+
+        # Promote path reads stored rows as today (without rejecting stored non-bool lead_fast_path).
+        stored_rows = self._load_rows() + [
+            {'event': 'REVIEW', 'ticket': 'T', 'candidate_sha': sha, 'verdict': 'APPROVED', 'lead_fast_path': 'true'},
+        ]
+        info_stored, err_stored = self.review.resolve_review(stored_rows, 'T', sha)
+        self.assertIsNone(err_stored)
+        self.assertTrue(info_stored['lead_fast_path'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -94,6 +94,21 @@ def _run_is_full(rs):
     return rs is not None and str(rs.get('harness') or '').strip() in FULL_HARNESSES
 
 
+def _json_id_eq(a, b):
+    """Compare two JSON values requiring both the same JSON type and an equal value."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a is b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_json_id_eq(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_json_id_eq(a[k], b[k]) for k in a)
+    return a == b
+
+
 def resolve_review(rows, ticket, candidate_sha, *, pending_review=None, require_full_independence=True):
     """Validate the complete review provenance chain for (ticket, candidate_sha).
 
@@ -149,6 +164,11 @@ def resolve_review(rows, ticket, candidate_sha, *, pending_review=None, require_
     verdict = str(rev.get('verdict') or '').strip().upper()
     if verdict not in ('APPROVED', 'REWORK'):
         return None, f'REVIEW verdict must be APPROVED or REWORK (got {rev.get("verdict")!r})'
+    if pending_review is not None and 'lead_fast_path' in rev and not isinstance(rev['lead_fast_path'], bool):
+        return None, (
+            f'REVIEW lead_fast_path must be a JSON boolean (use lead_fast_path:=true; '
+            f'got {rev["lead_fast_path"]!r})'
+        )
     if pending_review is None and verdict != 'APPROVED':
         return None, f'latest REVIEW for ticket {ticket!r} at {candidate_sha[:12]} is {verdict!r}, not APPROVED'
 
@@ -160,7 +180,7 @@ def resolve_review(rows, ticket, candidate_sha, *, pending_review=None, require_
         r = rows[ri]
         if r.get('event') != 'RECEIPT':
             continue
-        if r.get('ticket') != ticket or not sha_eq(r.get('worker_sha'), candidate_sha):
+        if not _json_id_eq(r.get('ticket'), ticket) or not sha_eq(r.get('worker_sha'), candidate_sha):
             continue
         wtid = r.get('task_id')
         disp = None
@@ -169,7 +189,7 @@ def resolve_review(rows, ticket, candidate_sha, *, pending_review=None, require_
             if gov_run[di] is None:
                 break
             d = rows[di]
-            if d.get('event') == 'DISPATCH' and d.get('task_id') == wtid and d.get('ticket') == ticket:
+            if d.get('event') == 'DISPATCH' and _json_id_eq(d.get('task_id'), wtid) and _json_id_eq(d.get('ticket'), ticket):
                 disp = d
                 disp_idx = di
                 break
