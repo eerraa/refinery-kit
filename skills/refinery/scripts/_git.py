@@ -129,7 +129,7 @@ def require_exact_branch_ref(primary, branch_name):
 
 def git_diff_names_no_renames(primary, base_sha, cand_sha):
     """Return exact changed/deleted/added paths between commits using --no-renames -z."""
-    raw = run_git_bytes(primary, 'diff', '--no-renames', '-z', '--name-only', f'{base_sha}..{cand_sha}').stdout
+    raw = run_git_bytes(primary, 'diff', '--no-renames', '--ignore-submodules=none', '-z', '--name-only', f'{base_sha}..{cand_sha}').stdout
     return [p.decode('utf-8', errors='replace') for p in raw.split(b'\x00') if p]
 
 

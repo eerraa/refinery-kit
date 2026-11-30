@@ -1363,6 +1363,41 @@ class TestSlotsAndPromotion(unittest.TestCase):
         self.assertEqual(rcpt['status'], 'READY')
         self.assertEqual(rcpt['worker_sha'], sha1)
 
+    def test_receipt_refuses_moved_generated_gitlink_under_ignore_submodules(self):
+        repo = make_team_repo(self.tmp, name='rcptgitlink')
+        os.makedirs(os.path.join(repo, 'manifest.gen.txt'))
+        git(repo, 'update-index', '--add', '--cacheinfo', f'160000,{"1" * 40},manifest.gen.txt')
+        git(repo, 'commit', '-m', 'chore: add gitlink at generated path')
+        git(repo, 'config', 'diff.ignoreSubmodules', 'all')
+
+        sdir = self._bootstrap_and_start(repo)
+        base = git(repo, 'rev-parse', 'HEAD')
+        self.assertEqual(run_py(CP_PY, sdir, 'add', 'T1', f'base_sha={base}').returncode, 0)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'T1', '--reserve').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T1', 'task_id=tw1', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
+
+        w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
+        git(w1, 'update-index', '--cacheinfo', f'160000,{"2" * 40},manifest.gen.txt')
+        git(w1, 'commit', '-m', 'chore: move gitlink at generated path')
+        sha1 = git(w1, 'rev-parse', 'HEAD')
+
+        q_path = os.path.join(sdir, 'QUEUE.json')
+        l_path = os.path.join(sdir, 'MERGE_LEDGER.jsonl')
+        with open(q_path, 'rb') as f:
+            q_before = f.read()
+        with open(l_path, 'rb') as f:
+            l_before = f.read()
+
+        r = run_py(SLOTS_PY, '--repo', repo, 'receipt', 'w1', '--task-id', 'tw1', '--worker-sha', sha1)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('FAIL generated:', r.stdout)
+        for name in ('lease', 'dispatch', 'head', 'branch', 'slot clean', 'primary clean', 'base'):
+            self.assertIn(f'ok {name}', r.stdout)
+        with open(q_path, 'rb') as f:
+            self.assertEqual(f.read(), q_before)
+        with open(l_path, 'rb') as f:
+            self.assertEqual(f.read(), l_before)
+
 
 if __name__ == '__main__':
     unittest.main()
