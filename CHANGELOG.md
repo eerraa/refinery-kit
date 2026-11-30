@@ -2,6 +2,11 @@
 
 All notable changes to `refinery-kit` are documented in this file.
 
+## [1.3.0]
+
+### Changed
+- **Typed provenance fields at entry and ledger read (`skills/refinery/scripts/_state.py`, `_review.py`, `SKILL.md`)**: Require text values (`key=value`) for provenance text fields (`ticket`, `task_id`, `role`, `model`, `slot`, `status`, `verdict`, `harness`, `lead_model`, `candidate_sha`, `worker_sha`, `review_sha`) and JSON booleans (`key:=true` or `key:=false`) for flag fields (`lead_fast_path`, `family_independent`) on every `cp.py` event append before reading or mutating state; any stored `RUN_START`, `DISPATCH`, `RECEIPT`, or `REVIEW` row (or non-object row) in `MERGE_LEDGER.jsonl` that is not well-formed refuses reviews and promotions until the row is corrected.
+
 ## [1.2.3] - 2026-11-30
 
 ### Fixed
