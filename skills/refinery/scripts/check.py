@@ -297,10 +297,14 @@ def run_checks(repo, explicit_primary, bootstrap=False):
                         continue
                     if integ_head_live and run_git(primary, 'merge-base', '--is-ancestor', app_sha, integ_head_live, check=False).returncode == 0:
                         continue
-                    tid = str(t.get('id') or '?')
-                    _, rev_err = resolve_review(ledger_rows, tid, app_sha, require_full_independence=True)
+                    raw_tid = t.get('id')
+                    _, rev_err = resolve_review(ledger_rows, raw_tid, app_sha, require_full_independence=True)
                     if rev_err:
-                        warnings.append(f'unpromotable approved ticket {tid}@{app_sha[:12]}: {rev_err}')
+                        try:
+                            tid_label = raw_tid if isinstance(raw_tid, str) and raw_tid.strip() else repr(raw_tid)
+                        except Exception:
+                            tid_label = f'<{type(raw_tid).__name__}>'
+                        warnings.append(f'unpromotable approved ticket {tid_label}@{app_sha[:12]}: {rev_err}')
         integ_wt = find_checked_out_worktree_for_branch(primary, integ_br)
         if integ_wt:
             managed.add(integ_wt)

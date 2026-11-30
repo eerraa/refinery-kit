@@ -1092,6 +1092,99 @@ class TestReviewRecordIntegrity(unittest.TestCase):
         self.assertIsNone(err_ok)
         self.assertTrue(info_ok['family_independent'])
 
+    def test_b3_non_string_model_refused_in_all_four_places(self):
+        sha = '5' * 40
+        bad_models = (7, True, 1.5, ['x'])
+        places = ('writer_dispatch', 'writer_receipt', 'reviewer_dispatch', 'reviewer_receipt')
+        for place in places:
+            for bad_val in bad_models:
+                w_disp = {'event': 'DISPATCH', 'ticket': 'T', 'task_id': 'w1', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'}
+                w_rcpt = {'event': 'RECEIPT', 'ticket': 'T', 'task_id': 'w1', 'status': 'READY', 'worker_sha': sha}
+                r_disp = {'event': 'DISPATCH', 'ticket': 'T', 'task_id': 'r1', 'role': 'review', 'model': 'gemini-pro', 'slot': 'w1-readonly', 'review_sha': sha}
+                r_rcpt = {'event': 'RECEIPT', 'ticket': 'T', 'task_id': 'r1', 'status': 'APPROVED'}
+                if place == 'writer_dispatch':
+                    w_disp['model'] = bad_val
+                    w_rcpt['model'] = 'openai/gpt-pro'
+                elif place == 'writer_receipt':
+                    w_rcpt['model'] = bad_val
+                elif place == 'reviewer_dispatch':
+                    r_disp['model'] = bad_val
+                    r_rcpt['model'] = 'gemini-pro'
+                elif place == 'reviewer_receipt':
+                    r_rcpt['model'] = bad_val
+                base_rows = [
+                    {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'claude-opus'},
+                    w_disp,
+                    w_rcpt,
+                    r_disp,
+                    r_rcpt,
+                ]
+                rev = {'event': 'REVIEW', 'ticket': 'T', 'task_id': 'r1', 'candidate_sha': sha, 'verdict': 'APPROVED'}
+                for path_name, rlist, pend in (('append', base_rows, rev), ('promote', base_rows + [rev], None)):
+                    with self.subTest(place=place, model=bad_val, path=path_name):
+                        info, err = self.review.resolve_review(rlist, 'T', sha, pending_review=pend)
+                        self.assertIsNone(info, f'{place} model={bad_val!r} on {path_name} must be refused')
+                        self.assertIsNotNone(err)
+
+    def test_b3_stored_40_digit_int_sha_cannot_bypass_refusal(self):
+        sha = '1' * 40
+        sha_int = int(sha)
+        base_rows = [
+            {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'claude-opus'},
+            {'event': 'DISPATCH', 'ticket': 'T', 'task_id': 'w1', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': 'T', 'task_id': 'w1', 'status': 'READY', 'worker_sha': sha},
+            {'event': 'DISPATCH', 'ticket': 'T', 'task_id': 'r1', 'role': 'review', 'model': 'gemini-pro', 'slot': 'w1-readonly', 'review_sha': sha},
+            {'event': 'RECEIPT', 'ticket': 'T', 'task_id': 'r1', 'status': 'APPROVED'},
+        ]
+        # 1. Later REWORK with 40-digit int candidate_sha still defeats an earlier APPROVED on promote.
+        rework_rows = base_rows + [
+            {'event': 'REVIEW', 'ticket': 'T', 'task_id': 'r1', 'candidate_sha': sha, 'verdict': 'APPROVED'},
+            {'event': 'REVIEW', 'ticket': 'T', 'task_id': 'r2', 'candidate_sha': sha_int, 'verdict': 'REWORK'},
+        ]
+        info_rw, err_rw = self.review.resolve_review(rework_rows, 'T', sha)
+        self.assertIsNone(info_rw)
+        self.assertIn('not APPROVED', err_rw)
+
+        # 2. Prior lead_fast_path REVIEW with 40-digit int candidate_sha still blocks a duplicate fast-path REVIEW.
+        fp_rows = base_rows[:3] + [
+            {'event': 'REVIEW', 'ticket': 'T', 'candidate_sha': sha_int, 'verdict': 'APPROVED', 'lead_fast_path': True},
+        ]
+        info_fp, err_fp = self.review.resolve_review(
+            fp_rows, 'T', sha,
+            pending_review={'event': 'REVIEW', 'ticket': 'T', 'candidate_sha': sha, 'verdict': 'APPROVED', 'lead_fast_path': True},
+        )
+        self.assertIsNone(info_fp)
+        self.assertIn('duplicate lead_fast_path', err_fp)
+
+        # 3. Writer RECEIPT with 40-digit int worker_sha in reviewer's family still blocks independence.
+        writer_int_rows = base_rows[:3] + [
+            {'event': 'DISPATCH', 'ticket': 'T', 'task_id': 'w2', 'role': 'implementation', 'model': 'gemini-pro', 'slot': 'w2'},
+            {'event': 'RECEIPT', 'ticket': 'T', 'task_id': 'w2', 'status': 'READY', 'worker_sha': sha_int},
+        ] + base_rows[3:]
+        rev = {'event': 'REVIEW', 'ticket': 'T', 'task_id': 'r1', 'candidate_sha': sha, 'verdict': 'APPROVED'}
+        for path_name, rlist, pend in (('append', writer_int_rows, rev), ('promote', writer_int_rows + [rev], None)):
+            with self.subTest(path=path_name):
+                info_w, err_w = self.review.resolve_review(rlist, 'T', sha, pending_review=pend)
+                self.assertIsNone(info_w)
+                self.assertIn('family_independent=true', err_w)
+
+    def test_d1_review_receipt_null_review_sha_refused_via_cp(self):
+        sha = '6' * 40
+        self.assertEqual(self._cp('event', 'RUN_START', 'harness=t3-code', 'lead_model=claude-opus', 'goal=d1-null').returncode, 0)
+        self._reserve_slot('w1', 'TD1N')
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TD1N', 'task_id=w-d1n', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=TD1N', 'task_id=w-d1n', 'status=READY', f'worker_sha={sha}').returncode, 0)
+        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TD1N', 'task_id=r-d1n', 'role=review', 'model=gemini-pro', 'slot=w1-readonly', f'review_sha={sha}').returncode, 0)
+
+        for bad_arg in ('review_sha:=null', 'review_sha:=123', 'review_sha:=true', 'review_sha:=["x"]'):
+            r_bad = self._cp('event', 'RECEIPT', 'ticket=TD1N', 'task_id=r-d1n', 'status=APPROVED', bad_arg)
+            self.assertNotEqual(r_bad.returncode, 0, f'should refuse review RECEIPT with {bad_arg}; stdout={r_bad.stdout!r}')
+            self.assertIn('review_sha', r_bad.stderr)
+
+        # Omitting review_sha remains accepted.
+        r_ok = self._cp('event', 'RECEIPT', 'ticket=TD1N', 'task_id=r-d1n', 'status=APPROVED')
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -50,6 +50,36 @@ def sha_eq(a, b):
     return bool(FULL_HEX_SHA_RE.match(sa) and sa == sb)
 
 
+_MIN_40_DIGIT_INT = 10 ** 39
+_MAX_40_DIGIT_INT = 10 ** 40
+
+
+def _sha_matches_stored(val, target_sha):
+    if sha_eq(val, target_sha):
+        return True
+    if isinstance(val, int) and not isinstance(val, bool) and _MIN_40_DIGIT_INT <= val < _MAX_40_DIGIT_INT:
+        return sha_eq(str(val), target_sha)
+    return False
+
+
+def _model_field(row):
+    """Return (present, is_nonempty_str, family) for row['model'].
+
+    Absent, None, or blank string -> (False, False, None).
+    Non-empty string -> (True, True, infer_family(s)).
+    Any other non-null value -> (True, False, 'unknown').
+    """
+    val = row.get('model')
+    if val is None:
+        return False, False, None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return False, False, None
+        return True, True, infer_family(s)
+    return True, False, 'unknown'
+
+
 def infer_family(model):
     """Infer model family from the final model component first, then its immediate single-vendor namespace."""
     if not isinstance(model, str):
@@ -170,7 +200,7 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
                 isinstance(r, dict)
                 and r.get('event') == 'REVIEW'
                 and _json_id_eq(r.get('ticket'), ticket)
-                and sha_eq(r.get('candidate_sha'), cand_norm)
+                and _sha_matches_stored(r.get('candidate_sha'), cand_norm)
             ):
                 rev_idx = i
                 break
@@ -199,6 +229,8 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
         )
     if pending_review is None and verdict != 'APPROVED':
         return None, f'latest REVIEW for ticket {ticket!r} at {cand_norm[:12]} is {verdict!r}, not APPROVED'
+    if pending_review is None and not is_full_sha(rev.get('candidate_sha')):
+        return None, f'REVIEW candidate_sha {_safe_repr(rev.get("candidate_sha"))} must be a full 40-hex commit SHA'
 
     # Locate all same-ticket writer RECEIPT rows matching candidate_sha with a strictly preceding same-ticket DISPATCH.
     writer_pairs = []
@@ -208,7 +240,7 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
         r = row_list[ri]
         if not isinstance(r, dict) or r.get('event') != 'RECEIPT':
             continue
-        if not _json_id_eq(r.get('ticket'), ticket) or not sha_eq(r.get('worker_sha'), cand_norm):
+        if not _json_id_eq(r.get('ticket'), ticket) or not _sha_matches_stored(r.get('worker_sha'), cand_norm):
             continue
         wtid = r.get('task_id')
         disp = None
@@ -234,20 +266,21 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
     writer_fams = set()
     chain_runs = [review_rs]
     for di, w_disp, ri, w_rcpt in writer_pairs:
-        dm = w_disp.get('model').strip() if isinstance(w_disp.get('model'), str) else ''
-        rm = w_rcpt.get('model').strip() if isinstance(w_rcpt.get('model'), str) else ''
-        if not (rm or dm):
+        dm_present, dm_str, dm_fam = _model_field(w_disp)
+        rm_present, rm_str, rm_fam = _model_field(w_rcpt)
+        if not (rm_str or dm_str):
             return None, f'writer DISPATCH {_safe_repr(w_disp.get("task_id"))} missing model'
-        for m in (dm, rm):
-            if m:
-                writer_fams.add(infer_family(m))
+        if dm_present:
+            writer_fams.add(dm_fam)
+        if rm_present:
+            writer_fams.add(rm_fam)
         chain_runs.append(gov_run[di])
         chain_runs.append(gov_run[ri])
 
     writer_disp, writer_rcpt = writer_pairs[0][1], writer_pairs[0][3]
-    earliest_dm = writer_disp.get('model').strip() if isinstance(writer_disp.get('model'), str) else ''
-    earliest_rm = writer_rcpt.get('model').strip() if isinstance(writer_rcpt.get('model'), str) else ''
-    author_family = infer_family(earliest_rm or earliest_dm)
+    _, _, earliest_dm_fam = _model_field(writer_disp)
+    earliest_rm_present, _, earliest_rm_fam = _model_field(writer_rcpt)
+    author_family = earliest_rm_fam if earliest_rm_present else earliest_dm_fam
     author_families = sorted(writer_fams)
     writer_known = bool(writer_fams) and 'unknown' not in writer_fams
 
@@ -271,7 +304,7 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
             isinstance(r, dict)
             and r.get('event') == 'REVIEW'
             and _json_id_eq(r.get('ticket'), ticket)
-            and sha_eq(r.get('candidate_sha'), cand_norm)
+            and _sha_matches_stored(r.get('candidate_sha'), cand_norm)
             and r.get('lead_fast_path')
             for r in full_prefix_rows
         ):
@@ -333,11 +366,14 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
         chain_runs.append(gov_run[rev_disp_idx])
         chain_runs.append(gov_run[rev_rcpt_idx])
         chain_all_full = all(_run_is_full(rs) for rs in chain_runs)
-        rdisp_model = rev_disp.get('model').strip() if isinstance(rev_disp.get('model'), str) else ''
-        rrcpt_model = rev_rcpt.get('model').strip() if isinstance(rev_rcpt.get('model'), str) else ''
-        reviewer_model = rrcpt_model or rdisp_model
-        reviewer_family = infer_family(reviewer_model)
-        rev_fams = {infer_family(m) for m in (rdisp_model, rrcpt_model) if m}
+        rd_present, _, rd_fam = _model_field(rev_disp)
+        rr_present, _, rr_fam = _model_field(rev_rcpt)
+        reviewer_family = rr_fam if rr_present else (rd_fam if rd_present else 'unknown')
+        rev_fams = set()
+        if rd_present:
+            rev_fams.add(rd_fam)
+        if rr_present:
+            rev_fams.add(rr_fam)
         rev_known = bool(rev_fams) and 'unknown' not in rev_fams
         computed_indep = (
             chain_all_full

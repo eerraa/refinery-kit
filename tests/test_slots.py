@@ -1021,6 +1021,42 @@ class TestSlotsAndPromotion(unittest.TestCase):
         self.assertIn('T_DEEP', data['warnings'][0])
         self.assertIn(sha_deep[:12], data['warnings'][0])
 
+    def test_check_strict_warns_non_string_queue_ticket_id_without_borrowing_string_chain(self):
+        repo = make_team_repo(self.tmp, name='chkintid', integration_branch='dev')
+        sdir = self._bootstrap_and_start(repo, harness='t3-code', lead_model='claude-opus')
+        base = git(repo, 'rev-parse', 'refs/heads/dev')
+
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', '1', '--reserve').returncode, 0)
+        w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
+        with open(os.path.join(w1, 'one.py'), 'w', encoding='utf-8') as f:
+            f.write('ONE = 1\n')
+        git(w1, 'add', 'one.py')
+        git(w1, 'commit', '-m', 'feat: ticket one')
+        sha1 = git(w1, 'rev-parse', 'HEAD')
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=1', 'task_id=w-1', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=1', 'task_id=w-1', 'status=READY', f'worker_sha={sha1}').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=1', 'task_id=r-1', 'role=review', 'model=gemini-pro', 'slot=w1-readonly', f'review_sha={sha1}').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=1', 'task_id=r-1', 'status=APPROVED').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'REVIEW', 'ticket=1', 'task_id=r-1', f'candidate_sha={sha1}', 'verdict=APPROVED').returncode, 0)
+
+        # Store a queue ticket with integer id 1 and approved_sha=sha1 (not string "1").
+        q_path = os.path.join(sdir, 'QUEUE.json')
+        with open(q_path, encoding='utf-8') as f:
+            q = json.load(f)
+        q['tickets'].append({'id': 1, 'status': 'APPROVED', 'approved_sha': sha1})
+        with open(q_path, 'w', encoding='utf-8') as f:
+            json.dump(q, f, indent=2)
+
+        r = run_py(CHECK_PY, '--repo', repo, '--strict', '--json')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stderr, '')
+        data = json.loads(r.stdout)
+        self.assertTrue(data['ok'], data)
+        self.assertEqual(data['errors'], [])
+        self.assertEqual(len(data['warnings']), 1, data['warnings'])
+        self.assertIn(sha1[:12], data['warnings'][0])
+        self.assertIn('non-empty string', data['warnings'][0])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -300,7 +300,7 @@ def append_event_unlocked(state_dir, event, fields, _internal=False):
             if st_tok not in REVIEW_RECEIPT_STATUSES:
                 allowed = ', '.join(REVIEW_RECEIPT_STATUSES)
                 fail(f"review RECEIPT status must start with one of {allowed} (got {rec.get('status')!r})")
-            if 'review_sha' in rec and rec['review_sha'] is not None:
+            if 'review_sha' in rec:
                 if not sha_eq(rec.get('review_sha'), disp.get('review_sha')):
                     fail(
                         f"review RECEIPT review_sha {rec.get('review_sha')!r} does not match "
