@@ -1057,6 +1057,347 @@ class TestSlotsAndPromotion(unittest.TestCase):
         self.assertIn(sha1[:12], data['warnings'][0])
         self.assertIn('non-empty string', data['warnings'][0])
 
+    def _read_queue(self, sdir):
+        with open(os.path.join(sdir, 'QUEUE.json'), encoding='utf-8') as f:
+            return json.load(f)
+
+    def _read_ledger(self, sdir):
+        with open(os.path.join(sdir, 'MERGE_LEDGER.jsonl'), encoding='utf-8') as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    def test_receipt_accept_records_and_releases(self):
+        repo = make_team_repo(self.tmp, name='rcptok')
+        sdir = self._bootstrap_and_start(repo)
+        base = git(repo, 'rev-parse', 'HEAD')
+
+        self.assertEqual(run_py(CP_PY, sdir, 'add', 'T1', f'base_sha={base}').returncode, 0)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'T1', '--reserve').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T1', 'task_id=tw1', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
+
+        w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
+        with open(os.path.join(w1, 'feature.py'), 'w', encoding='utf-8') as f:
+            f.write('VALUE = 42\n')
+        git(w1, 'add', 'feature.py')
+        git(w1, 'commit', '-m', 'feat: add feature')
+        sha1 = git(w1, 'rev-parse', 'HEAD')
+
+        r = run_py(SLOTS_PY, '--repo', repo, 'receipt', 'w1', '--task-id', 'tw1', '--worker-sha', sha1.upper())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for name in ('lease', 'dispatch', 'head', 'branch', 'slot clean', 'primary clean', 'base', 'generated'):
+            self.assertIn(f'ok {name}', r.stdout)
+        self.assertIn('w1', r.stdout)
+        self.assertIn('T1', r.stdout)
+        self.assertIn(base[:12], r.stdout)
+        self.assertIn(sha1[:12], r.stdout)
+        self.assertIn('feature.py', r.stdout)
+
+        rows = self._read_ledger(sdir)
+        rcpt = [row for row in rows if row.get('event') == 'RECEIPT'][-1]
+        self.assertEqual(rcpt.get('ticket'), 'T1')
+        self.assertEqual(rcpt.get('task_id'), 'tw1')
+        self.assertEqual(rcpt.get('status'), 'READY')
+        self.assertEqual(rcpt.get('worker_sha'), sha1.lower())
+        self.assertEqual(rcpt.get('base_sha'), base.lower())
+
+        lease = self._read_queue(sdir)['slots']['w1']
+        self.assertEqual(lease['status'], 'IDLE')
+        self.assertNotIn('base_sha', lease)
+        self.assertNotIn('branch', lease)
+
+        # Rework run on the same slot prepared again with >30 changed files truncates path list.
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', sha1, '--ticket', 'T1', '--reserve', '--force-reset-unpromoted').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T1', 'task_id=tw2', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
+        for i in range(33):
+            with open(os.path.join(w1, f'bulk_{i:02d}.txt'), 'w', encoding='utf-8') as f:
+                f.write(f'{i}\n')
+        git(w1, 'add', '-A')
+        git(w1, 'commit', '-m', 'feat: bulk files')
+        sha2 = git(w1, 'rev-parse', 'HEAD')
+        r2 = run_py(SLOTS_PY, '--repo', repo, 'receipt', 'w1', '--task-id', 'tw2', '--worker-sha', sha2)
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertIn('bulk_00.txt', r2.stdout)
+        self.assertIn('bulk_29.txt', r2.stdout)
+        self.assertNotIn('bulk_30.txt', r2.stdout)
+        self.assertIn('3', r2.stdout.splitlines()[-1])
+
+    def test_receipt_refuse_cases_leave_state_unchanged(self):
+        repo = make_team_repo(self.tmp, name='rcptrefuse')
+        base0 = git(repo, 'rev-parse', 'HEAD')
+        with open(os.path.join(repo, 'app.py'), 'a', encoding='utf-8') as f:
+            f.write('# second base\n')
+        git(repo, 'add', 'app.py')
+        git(repo, 'commit', '-m', 'chore: advance base')
+        sdir = self._bootstrap_and_start(repo)
+        base = git(repo, 'rev-parse', 'HEAD')
+
+        self.assertEqual(run_py(CP_PY, sdir, 'add', 'T1', f'base_sha={base}').returncode, 0)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'T1', '--reserve').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T1', 'task_id=tw1', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
+
+        w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
+        w2 = os.path.join(repo, '.refinery', 'worktrees', 'w2')
+        with open(os.path.join(w1, 'work.py'), 'w', encoding='utf-8') as f:
+            f.write('X = 1\n')
+        git(w1, 'add', 'work.py')
+        git(w1, 'commit', '-m', 'feat: work')
+        sha1 = git(w1, 'rev-parse', 'HEAD')
+
+        q_path = os.path.join(sdir, 'QUEUE.json')
+        l_path = os.path.join(sdir, 'MERGE_LEDGER.jsonl')
+
+        def assert_refused(slot, spath, tid, sha, expect_fail, expect_absent=()):
+            with open(q_path, 'rb') as f:
+                q_before = f.read()
+            with open(l_path, 'rb') as f:
+                l_before = f.read()
+            head_before = git(spath, 'rev-parse', 'HEAD')
+            r = run_py(SLOTS_PY, '--repo', repo, 'receipt', slot, '--task-id', tid, '--worker-sha', sha)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertNotIn('Traceback', r.stdout + r.stderr)
+            self.assertIn(expect_fail, r.stdout)
+            for tok in expect_absent:
+                self.assertNotIn(tok, r.stdout)
+            last_line = [ln for ln in r.stdout.splitlines() if ln.strip()][-1]
+            self.assertIn('cp.py event RECEIPT', last_line)
+            with open(q_path, 'rb') as f:
+                self.assertEqual(f.read(), q_before)
+            with open(l_path, 'rb') as f:
+                self.assertEqual(f.read(), l_before)
+            self.assertEqual(git(spath, 'rev-parse', 'HEAD'), head_before)
+
+        # 1. SHA that is not HEAD (checks 7 and 8 skipped when 3 fails)
+        assert_refused('w1', w1, 'tw1', base, 'FAIL head:', expect_absent=('ok base', 'FAIL base:', 'ok generated', 'FAIL generated:'))
+
+        # 2. SHA that git does not know (40 zeros)
+        assert_refused('w1', w1, 'tw1', '0' * 40, 'FAIL head:', expect_absent=('ok base', 'FAIL base:', 'ok generated', 'FAIL generated:'))
+
+        # 3. Detached HEAD
+        git(w1, 'checkout', '--detach', sha1)
+        assert_refused('w1', w1, 'tw1', sha1, 'FAIL branch:')
+        git(w1, 'checkout', 'slot/w1')
+
+        # 4. Untracked file in slot
+        slot_tmp = os.path.join(w1, 'untracked_slot.tmp')
+        with open(slot_tmp, 'w', encoding='utf-8') as f:
+            f.write('dirty\n')
+        assert_refused('w1', w1, 'tw1', sha1, 'FAIL slot clean:')
+        os.remove(slot_tmp)
+
+        # 5. Untracked file in primary checkout
+        prim_tmp = os.path.join(repo, 'untracked_primary.tmp')
+        with open(prim_tmp, 'w', encoding='utf-8') as f:
+            f.write('dirty\n')
+        assert_refused('w1', w1, 'tw1', sha1, 'FAIL primary clean:')
+        os.remove(prim_tmp)
+
+        # 6. Changed path matching generated_globs on a worker slot
+        with open(os.path.join(w1, 'manifest.gen.txt'), 'w', encoding='utf-8') as f:
+            f.write('generated\n')
+        git(w1, 'add', 'manifest.gen.txt')
+        git(w1, 'commit', '-m', 'chore: touch generated')
+        sha_gen = git(w1, 'rev-parse', 'HEAD')
+        assert_refused('w1', w1, 'tw1', sha_gen, 'FAIL generated:')
+        git(w1, 'reset', '--hard', sha1)
+
+        # 7. No new commit (HEAD == base_sha)
+        git(w1, 'reset', '--hard', base)
+        assert_refused('w1', w1, 'tw1', base, 'FAIL base:')
+
+        # 8. Branch reset to a commit that does not descend from base
+        git(w1, 'reset', '--hard', base0)
+        assert_refused('w1', w1, 'tw1', base0, 'FAIL base:')
+        git(w1, 'reset', '--hard', sha1)
+
+        # 9. Lease bound to another task_id (stops at check 1)
+        assert_refused('w1', w1, 'other-task', sha1, 'FAIL lease:', expect_absent=('ok dispatch', 'FAIL dispatch:'))
+
+        # 10. IDLE lease (stops at check 1)
+        assert_refused('w2', w2, 'tw1', base, 'FAIL lease:', expect_absent=('ok dispatch', 'FAIL dispatch:'))
+
+        # 11. Later DISPATCH with the same task_id on another slot (stops at check 2)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w2', '--base', base, '--ticket', 'T2', '--reserve').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T2', 'task_id=tw1', 'role=implementation', 'model=openai/gpt-pro', 'slot=w2').returncode, 0)
+        assert_refused('w1', w1, 'tw1', sha1, 'FAIL dispatch:', expect_absent=('ok head', 'FAIL head:'))
+
+        # 12. DISPATCH whose role is evidence (stops at check 2)
+        self.assertEqual(run_py(CP_PY, sdir, 'set', 'slot:w2', 'status=IDLE').returncode, 0)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w2', '--base', base, '--ticket', 'T3', '--reserve').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T3', 'task_id=ev1', 'role=evidence', 'model=openai/gpt-pro', 'slot=w2').returncode, 0)
+        with open(os.path.join(w2, 'ev.txt'), 'w', encoding='utf-8') as f:
+            f.write('evidence\n')
+        git(w2, 'add', 'ev.txt')
+        git(w2, 'commit', '-m', 'chore: evidence commit')
+        sha_ev = git(w2, 'rev-parse', 'HEAD')
+        assert_refused('w2', w2, 'ev1', sha_ev, 'FAIL dispatch:', expect_absent=('ok head', 'FAIL head:'))
+
+        # 13. DISPATCH with read_only:=true is refused at dispatch check
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T3', 'task_id=ev1', 'role=implementation', 'read_only:=true', 'model=openai/gpt-pro', 'slot=w2').returncode, 0)
+        assert_refused('w2', w2, 'ev1', sha_ev, 'FAIL dispatch:', expect_absent=('ok head', 'FAIL head:'))
+
+        # Pre-check error (unknown slot) fails like prepare (exit 2, not a check failure)
+        r_unk = run_py(SLOTS_PY, '--repo', repo, 'receipt', 'no_such_slot', '--task-id', 'tw1', '--worker-sha', sha1)
+        self.assertEqual(r_unk.returncode, 2)
+        self.assertIn('not in configured slots', r_unk.stderr)
+
+    def test_receipt_staging_merge_generated_and_pinned_lease(self):
+        repo = make_team_repo(self.tmp, name='rcptstg')
+        sdir = self._bootstrap_and_start(repo)
+        base = git(repo, 'rev-parse', 'HEAD')
+
+        # Worker commit on w1 with a PINNED lease after DISPATCH -> accepted and stays PINNED
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'T1', '--reserve').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T1', 'task_id=tw-pin', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'set', 'slot:w1', 'status=PINNED', 'reason=probe', 'release_on=owner verdict').returncode, 0)
+        w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
+        with open(os.path.join(w1, 'mod.py'), 'w', encoding='utf-8') as f:
+            f.write('M = 1\n')
+        git(w1, 'add', 'mod.py')
+        git(w1, 'commit', '-m', 'feat: mod')
+        sha1 = git(w1, 'rev-parse', 'HEAD')
+
+        r_pin = run_py(SLOTS_PY, '--repo', repo, 'receipt', 'w1', '--task-id', 'tw-pin', '--worker-sha', sha1)
+        self.assertEqual(r_pin.returncode, 0, r_pin.stdout + r_pin.stderr)
+        pin_lease = self._read_queue(sdir)['slots']['w1']
+        self.assertEqual(pin_lease['status'], 'PINNED')
+        self.assertEqual(pin_lease['base_sha'], base)
+        self.assertEqual(pin_lease['branch'], 'slot/w1')
+
+        # Staging slot: merge commit + generated_globs path accepted, commit count matches rev-list --count base..HEAD
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'staging', '--base', base, '--ticket', 'WAVE', '--reserve').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=WAVE', 'task_id=tw-wave', 'role=integrator', 'model=openai/gpt-pro', 'slot=staging').returncode, 0)
+        stg = os.path.join(repo, '.refinery', 'worktrees', 'staging')
+        git(stg, 'merge', '--no-ff', '--no-commit', sha1)
+        with open(os.path.join(stg, 'manifest.gen.txt'), 'w', encoding='utf-8') as f:
+            f.write('regenerated on staging\n')
+        git(stg, 'add', 'manifest.gen.txt')
+        git(stg, 'commit', '-m', 'merge T1 with regenerated manifest')
+        wave_sha = git(stg, 'rev-parse', 'HEAD')
+        expected_commits = git(repo, 'rev-list', '--count', f'{base}..{wave_sha}')
+        self.assertEqual(expected_commits, '2')
+
+        r_stg = run_py(SLOTS_PY, '--repo', repo, 'receipt', 'staging', '--task-id', 'tw-wave', '--worker-sha', wave_sha)
+        self.assertEqual(r_stg.returncode, 0, r_stg.stdout + r_stg.stderr)
+        self.assertIn('ok generated', r_stg.stdout)
+        self.assertIn(f'commits={expected_commits}', r_stg.stdout)
+        self.assertIn('manifest.gen.txt', r_stg.stdout)
+        self.assertEqual(self._read_queue(sdir)['slots']['staging']['status'], 'IDLE')
+
+    def test_receipt_lease_base_and_branch_ownership(self):
+        repo = make_team_repo(self.tmp, name='rcptlease')
+        sdir = self._bootstrap_and_start(repo)
+        base = git(repo, 'rev-parse', 'HEAD')
+        q_path = os.path.join(sdir, 'QUEUE.json')
+
+        # prepare --reserve writes base_sha and branch
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'T1', '--branch', 'ticket/T1', '--reserve').returncode, 0)
+        lease = self._read_queue(sdir)['slots']['w1']
+        self.assertEqual(lease.get('base_sha'), base)
+        self.assertEqual(lease.get('branch'), 'ticket/T1')
+
+        # cp.py set slot:w1 refuses base_sha and branch and changes nothing
+        with open(q_path, 'rb') as f:
+            q_before = f.read()
+        for field in (f'base_sha={base}', 'branch=slot/w1'):
+            r_bad = run_py(CP_PY, sdir, 'set', 'slot:w1', field)
+            self.assertNotEqual(r_bad.returncode, 0)
+            self.assertIn('prepare', r_bad.stderr)
+            with open(q_path, 'rb') as f:
+                self.assertEqual(f.read(), q_before)
+
+        # cp.py set slot:w1 status=IDLE removes base_sha and branch
+        self.assertEqual(run_py(CP_PY, sdir, 'set', 'slot:w1', 'status=IDLE').returncode, 0)
+        lease_idle = self._read_queue(sdir)['slots']['w1']
+        self.assertEqual(lease_idle['status'], 'IDLE')
+        self.assertNotIn('base_sha', lease_idle)
+        self.assertNotIn('branch', lease_idle)
+
+        # prepare without --reserve leaves IDLE without base_sha and branch
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base).returncode, 0)
+        lease_nr = self._read_queue(sdir)['slots']['w1']
+        self.assertEqual(lease_nr['status'], 'IDLE')
+        self.assertNotIn('base_sha', lease_nr)
+        self.assertNotIn('branch', lease_nr)
+
+        # Failed prepare removes base_sha and branch (even if previously present on IDLE)
+        q = self._read_queue(sdir)
+        q['slots']['w1']['base_sha'] = base
+        q['slots']['w1']['branch'] = 'slot/w1'
+        with open(q_path, 'w', encoding='utf-8') as f:
+            json.dump(q, f, indent=2)
+        w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
+        dirty_f = os.path.join(w1, 'dirty.txt')
+        with open(dirty_f, 'w', encoding='utf-8') as f:
+            f.write('dirty\n')
+        r_fail = run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'T2', '--reserve')
+        self.assertNotEqual(r_fail.returncode, 0)
+        lease_fail = self._read_queue(sdir)['slots']['w1']
+        self.assertEqual(lease_fail['status'], 'IDLE')
+        self.assertNotIn('base_sha', lease_fail)
+        self.assertNotIn('branch', lease_fail)
+        os.remove(dirty_f)
+
+    def test_receipt_cp_event_receipt_still_records_and_releases(self):
+        repo = make_team_repo(self.tmp, name='rcptcp')
+        sdir = self._bootstrap_and_start(repo)
+        base = git(repo, 'rev-parse', 'HEAD')
+
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'T1', '--reserve').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T1', 'task_id=tw1', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
+        w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
+        with open(os.path.join(w1, 'c.py'), 'w', encoding='utf-8') as f:
+            f.write('C = 1\n')
+        git(w1, 'add', 'c.py')
+        git(w1, 'commit', '-m', 'feat: c')
+        sha1 = git(w1, 'rev-parse', 'HEAD')
+
+        r = run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=T1', 'task_id=tw1', 'status=READY', f'worker_sha={sha1}')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('slot w1: IDLE', r.stdout)
+        lease = self._read_queue(sdir)['slots']['w1']
+        self.assertEqual(lease['status'], 'IDLE')
+        self.assertNotIn('base_sha', lease)
+        self.assertNotIn('branch', lease)
+        rcpt = [row for row in self._read_ledger(sdir) if row.get('event') == 'RECEIPT'][-1]
+        self.assertEqual(rcpt['ticket'], 'T1')
+        self.assertEqual(rcpt['task_id'], 'tw1')
+        self.assertEqual(rcpt['status'], 'READY')
+        self.assertEqual(rcpt['worker_sha'], sha1)
+
+    def test_receipt_refuses_moved_generated_gitlink_under_ignore_submodules(self):
+        repo = make_team_repo(self.tmp, name='rcptgitlink')
+        os.makedirs(os.path.join(repo, 'manifest.gen.txt'))
+        git(repo, 'update-index', '--add', '--cacheinfo', f'160000,{"1" * 40},manifest.gen.txt')
+        git(repo, 'commit', '-m', 'chore: add gitlink at generated path')
+        git(repo, 'config', 'diff.ignoreSubmodules', 'all')
+
+        sdir = self._bootstrap_and_start(repo)
+        base = git(repo, 'rev-parse', 'HEAD')
+        self.assertEqual(run_py(CP_PY, sdir, 'add', 'T1', f'base_sha={base}').returncode, 0)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'T1', '--reserve').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T1', 'task_id=tw1', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
+
+        w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
+        git(w1, 'update-index', '--cacheinfo', f'160000,{"2" * 40},manifest.gen.txt')
+        git(w1, 'commit', '-m', 'chore: move gitlink at generated path')
+        sha1 = git(w1, 'rev-parse', 'HEAD')
+
+        q_path = os.path.join(sdir, 'QUEUE.json')
+        l_path = os.path.join(sdir, 'MERGE_LEDGER.jsonl')
+        with open(q_path, 'rb') as f:
+            q_before = f.read()
+        with open(l_path, 'rb') as f:
+            l_before = f.read()
+
+        r = run_py(SLOTS_PY, '--repo', repo, 'receipt', 'w1', '--task-id', 'tw1', '--worker-sha', sha1)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('FAIL generated:', r.stdout)
+        for name in ('lease', 'dispatch', 'head', 'branch', 'slot clean', 'primary clean', 'base'):
+            self.assertIn(f'ok {name}', r.stdout)
+        with open(q_path, 'rb') as f:
+            self.assertEqual(f.read(), q_before)
+        with open(l_path, 'rb') as f:
+            self.assertEqual(f.read(), l_before)
+
 
 if __name__ == '__main__':
     unittest.main()

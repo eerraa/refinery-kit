@@ -5,6 +5,7 @@
   slots.py [--repo PATH] [--primary PATH] status
   slots.py [--repo PATH] [--primary PATH] prepare SLOT --base REF --ticket ID [--branch NAME]
            [--reserve] [--discard-dirty] [--force-reset-unpromoted]
+  slots.py [--repo PATH] [--primary PATH] receipt SLOT --task-id ID --worker-sha SHA
   slots.py [--repo PATH] [--primary PATH] gate --candidate REF --base REF (--ticket ID | --tickets MAP)
   slots.py [--repo PATH] [--primary PATH] promote --candidate REF --expected-head REF
            (--ticket ID | --tickets MAP) [--target BRANCH] [--wave-ticket ID]
@@ -21,7 +22,9 @@ from _fs import fail, file_lock, now, write_json  # noqa: E402
 from _gate import run_gate  # noqa: E402
 from _git import (  # noqa: E402
     MIN_GIT_VERSION,
+    any_glob_match,
     find_checked_out_worktree_for_branch,
+    git_diff_names_no_renames,
     list_worktrees,
     parse_git_version,
     resolve_repo_context,
@@ -29,7 +32,8 @@ from _git import (  # noqa: E402
 )
 from _proc import build_script_argv, run_managed_process  # noqa: E402
 from _promote import record_promotion_state_unlocked, run_promote  # noqa: E402, F401
-from _state import find_lease, init_queue_unlocked, load_queue_unlocked, locked  # noqa: E402
+from _review import is_full_sha, role_kind, sha_eq  # noqa: E402
+from _state import append_event_unlocked, find_lease, init_queue_unlocked, iter_ledger_unlocked, load_queue_unlocked, locked  # noqa: E402
 from _trust import (  # noqa: E402
     HOST_META_FILENAME,
     JOURNAL_FILENAME,
@@ -232,6 +236,8 @@ def cmd_prepare(args):
             'dispatch_state': 'PREPARING', 'reservation_id': rid,
             'reason': f'preparing {target_branch}@{target_sha[:12]}',
         })
+        for k in ('base_sha', 'branch'):
+            lease.pop(k, None)
         write_json(q_path, q, backup=True, expect=seen)
 
     try:
@@ -274,7 +280,7 @@ def cmd_prepare(args):
             _, lease, _ = find_lease(q, slot)
             if lease is not None and lease.get('reservation_id') == rid:
                 lease.update({'status': 'IDLE', 'reason': f'prepare failed: {str(exc)[:120]}'})
-                for k in ('ticket_id', 'task_id', 'dispatch_state', 'reservation_id', 'release_on', 'pinned_at'):
+                for k in ('ticket_id', 'task_id', 'dispatch_state', 'reservation_id', 'release_on', 'pinned_at', 'base_sha', 'branch'):
                     lease.pop(k, None)
                 write_json(q_path, q, backup=True, expect=seen)
         if isinstance(exc, SystemExit):
@@ -289,16 +295,85 @@ def cmd_prepare(args):
         if args.reserve:
             lease.update({
                 'status': 'IN_PROGRESS', 'ticket_id': args.ticket,
-                'dispatch_state': 'PREPARED', 'reason': f'prepared {target_branch}@{target_sha[:12]}',
+                'dispatch_state': 'PREPARED', 'base_sha': target_sha, 'branch': target_branch,
+                'reason': f'prepared {target_branch}@{target_sha[:12]}',
             })
         else:
             lease.update({'status': 'IDLE', 'reason': f'prepared {target_branch}@{target_sha[:12]}'})
-            for k in ('ticket_id', 'task_id', 'dispatch_state', 'reservation_id'):
+            for k in ('ticket_id', 'task_id', 'dispatch_state', 'reservation_id', 'base_sha', 'branch'):
                 lease.pop(k, None)
         write_json(q_path, q, backup=True, expect=seen)
 
     mode = f'RESERVED(PREPARED) ticket={args.ticket}' if args.reserve else 'IDLE'
     print(f'[prepare] OK slot={slot} branch={target_branch} head={target_sha[:12]} state={mode}')
+    return 0
+
+
+def cmd_receipt(args):
+    primary = resolve_repo_context(args.repo, args.primary)['primary']
+    cfg, cfg_sha, gov_ref = load_trusted_governance(primary, allow_uncommitted_team=False)
+    sdir = state_dir_of(primary)
+    if os.path.exists(os.path.join(sdir, JOURNAL_FILENAME)):
+        fail(f'pending promotion journal found in {sdir}; run check.py --reconcile first')
+    slot, slot_names = args.slot, configured_slots(cfg)
+    if slot not in slot_names:
+        fail(f'slot {slot!r} is not in configured slots {slot_names}')
+    _, pp_sha, _, gs_sha = load_trusted_hooks(primary, cfg, gov_ref, sdir)
+    verify_private_trust_anchor(sdir, gov_ref, cfg_sha, pp_sha, gs_sha)
+    spath = os.path.realpath(os.path.join(resolve_worktrees_dir(primary, cfg), slot))
+    if not os.path.isdir(spath):
+        fail(f'slot worktree {spath} does not exist; run slots.py init first')
+
+    failed = False
+    def chk(name, ok, detail=''):
+        nonlocal failed
+        print(f'ok {name}' if ok else f'FAIL {name}: {detail}')
+        failed = failed or not ok
+        return ok
+    def refuse():
+        print('Refused; receipts this command does not accept (BLOCKED/FAILED, evidence, reviews, or after inspecting a failure) still use cp.py event RECEIPT.')
+        return 1
+
+    with locked(sdir):
+        _, q, _ = load_queue_unlocked(sdir)
+        rows = iter_ledger_unlocked(sdir)
+        _, lease, exact = find_lease(q, slot)
+        d = lease if isinstance(lease, dict) else {}
+        st, tid, base_sha, branch = d.get('status'), d.get('ticket_id'), d.get('base_sha'), d.get('branch')
+        l_ok = bool(isinstance(lease, dict) and exact and st in ('IN_PROGRESS', 'PINNED') and args.task_id and d.get('task_id') == args.task_id and isinstance(tid, str) and tid.strip() and is_full_sha(base_sha) and isinstance(branch, str) and branch.strip())
+        if not chk('lease', l_ok, f'status={st!r} task_id={d.get("task_id")!r} ticket={tid!r} base_sha={base_sha!r} branch={branch!r}'):
+            return refuse()
+        disp = next((r for r in reversed(rows) if r.get('event') == 'DISPATCH' and r.get('task_id') == args.task_id), None)
+        d_ok = bool(disp and disp.get('slot') == slot and disp.get('ticket') == tid and isinstance(disp.get('role'), str) and role_kind(disp.get('role')) == 'writer' and not disp.get('read_only'))
+        if not chk('dispatch', d_ok, 'no matching DISPATCH' if disp is None else f'slot={disp.get("slot")!r} ticket={disp.get("ticket")!r} role={disp.get("role")!r} read_only={disp.get("read_only")!r}'):
+            return refuse()
+        head_sha = p.stdout.strip() if (p := run_git(spath, 'rev-parse', '--verify', 'HEAD^{commit}', check=False)).returncode == 0 else ''
+        wsha = args.worker_sha.strip().lower()
+        head_ok = chk('head', is_full_sha(args.worker_sha) and sha_eq(args.worker_sha, head_sha), f'worker_sha={args.worker_sha!r} slot HEAD={head_sha or "none"}')
+        cur_ref = p.stdout.strip() if (p := run_git(spath, 'symbolic-ref', '--quiet', 'HEAD', check=False)).returncode == 0 else ''
+        chk('branch', cur_ref == f'refs/heads/{branch}', f'detached HEAD (expected {branch!r})' if not cur_ref else f'on {cur_ref.removeprefix("refs/heads/")!r}, expected {branch!r}')
+        for label, path in (('slot clean', spath), ('primary clean', primary)):
+            dirty = [l for l in run_git(path, 'status', '--porcelain').stdout.splitlines() if l.strip()]
+            chk(label, not dirty, f'{len(dirty)} dirty entries')
+        changed = []
+        if head_ok:
+            base_norm = base_sha.strip().lower()
+            has_base = run_git(primary, 'rev-parse', '--verify', '--quiet', f'{base_norm}^{{commit}}', check=False).returncode == 0
+            anc_ok = has_base and base_norm != wsha and run_git(primary, 'merge-base', '--is-ancestor', base_norm, wsha, check=False).returncode == 0
+            chk('base', anc_ok, f'base {base_norm[:12]} missing' if not has_base else (f'no new commit (HEAD == {base_norm[:12]})' if base_norm == wsha else f'base {base_norm[:12]} is not an ancestor of {wsha[:12]}'))
+            changed = git_diff_names_no_renames(primary, base_norm, wsha) if has_base else []
+            hits = [] if not has_base or slot == str(cfg.get('staging_slot') or 'staging') else any_glob_match(changed, cfg.get('generated_globs'))
+            chk('generated', has_base and not hits, f'base {base_norm[:12]} missing' if not has_base else f'matches generated_globs: {", ".join(hits[:5])}')
+        if failed:
+            return refuse()
+        append_event_unlocked(sdir, 'RECEIPT', [('ticket', tid), ('task_id', args.task_id), ('status', 'READY'), ('worker_sha', wsha), ('base_sha', base_norm)])
+
+    commits = int(run_git(primary, 'rev-list', '--count', f'{base_norm}..{wsha}').stdout.strip())
+    print(f'[receipt] OK slot={slot} ticket={tid} {base_norm[:12]}..{wsha[:12]} commits={commits} files={len(changed)}')
+    for p in changed[:30]:
+        print(f'  {p}')
+    if len(changed) > 30:
+        print(f'  ... ({len(changed) - 30} more)')
     return 0
 
 
@@ -343,6 +418,12 @@ def main(argv=None):
     p_prep.add_argument('--discard-dirty', action='store_true')
     p_prep.add_argument('--force-reset-unpromoted', action='store_true')
     p_prep.set_defaults(func=cmd_prepare)
+
+    p_rcpt = sub.add_parser('receipt')
+    p_rcpt.add_argument('slot')
+    p_rcpt.add_argument('--task-id', required=True)
+    p_rcpt.add_argument('--worker-sha', required=True)
+    p_rcpt.set_defaults(func=cmd_receipt)
 
     p_gate = sub.add_parser('gate')
     p_gate.add_argument('--candidate', required=True)

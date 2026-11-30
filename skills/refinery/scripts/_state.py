@@ -343,7 +343,7 @@ def append_event_unlocked(state_dir, event, fields, _internal=False):
                     and lease.get('ticket_id') == rec['ticket']
                 ):
                     lease.update({'status': 'IDLE', 'reason': f"receipt {rec['ticket']} {rec['status']}"})
-                    for k in ('ticket_id', 'task_id', 'dispatch_state', 'reservation_id', 'release_on', 'pinned_at'):
+                    for k in ('ticket_id', 'task_id', 'dispatch_state', 'reservation_id', 'release_on', 'pinned_at', 'base_sha', 'branch'):
                         lease.pop(k, None)
                     freed.append(sname)
                     q_dirty = True
@@ -423,6 +423,9 @@ def update_queue_unlocked(state_dir, cmd, target, fields, _internal=False):
             fail(f'no ticket {target}; use add')
 
     if is_slot:
+        for k, _ in fields:
+            if k.split('.')[0] in ('base_sha', 'branch'):
+                fail(f"slot field {k!r} is owned by slots.py prepare")
         preview = dict(obj)
         for k, v in fields:
             put(preview, k, v)
@@ -452,7 +455,7 @@ def update_queue_unlocked(state_dir, cmd, target, fields, _internal=False):
             if 'pinned_at' not in set_keys:
                 obj.pop('pinned_at', None)
             if st == 'IDLE':
-                for k in ('release_on', 'task_id', 'dispatch_state', 'reservation_id'):
+                for k in ('release_on', 'task_id', 'dispatch_state', 'reservation_id', 'base_sha', 'branch'):
                     if k not in set_keys:
                         obj.pop(k, None)
     write_json(q_path, q, backup=True, expect=seen)
