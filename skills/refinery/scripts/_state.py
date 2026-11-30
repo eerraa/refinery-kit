@@ -278,11 +278,10 @@ def append_event_unlocked(state_dir, event, fields, _internal=False):
         eff_slot = str(rec['slot']).strip()
         if role_kind(eff_role) == 'review' and not is_full_sha(rec.get('review_sha')):
             fail('review DISPATCH requires full 40-hex review_sha')
-        units, grants = rework_units(rows, rec['ticket'])
-        budget = REWORK_BUDGET + grants
-        if units >= budget and rework_units(rows + [rec], rec['ticket'])[0] > units:
+        units, spare = rework_units(rows, rec['ticket'])
+        if units >= REWORK_BUDGET and not spare and rework_units(rows + [rec], rec['ticket'])[0] > units:
             t = rec['ticket']
-            fail(f"DISPATCH refused: ticket {t!r} used {units}/{budget} rework units; cancel any run already launched for the refused DISPATCH, then split the open part off into a new ticket or record the owner's decision (one decision allows one more unit): event USER_DECISION ticket={t} decision=APPROVE action=rework-past-cap what=\"<the owner's words>\"")
+            fail(f"DISPATCH refused: ticket {t!r} has {units} rework units recorded (budget {REWORK_BUDGET}) with no unused owner decision; cancel any run already launched for the refused DISPATCH, then split the open part off into a new ticket or record the owner's decision (one decision allows one more unit): event USER_DECISION ticket={t} decision=APPROVE action=rework-past-cap what=\"<the owner's words>\"")
         is_ro = role_kind(eff_role) in READ_ONLY_ROLES or is_readonly_slot(eff_slot) or bool(rec.get('read_only'))
         if not is_ro:
             cname, lease, exact = find_lease(q, eff_slot)

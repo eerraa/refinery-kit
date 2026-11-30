@@ -1462,17 +1462,20 @@ class TestReworkBudget(unittest.TestCase):
         self.assertEqual(r_v.returncode, 0, r_v.stderr)
         return r_d
 
-    def _assert_budget_refusal(self, res, ticket, units, budget):
-        self.assertNotEqual(res.returncode, 0, f'expected budget refusal for {ticket} at {units}/{budget}; stdout={res.stdout!r}')
+    def _load_rows(self):
+        with open(self.l_path, encoding='utf-8') as f:
+            return [json.loads(ln) for ln in f if ln.strip()]
+
+    def _assert_budget_refusal(self, res, ticket, units, budget=2):
+        self.assertNotEqual(res.returncode, 0, f'expected budget refusal for {ticket} at {units} (budget {budget}); stdout={res.stdout!r}')
         lines = [ln for ln in res.stderr.splitlines() if ln.strip()]
         self.assertEqual(len(lines), 1, f'refusal must be one line: {res.stderr!r}')
         msg = lines[0]
-        self.assertIn(ticket, msg)
-        self.assertIn(str(units), msg)
-        self.assertIn(str(budget), msg)
-        self.assertIn('split', msg.lower())
-        self.assertIn('cancel', msg.lower())
-        self.assertIn('one decision allows one more unit', msg.lower())
+        self.assertIn(f'ticket {ticket!r}', msg)
+        self.assertIn(f'{units} rework units recorded (budget {budget}) with no unused owner decision', msg)
+        self.assertIn('split the open part off into a new ticket', msg)
+        self.assertIn('cancel any run already launched for the refused DISPATCH', msg)
+        self.assertIn('one decision allows one more unit', msg)
         self.assertIn(
             f'event USER_DECISION ticket={ticket} decision=APPROVE action=rework-past-cap what="<the owner\'s words>"',
             msg,
@@ -1512,33 +1515,49 @@ class TestReworkBudget(unittest.TestCase):
         self._reserve_slot('w1', 'T2')
         before = self._snap()
         r_ref2 = self._cp('event', 'DISPATCH', 'ticket=T2', 'task_id=w5', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1')
-        self._assert_budget_refusal(r_ref2, 'T2', 3, 3)
+        self._assert_budget_refusal(r_ref2, 'T2', 3, 2)
         self.assertEqual(self._snap(), before)
 
-    def test_3_writer_dispatches_before_first_candidate_not_units(self):
-        sha1, sha2, sha3 = '1' * 40, '2' * 40, '3' * 40
-        # Three writer dispatches before any non-blank worker_sha do not consume budget.
-        self.assertEqual(self._writer_run('T3', 'w0a', sha=None, status='FAILED').returncode, 0)
-        self.assertEqual(self._writer_run('T3', 'w0b', sha='   ', status='FAILED').returncode, 0)
-        self.assertEqual(self._writer_run('T3', 'w0c', sha=None, status='BLOCKED').returncode, 0)
-        # First candidate recorded.
-        self.assertEqual(self._writer_run('T3', 'w1', sha=sha1).returncode, 0)
-        # Two full rework units still available.
-        self.assertEqual(self._writer_run('T3', 'w2', sha=sha2).returncode, 0)
-        self.assertEqual(self._writer_run('T3', 'w3', sha=sha3).returncode, 0)
-        # Third unit after candidate is refused.
-        self._reserve_slot('w1', 'T3')
-        r_ref = self._cp('event', 'DISPATCH', 'ticket=T3', 'task_id=w4', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1')
-        self._assert_budget_refusal(r_ref, 'T3', 2, 2)
+    def test_3_pre_receipt_dispatches_not_units_and_failed_blocked_receipts_spend_budget(self):
+        sha1 = '1' * 40
+        # Part A: writer DISPATCHes recorded before any writer RECEIPT of the ticket are not units.
+        for tid in ('p0a', 'p0b', 'p0c'):
+            self._reserve_slot('w1', 'T3A')
+            r_d = self._cp('event', 'DISPATCH', 'ticket=T3A', f'task_id={tid}', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1')
+            self.assertEqual(r_d.returncode, 0, r_d.stderr)
+        self.assertEqual(self.review.rework_units(self._load_rows(), 'T3A'), (0, 0))
+        # Recording the first writer RECEIPT opens the budget; two further writer DISPATCHes are accepted, third refused.
+        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=T3A', 'task_id=p0c', 'status=FAILED').returncode, 0)
+        self.assertEqual(self._writer_run('T3A', 'p1', sha=None, status='FAILED').returncode, 0)
+        self.assertEqual(self._writer_run('T3A', 'p2', sha=None, status='BLOCKED').returncode, 0)
+        self._reserve_slot('w1', 'T3A')
+        r_ref_a = self._cp('event', 'DISPATCH', 'ticket=T3A', 'task_id=p3', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1')
+        self._assert_budget_refusal(r_ref_a, 'T3A', 2, 2)
+
+        # Part B: three first attempts with FAILED/BLOCKED receipts (without worker_sha) spend the budget -> 4th refused.
+        self.assertEqual(self._writer_run('T3B', 'b1', sha=None, status='FAILED').returncode, 0)
+        self.assertEqual(self._writer_run('T3B', 'b2', sha='   ', status='BLOCKED').returncode, 0)
+        self.assertEqual(self._writer_run('T3B', 'b3', sha=None, status='FAILED').returncode, 0)
+        self._reserve_slot('w1', 'T3B')
+        r_ref_b = self._cp('event', 'DISPATCH', 'ticket=T3B', 'task_id=b4', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1')
+        self._assert_budget_refusal(r_ref_b, 'T3B', 2, 2)
+
+        # Part C: same with worker_sha present on FAILED/BLOCKED receipts -> 4th refused.
+        self.assertEqual(self._writer_run('T3C', 'c1', sha=sha1, status='BLOCKED').returncode, 0)
+        self.assertEqual(self._writer_run('T3C', 'c2', sha=sha1, status='FAILED').returncode, 0)
+        self.assertEqual(self._writer_run('T3C', 'c3', sha=None, status='BLOCKED').returncode, 0)
+        self._reserve_slot('w1', 'T3C')
+        r_ref_c = self._cp('event', 'DISPATCH', 'ticket=T3C', 'task_id=c4', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1')
+        self._assert_budget_refusal(r_ref_c, 'T3C', 2, 2)
 
     def test_4_review_dispatches_under_rework_alternating_shas_and_exempt_reviews(self):
         sha1, sha2, sha3 = 'a' * 40, 'b' * 40, 'c' * 40
         # Part A: review of SHA under REWORK is a unit even with a writer run in between, then refuses once spent.
         self.assertEqual(self._writer_run('T4A', 'w1', sha1).returncode, 0)
         self.assertEqual(self._review_round('T4A', 'r1', sha1, 'REWORK').returncode, 0)  # 0 units; sha1 under REWORK
-        self.assertEqual(self._writer_run('T4A', 'w2', sha=None, status='FAILED').returncode, 0)  # unit 1 (writer after candidate)
+        self.assertEqual(self._writer_run('T4A', 'w2', sha=None, status='FAILED').returncode, 0)  # unit 1 (writer after first receipt)
         self.assertEqual(self._review_round('T4A', 'r2', sha1, 'REWORK').returncode, 0)  # unit 2 (re-review of sha1 under REWORK)
-        # Budget (2/2) is now spent: another re-review of sha1 is refused.
+        # Budget (2) is now spent: another re-review of sha1 is refused.
         before = self._snap()
         r_ref = self._cp('event', 'DISPATCH', 'ticket=T4A', 'task_id=r3', 'role=review', 'model=gemini-pro', 'slot=w1-readonly', f'review_sha={sha1}')
         self._assert_budget_refusal(r_ref, 'T4A', 2, 2)
@@ -1550,25 +1569,25 @@ class TestReworkBudget(unittest.TestCase):
 
         # Grant once, approve sha1, then review of sha1 (latest verdict APPROVED) is no longer a unit and accepted over budget.
         self.assertEqual(self._cp('event', 'USER_DECISION', 'ticket=T4A', 'decision=APPROVE', 'action=rework-past-cap', 'what=ok').returncode, 0)
-        self.assertEqual(self._review_round('T4A', 'r-app', sha1, 'APPROVED').returncode, 0)  # unit 3/3 (budget spent again)
+        self.assertEqual(self._review_round('T4A', 'r-app', sha1, 'APPROVED').returncode, 0)  # unit 3 (grant used up)
         r_post_app = self._cp('event', 'DISPATCH', 'ticket=T4A', 'task_id=r-after-app', 'role=review', 'model=gemini-pro', 'slot=w1-readonly', f'review_sha={sha1}')
         self.assertEqual(r_post_app.returncode, 0, r_post_app.stderr)
-        # Still refused on a writer unit (3/3).
+        # Still refused on a writer unit (3 recorded, budget 2, 0 spare).
         self._reserve_slot('w1', 'T4A')
         r_still_ref = self._cp('event', 'DISPATCH', 'ticket=T4A', 'task_id=w3', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1')
-        self._assert_budget_refusal(r_still_ref, 'T4A', 3, 3)
+        self._assert_budget_refusal(r_still_ref, 'T4A', 3, 2)
 
         # Part B: re-reviews alternating between two SHAs under REWORK are a unit each.
         self.assertEqual(self._writer_run('T4B', 'wb1', sha1).returncode, 0)
         self.assertEqual(self._review_round('T4B', 'rb1', sha1, 'REWORK').returncode, 0)  # 0 units; sha1 under REWORK
         self.assertEqual(self._writer_run('T4B', 'wb2', sha2).returncode, 0)  # unit 1
         self.assertEqual(self._review_round('T4B', 'rb2', sha2, 'REWORK').returncode, 0)  # 0 units (sha2 had no REWORK yet); sha2 now under REWORK
-        self.assertEqual(self._cp('event', 'USER_DECISION', 'ticket=T4B', 'decision=APPROVE', 'action=rework-past-cap', 'what=more').returncode, 0)  # budget 3
+        self.assertEqual(self._cp('event', 'USER_DECISION', 'ticket=T4B', 'decision=APPROVE', 'action=rework-past-cap', 'what=more').returncode, 0)  # 1 spare grant
         self.assertEqual(self._review_round('T4B', 'rb3', sha1, 'REWORK').returncode, 0)  # unit 2 (re-review sha1)
-        self.assertEqual(self._review_round('T4B', 'rb4', sha2, 'REWORK').returncode, 0)  # unit 3 (re-review sha2)
-        # Next alternating re-review of sha1 is refused (3/3).
+        self.assertEqual(self._review_round('T4B', 'rb4', sha2, 'REWORK').returncode, 0)  # unit 3 (re-review sha2; uses grant)
+        # Next alternating re-review of sha1 is refused (3 recorded, budget 2, 0 spare).
         r_alt_ref = self._cp('event', 'DISPATCH', 'ticket=T4B', 'task_id=rb5', 'role=review', 'model=gemini-pro', 'slot=w1-readonly', f'review_sha={sha1}')
-        self._assert_budget_refusal(r_alt_ref, 'T4B', 3, 3)
+        self._assert_budget_refusal(r_alt_ref, 'T4B', 3, 2)
         # Unreviewed sha3 is still accepted over budget.
         r_sha3 = self._cp('event', 'DISPATCH', 'ticket=T4B', 'task_id=rb6', 'role=review', 'model=gemini-pro', 'slot=w1-readonly', f'review_sha={sha3}')
         self.assertEqual(r_sha3.returncode, 0, r_sha3.stderr)
@@ -1689,6 +1708,62 @@ class TestReworkBudget(unittest.TestCase):
             {'event': 'USER_DECISION', 'ticket': 'TD', 'action': 123, 'decision': ['APPROVE']},  # safe non-grant
         ]
         self.assertEqual(self.review.rework_units(direct_rows, 'TD'), (1, 1))
+        # Blank worker_sha opens the budget via first receipt, but blank PROMOTE SHAs match nothing and open no new window.
+        blank_rows = [
+            {'event': 'DISPATCH', 'ticket': 'TB', 'task_id': 'w1', 'role': 'implementation'},
+            {'event': 'RECEIPT', 'ticket': 'TB', 'task_id': 'w1', 'status': 'FAILED', 'worker_sha': '  '},
+            {'event': 'DISPATCH', 'ticket': 'TB', 'task_id': 'w2', 'role': 'implementation'},  # unit 1
+            {'event': 'PROMOTE', 'candidate_sha': '  ', 'tickets': {'TB': ''}},
+            {'event': 'DISPATCH', 'ticket': 'TB', 'task_id': 'w3', 'role': 'implementation'},  # unit 2
+        ]
+        self.assertEqual(self.review.rework_units(blank_rows, 'TB'), (2, 0))
+
+    def test_8_over_budget_ledger_grant_consumption_and_pre_budget_grants(self):
+        sha0 = '0' * 40
+        # Part A: ledger already at 5 units and no grant -> next unit refused; 1 grant allows 1 unit, then refused again.
+        self._append_raw({'ts': '2026-11-30T10:00:00+09:00', 'event': 'DISPATCH', 'ticket': 'T8A', 'task_id': 'w0', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'})
+        self._append_raw({'ts': '2026-11-30T10:00:01+09:00', 'event': 'RECEIPT', 'ticket': 'T8A', 'task_id': 'w0', 'status': 'READY', 'worker_sha': sha0})
+        for i in range(1, 6):
+            self._append_raw({'ts': f'2026-11-30T10:00:0{i+1}+09:00', 'event': 'DISPATCH', 'ticket': 'T8A', 'task_id': f'w{i}', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'})
+        self.assertEqual(self.review.rework_units(self._load_rows(), 'T8A'), (5, 0))
+
+        self._reserve_slot('w1', 'T8A')
+        before = self._snap()
+        r_ref1 = self._cp('event', 'DISPATCH', 'ticket=T8A', 'task_id=w6', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1')
+        self._assert_budget_refusal(r_ref1, 'T8A', 5, 2)
+        self.assertEqual(self._snap(), before)
+
+        self.assertEqual(self._cp('event', 'USER_DECISION', 'ticket=T8A', 'decision=APPROVE', 'action=rework-past-cap', 'what=one more').returncode, 0)
+        self.assertEqual(self.review.rework_units(self._load_rows(), 'T8A'), (5, 1))
+        r_ok = self._cp('event', 'DISPATCH', 'ticket=T8A', 'task_id=w6', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1')
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertEqual(self.review.rework_units(self._load_rows(), 'T8A'), (6, 0))
+
+        self._reserve_slot('w1', 'T8A')
+        before2 = self._snap()
+        r_ref2 = self._cp('event', 'DISPATCH', 'ticket=T8A', 'task_id=w7', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1')
+        self._assert_budget_refusal(r_ref2, 'T8A', 6, 2)
+        self.assertEqual(self._snap(), before2)
+
+        # Part B: two grants recorded before the budget is spent allow the 3rd and 4th unit and not the 5th.
+        self.assertEqual(self._writer_run('T8B', 'wb0', sha0, slot='w2').returncode, 0)
+        self.assertEqual(self._cp('event', 'USER_DECISION', 'ticket=T8B', 'decision=APPROVE', 'action=rework-past-cap', 'what=grant 1').returncode, 0)
+        self.assertEqual(self._cp('event', 'USER_DECISION', 'ticket=T8B', 'decision=APPROVE', 'action=rework-past-cap', 'what=grant 2').returncode, 0)
+        self.assertEqual(self.review.rework_units(self._load_rows(), 'T8B'), (0, 2))
+        self.assertEqual(self._writer_run('T8B', 'wb1', sha0, slot='w2').returncode, 0)  # unit 1
+        self.assertEqual(self.review.rework_units(self._load_rows(), 'T8B'), (1, 2))
+        self.assertEqual(self._writer_run('T8B', 'wb2', sha0, slot='w2').returncode, 0)  # unit 2
+        self.assertEqual(self.review.rework_units(self._load_rows(), 'T8B'), (2, 2))
+        self.assertEqual(self._writer_run('T8B', 'wb3', sha0, slot='w2').returncode, 0)  # unit 3 (uses grant 1)
+        self.assertEqual(self.review.rework_units(self._load_rows(), 'T8B'), (3, 1))
+        self.assertEqual(self._writer_run('T8B', 'wb4', sha0, slot='w2').returncode, 0)  # unit 4 (uses grant 2)
+        self.assertEqual(self.review.rework_units(self._load_rows(), 'T8B'), (4, 0))
+
+        self._reserve_slot('w2', 'T8B')
+        before3 = self._snap()
+        r_ref3 = self._cp('event', 'DISPATCH', 'ticket=T8B', 'task_id=wb5', 'role=implementation', 'model=openai/gpt-pro', 'slot=w2')
+        self._assert_budget_refusal(r_ref3, 'T8B', 4, 2)
+        self.assertEqual(self._snap(), before3)
 
 
 if __name__ == '__main__':

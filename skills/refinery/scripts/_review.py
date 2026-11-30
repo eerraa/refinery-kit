@@ -470,11 +470,12 @@ def has_user_decision(rows, token, action):
 
 
 def rework_units(rows, ticket):
-    """Return (units, grants) for ticket in its current post-PROMOTE window."""
+    """Return (units, spare_grants) for ticket in its current post-PROMOTE window."""
     if not isinstance(ticket, str):
         return 0, 0
     writer_tasks, candidates, latest_verdict = set(), set(), {}
-    units = grants = 0
+    has_receipt = False
+    units = spare = 0
     for r in rows:
         ev = r.get('event') if isinstance(r, dict) else None
         if not isinstance(ev, str) or (ev in _CHAIN_EVENTS and find_malformed_field(r)[0] is not None):
@@ -483,17 +484,19 @@ def rework_units(rows, ticket):
             shas = [r.get('candidate_sha')] + (list(r['tickets'].values()) if isinstance(r.get('tickets'), dict) else [])
             if candidates and any(isinstance(v, str) and v.strip().lower() in candidates for v in shas):
                 writer_tasks, candidates, latest_verdict = set(), set(), {}
-                units = grants = 0
+                has_receipt = False
+                units = spare = 0
         elif r.get('ticket') == ticket:
             if ev == 'DISPATCH':
                 rk = role_kind(r.get('role'))
-                if rk == 'writer':
-                    units += bool(candidates)
-                    if r.get('task_id'):
-                        writer_tasks.add(r['task_id'])
-                elif rk == 'review' and latest_verdict.get((r.get('review_sha') or '').strip().lower()) == 'REWORK':
+                if rk == 'writer' and r.get('task_id'):
+                    writer_tasks.add(r['task_id'])
+                if (rk == 'writer' and has_receipt) or (rk == 'review' and latest_verdict.get((r.get('review_sha') or '').strip().lower()) == 'REWORK'):
+                    if units >= REWORK_BUDGET and spare:
+                        spare -= 1
                     units += 1
             elif ev == 'RECEIPT' and r.get('task_id') in writer_tasks:
+                has_receipt = True
                 wsha = (r.get('worker_sha') or '').strip().lower()
                 if wsha:
                     candidates.add(wsha)
@@ -504,5 +507,5 @@ def rework_units(rows, ticket):
             elif ev == 'USER_DECISION':
                 act, dec = r.get('action'), r.get('decision')
                 if isinstance(act, str) and act.strip().lower() == 'rework-past-cap' and isinstance(dec, str) and dec.strip().upper() in POS_DECISIONS:
-                    grants += 1
-    return units, grants
+                    spare += 1
+    return units, spare
