@@ -29,7 +29,7 @@ Style preferences, speculative refactors, and unreachable synthetic contrivances
 
 ## 3. Re-Review & Cap-2 Termination Rules
 - **Re-review after `REWORK`**: Dispatch a **fresh** reviewer delegate (never reuse/message the old review thread) supplying prior finding IDs and the fix commit range (`old_sha..new_sha`). Audit only prior findings plus fix-induced regressions; do not re-run unchanged passing worker tests.
-- **`REWORK` cap = 2**: At cap 2, STOP dispatching blind retries and return the ticket to Lead to split, re-plan, or escalate (see [escalation.md](escalation.md)).
+- **`REWORK` cap = 2**: Each ticket has a 2-unit rework budget; a unit is a writer `DISPATCH` after the ticket's first writer `RECEIPT` or a review `DISPATCH` of a SHA under `REWORK`. The count starts anew only when a candidate of this ticket is promoted (`PROMOTE`). `cp.py` refuses any unit beyond the budget. Split or re-plan first (see [escalation.md](escalation.md)), and give unrelated work a new ticket id; with explicit owner consent, record `event USER_DECISION ticket=<T> decision=APPROVE action=rework-past-cap what="<the owner's words>"` (one grant allows one unit).
 - **Same-class 2-round rule**: If 2 consecutive review rounds each uncover a new instance of the same defect `class`, stop chasing endless parity — return to Lead to re-scope the acceptance criterion or redesign the shared abstraction.
 
 ## 4. Wave Merge Reviews (`staging`)

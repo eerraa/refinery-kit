@@ -4,6 +4,9 @@ All notable changes to `refinery-kit` are documented in this file.
 
 ## [1.3.0]
 
+### Added
+- **Enforced per-ticket rework budget (`skills/refinery/scripts/_review.py`, `_state.py`, `references/review.md`, `SKILL.md`)**: Added `REWORK_BUDGET = 2` and `rework_units(rows, ticket)` in `_review.py` returning `(units, spare_grants)` within the ticket's current post-`PROMOTE` window, counting writer `DISPATCH`es after the ticket's first writer `RECEIPT` and review `DISPATCH`es on a `review_sha` under `REWORK`, with each unit beyond `2` consuming one prior unused owner grant; `_state.py` refuses any unit `DISPATCH` when two or more units are recorded and no grant is spare without mutating `QUEUE.json` or `MERGE_LEDGER.jsonl` unless an explicit owner `USER_DECISION` (`decision=APPROVE`, `action=rework-past-cap`) grants one more unit.
+
 ### Changed
 - **Typed provenance fields at entry and ledger read (`skills/refinery/scripts/_state.py`, `_review.py`, `SKILL.md`)**: Require text values (`key=value`) for provenance text fields (`ticket`, `task_id`, `role`, `model`, `slot`, `status`, `verdict`, `harness`, `lead_model`, `candidate_sha`, `worker_sha`, `review_sha`) and JSON booleans (`key:=true` or `key:=false`) for flag fields (`lead_fast_path`, `family_independent`) on every `cp.py` event append before reading or mutating state; any stored `RUN_START`, `DISPATCH`, `RECEIPT`, or `REVIEW` row (or non-object row) in `MERGE_LEDGER.jsonl` that is not well-formed refuses reviews and promotions until the row is corrected.
 
