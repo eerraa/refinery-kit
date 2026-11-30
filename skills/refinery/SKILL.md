@@ -74,5 +74,7 @@ Provenance event fields require text (`key=value`) for `ticket`, `task_id`, `rol
 | **PROMOTE** | Lead (`slots.py`) | Re-validates full review chain, Full-host `family_independent=true`, wave `--no-ff` membership + `merge-tree` exit 0, exact gate `ticket_shas`/`config_sha`/`cmd_sha`, operation-specific latest `USER_DECISION` (`decision=APPROVE action=<promote-protected\|governance-change>`), allowed target branch, clean checked-out target, old-OID CAS `update-ref`, `read-tree -u -m` sync, and atomic ledger/queue update. | `slots.py promote --candidate <sha> --expected-head <H> --tickets <map> [--target <branch>]` |
 | **ARCHIVE** | Lead | Archive finished tickets, append run metrics, report concise summary (explicitly noting degraded `family_independent=false` if applicable). | `cp.py <state> archive` → `run_metrics.py <state> --since last --append` |
 
+**Flow driver:** `scripts/flow.py` carries one change from a fixed contract to an approved commit with checked verbs (`plan`, `start`, `submit`, `review`, `verdict`, `fix`, `stop`, `next`); read [references/flow.md](references/flow.md) before using it.
+
 ## 4. Escalation & Restart Recovery
 - Load [references/escalation.md](references/escalation.md) only when hitting `REWORK` cap 2, same-class 2-round re-scope, provider outage, evidence-limited vs reasoning-limited blockers, or mid-run restart recovery.

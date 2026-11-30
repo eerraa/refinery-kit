@@ -1,0 +1,753 @@
+#!/usr/bin/env python3
+"""Tests for flow.py: contract, state machine, verbs, and acceptance of a flow change by slots.py gate and promote."""
+import datetime
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REF_SCRIPTS = os.path.join(REPO_ROOT, 'skills', 'refinery', 'scripts')
+INIT_SCRIPTS = os.path.join(REPO_ROOT, 'skills', 'refinery-init', 'scripts')
+CP_PY = os.path.join(REF_SCRIPTS, 'cp.py')
+SLOTS_PY = os.path.join(REF_SCRIPTS, 'slots.py')
+FLOW_PY = os.path.join(REF_SCRIPTS, 'flow.py')
+RENDER_PY = os.path.join(INIT_SCRIPTS, 'render.py')
+
+WRITER = 'openai/gpt-pro'
+REVIEWER = 'claude-opus'
+APP = 'def add(a, b):\n    return a + b\n'
+APP_SUB = APP + '\n\ndef sub(a, b):\n    return a - b\n'
+TESTS = 'import unittest\nimport app\n\n\nclass T(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(app.add(1, 2), 3)\n'
+SUB_TEST = '\n    def test_sub(self):\n        self.assertEqual(app.sub(5, 7), -2)\n'
+NEG_TEST = '\n    def test_sub_negative(self):\n        self.assertEqual(app.sub(1, 4), -3)\n'
+
+
+def _rmtree_force(path):
+    def _onerr(fn, p, _exc):
+        try:
+            os.chmod(p, stat.S_IWRITE)
+            fn(p)
+        except OSError:
+            pass
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_onerr)
+    else:
+        shutil.rmtree(path, onerror=_onerr)
+
+
+def _load(name, filename):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(REF_SCRIPTS, filename))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def run_py(script, *args, env=None):
+    return subprocess.run(
+        [sys.executable, '-B', '-W', 'error', script, *args],
+        capture_output=True,
+        text=True,
+        encoding='utf-8',
+        env=env,
+    )
+
+
+def git(cwd, *args):
+    p = subprocess.run(['git', '-C', cwd, *args], capture_output=True, text=True, encoding='utf-8')
+    if p.returncode != 0:
+        raise AssertionError(f"git {' '.join(args)} failed: {p.stderr or p.stdout}")
+    return p.stdout.strip()
+
+
+def make_repo(parent_dir, name='flowdemo'):
+    repo = os.path.join(parent_dir, name)
+    os.makedirs(repo)
+    git(repo, 'init', '-b', 'main')
+    git(repo, 'config', 'user.email', 'test@example.com')
+    git(repo, 'config', 'user.name', 'Test User')
+    for fname, body in (('app.py', APP), ('test_app.py', TESTS)):
+        with open(os.path.join(repo, fname), 'w', encoding='utf-8', newline='\n') as f:
+            f.write(body)
+    answers = {
+        'repo_name': name, 'mode': 'team', 'default_branch': 'main', 'integration_branch': 'main',
+        'worktrees_dir': '.refinery/worktrees', 'worker_slots': ['w1', 'w2'],
+        'fast_cmd': 'python -B -m unittest test_app.py',
+        'gate_cmd': 'python -B -m unittest test_app.py -v', 'gate_success_regex': r'\bOK\b',
+        'no_fast_path_globs': ['security/**'], 'gate_definition_globs': [], 'generated_globs': ['manifest.gen.txt'],
+    }
+    ans_path = os.path.join(parent_dir, f'{name}-answers.json')
+    with open(ans_path, 'w', encoding='utf-8') as f:
+        json.dump(answers, f)
+    r_dry = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--dry-run')
+    assert r_dry.returncode == 0, r_dry.stderr
+    plan_hash = [ln.split('=', 1)[1] for ln in r_dry.stdout.splitlines() if ln.startswith('PLAN_HASH=')][0]
+    r_app = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--apply', '--plan-hash', plan_hash)
+    assert r_app.returncode == 0, r_app.stderr
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-m', 'chore: initial commit with .refinery')
+    return os.path.realpath(repo)
+
+
+class TestFlow(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='refinery-flow-')
+        self.addCleanup(lambda: _rmtree_force(self.tmp))
+        self.repo = make_repo(self.tmp)
+        self.sdir = os.path.join(self.repo, '.refinery', 'state')
+        self.ok(run_py(SLOTS_PY, '--repo', self.repo, 'init'))
+        self.ok(run_py(CP_PY, self.sdir, 'event', 'RUN_START', 'harness=t3-code', 'lead_model=gemini-pro', 'goal=flow'))
+        self.base = git(self.repo, 'rev-parse', 'HEAD')
+        self.w1 = os.path.realpath(os.path.join(self.repo, '.refinery', 'worktrees', 'w1'))
+        self.n = 0
+
+    # helpers
+
+    def ok(self, r):
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r
+
+    def flow(self, *args, env=None):
+        return run_py(FLOW_PY, '--repo', self.repo, *args, env=env)
+
+    def json_file(self, obj, raw=None):
+        self.n += 1
+        path = os.path.join(self.tmp, f'input-{self.n}.json')
+        with open(path, 'wb') as f:
+            f.write(raw if raw is not None else json.dumps(obj, indent=2).encode('utf-8'))
+        return path
+
+    def contract_obj(self, change='C1', **over):
+        c = {
+            'change': change,
+            'goal': 'Add a subtraction helper.',
+            'scope': ['app.py', 'test_app.py'],
+            'criteria': [
+                {'id': 'K1', 'by': 'check', 'text': 'The fast check passes.'},
+                {'id': 'R1', 'by': 'review', 'text': 'sub(a, b) returns a - b.'},
+                {'id': 'R2', 'by': 'review', 'text': 'The new test covers a negative result.'},
+                {'id': 'R3', 'by': 'review', 'text': 'No other behaviour changes.'},
+            ],
+            'tests': ['def test_sub'],
+        }
+        c.update(over)
+        return c
+
+    def plan(self, change='C1', **over):
+        return self.ok(self.flow('plan', self.json_file(self.contract_obj(change, **over))))
+
+    def start(self, change='C1', slot='w1'):
+        return self.ok(self.flow('start', change, '--slot', slot, '--base', 'main', '--model', WRITER))
+
+    def commit(self, files, wt=None, msg='feat: change'):
+        wt = wt or self.w1
+        for fname, body in files.items():
+            with open(os.path.join(wt, fname), 'w', encoding='utf-8', newline='\n') as f:
+                f.write(body)
+        git(wt, 'add', '-A')
+        git(wt, 'commit', '-m', msg)
+        return git(wt, 'rev-parse', 'HEAD')
+
+    def submitted(self, change='C1'):
+        self.plan(change)
+        self.start(change)
+        sha = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST})
+        self.ok(self.flow('submit', change, '--sha', sha))
+        return sha
+
+    def verdict(self, change, sha, answers, rules=(), notes=()):
+        path = self.json_file({'review_sha': sha, 'answers': [{'id': i, 'answer': a, 'evidence': e} for i, a, e in answers],
+                               'notes': list(notes)})
+        return self.flow('verdict', change, '--file', path, *[x for r in rules for x in ('--rule', r)])
+
+    def snap(self):
+        out = []
+        for fname in ('QUEUE.json', 'MERGE_LEDGER.jsonl'):
+            with open(os.path.join(self.sdir, fname), 'rb') as f:
+                out.append(f.read())
+        return out
+
+    def rows(self):
+        with open(os.path.join(self.sdir, 'MERGE_LEDGER.jsonl'), encoding='utf-8') as f:
+            return [json.loads(ln) for ln in f if ln.strip()]
+
+    def queue(self):
+        with open(os.path.join(self.sdir, 'QUEUE.json'), encoding='utf-8') as f:
+            return json.load(f)
+
+    def read(self, path):
+        with open(path, encoding='utf-8') as f:
+            return f.read()
+
+    def next_fields(self, change):
+        line = self.ok(self.flow('next', change)).stdout.strip()
+        self.assertEqual(len(line.splitlines()), 1, line)
+        self.assertTrue(line.startswith(f'{change} '), line)
+        return dict(kv.split('=', 1) for kv in line.split()[1:])
+
+    # A1
+
+    def test_plan_validates_and_fixes_contract(self):
+        good = self.contract_obj()
+        bad = {
+            'unknown key': dict(good, owner='x'),
+            'missing key': {k: v for k, v in good.items() if k != 'tests'},
+            'wrong type': dict(good, scope='app.py'),
+            'empty goal': dict(good, goal='   '),
+            'empty scope': dict(good, scope=[]),
+            'empty glob': dict(good, scope=['app.py', '']),
+            'bad by': dict(good, criteria=[{'id': 'R1', 'by': 'vote', 'text': 'x'}]),
+            'criterion key': dict(good, criteria=[{'id': 'R1', 'by': 'review', 'text': 'x', 'weight': 2}]),
+            'empty criterion text': dict(good, criteria=[{'id': 'R1', 'by': 'review', 'text': ' '}]),
+            'duplicate id': dict(good, criteria=[{'id': 'R1', 'by': 'review', 'text': 'x'}, {'id': 'R1', 'by': 'check', 'text': 'y'}]),
+            'no review': dict(good, criteria=[{'id': 'K1', 'by': 'check', 'text': 'x'}]),
+            'empty criteria': dict(good, criteria=[]),
+            'test type': dict(good, tests=[3]),
+            'empty test': dict(good, tests=['']),
+            'change id': dict(good, change='../C1'),
+        }
+        before = self.snap()
+        for label, obj in bad.items():
+            r = self.flow('plan', self.json_file(obj))
+            self.assertNotEqual(r.returncode, 0, label)
+            self.assertIn('invalid contract', r.stderr, label)
+        raw_good = json.dumps(good).encode('utf-8')
+        for label, raw, needle in (
+            ('oversize', raw_good[:-1] + b', "pad": "' + b'x' * 66000 + b'"}', 'larger than 64 KB'),
+            ('not utf-8', raw_good.replace(b'subtraction', b'sub\xfftraction'), 'not UTF-8 JSON'),
+            ('duplicate key', raw_good[:-1] + b', "goal": "other"}', 'not UTF-8 JSON'),
+        ):
+            r = self.flow('plan', self.json_file(None, raw=raw))
+            self.assertNotEqual(r.returncode, 0, label)
+            self.assertIn(needle, r.stderr, label)
+        self.assertEqual(self.snap(), before)
+        self.assertFalse(os.path.exists(os.path.join(self.sdir, 'contracts')))
+
+        stored = os.path.join(self.sdir, 'contracts', 'C1.json')
+        n_rows = len(self.rows())
+        for goal in ('Add a subtraction helper.', 'Add a subtraction helper with a test.'):
+            path = self.json_file(dict(good, goal=goal))
+            with open(path, 'rb') as f:
+                raw = f.read()
+            self.ok(self.flow('plan', path))
+            with open(stored, 'rb') as f:
+                self.assertEqual(f.read(), raw)
+            rows = self.rows()
+            self.assertEqual(len(rows), n_rows + 1)
+            n_rows = len(rows)
+            self.assertEqual({k: rows[-1].get(k) for k in ('event', 'ticket', 'flow', 'contract_sha256')},
+                             {'event': 'DECISION', 'ticket': 'C1', 'flow': 'plan', 'contract_sha256': hashlib.sha256(raw).hexdigest()})
+        tickets = [t for t in self.queue()['tickets'] if t.get('id') == 'C1']
+        self.assertEqual(len(tickets), 1)
+        self.assertEqual(self.next_fields('C1')['state'], 'PLANNED')
+
+        # After the first start a new contract needs the owner's decision naming its sha256.
+        self.start()
+        with open(stored, 'rb') as f:
+            planned = f.read()
+        new_path = self.json_file(dict(good, scope=['app.py', 'test_app.py', 'README.md']))
+        with open(new_path, 'rb') as f:
+            new_raw = f.read()
+        digest = hashlib.sha256(new_raw).hexdigest()
+        other = hashlib.sha256(planned).hexdigest()
+        for fields in (None,
+                       (f'contract_sha256={other}', 'decision=APPROVE', 'action=contract-change'),
+                       (f'contract_sha256={digest}', 'decision=REJECT', 'action=contract-change'),
+                       (f'contract_sha256={digest}', 'decision=APPROVE', 'action=promote-protected')):
+            if fields:
+                self.ok(run_py(CP_PY, self.sdir, 'event', 'USER_DECISION', *fields, 'what=owner'))
+            before = self.snap()
+            r = self.flow('plan', new_path)
+            self.assertNotEqual(r.returncode, 0, fields)
+            self.assertIn('refused: C1 is BUILDING', r.stderr)
+            self.assertIn(f'action=contract-change contract_sha256={digest}', r.stderr)
+            self.assertEqual(self.snap(), before)
+            with open(stored, 'rb') as f:
+                self.assertEqual(f.read(), planned)
+        self.ok(run_py(CP_PY, self.sdir, 'event', 'USER_DECISION', f'contract_sha256={digest}', 'decision=APPROVE',
+                       'action=contract-change', 'what=owner approves the wider scope'))
+        self.ok(self.flow('plan', new_path))
+        with open(stored, 'rb') as f:
+            self.assertEqual(f.read(), new_raw)
+        self.assertEqual(self.rows()[-1]['contract_sha256'], digest)
+        self.assertEqual(self.next_fields('C1')['state'], 'BUILDING')
+        self.plan('C2', tests=[])
+        self.assertEqual(self.next_fields('C2')['state'], 'PLANNED')
+
+    # A2
+
+    def test_start_reserves_dispatches_and_briefs(self):
+        self.plan()
+        stray = os.path.join(self.w1, 'stray.txt')
+        with open(stray, 'w', encoding='utf-8') as f:
+            f.write('dirty\n')
+        ledger = self.snap()[1]
+        r = self.flow('start', 'C1', '--slot', 'w1', '--base', 'main', '--model', WRITER)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('uncommitted entries', r.stderr)
+        self.assertEqual(self.snap()[1], ledger)
+        self.assertEqual(self.queue()['slots']['w1']['status'], 'IDLE')
+        self.assertEqual(self.next_fields('C1')['state'], 'PLANNED')
+        os.remove(stray)
+
+        r = self.start()
+        task, brief, spath = r.stdout.splitlines()
+        self.assertEqual(task, 'C1-w1')
+        self.assertEqual(os.path.normcase(spath), os.path.normcase(self.w1))
+        self.assertEqual(os.path.dirname(brief), os.path.join(self.sdir, 'briefs'))
+        lease = self.queue()['slots']['w1']
+        self.assertEqual({k: lease.get(k) for k in ('status', 'ticket_id', 'task_id', 'dispatch_state', 'base_sha', 'branch')},
+                         {'status': 'IN_PROGRESS', 'ticket_id': 'C1', 'task_id': 'C1-w1', 'dispatch_state': 'DISPATCHED',
+                          'base_sha': self.base, 'branch': 'slot/w1'})
+        self.assertEqual(git(self.w1, 'rev-parse', 'HEAD'), self.base)
+        self.assertEqual(git(self.w1, 'rev-parse', '--abbrev-ref', 'HEAD'), 'slot/w1')
+        d = self.rows()[-1]
+        self.assertEqual({k: d.get(k) for k in ('event', 'ticket', 'task_id', 'role', 'model', 'slot', 'flow', 'base_sha')},
+                         {'event': 'DISPATCH', 'ticket': 'C1', 'task_id': 'C1-w1', 'role': 'implementation', 'model': WRITER,
+                          'slot': 'w1', 'flow': 'start', 'base_sha': self.base})
+        text = self.read(brief)
+        self.assertLessEqual(len(text.splitlines()), 30)
+        for needle in (os.path.join(self.sdir, 'contracts', 'C1.json'), self.w1, 'Branch: slot/w1', f'Base commit: {self.base}',
+                       os.path.join(self.repo, '.refinery', 'worker-envelope.md'), 'status:', 'commit:', 'tests:', 'concerns:'):
+            self.assertIn(needle, text)
+        self.assertEqual(self.next_fields('C1')['state'], 'BUILDING')
+
+        # --task-id names the writer task; the staging slot is not a worker slot; no envelope, no envelope line.
+        self.plan('C2')
+        r = self.flow('start', 'C2', '--slot', 'staging', '--base', 'main', '--model', WRITER)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('staging', r.stderr)
+        envelope = os.path.join(self.repo, '.refinery', 'worker-envelope.md')
+        os.rename(envelope, envelope + '.away')
+        try:
+            r = self.ok(self.flow('start', 'C2', '--slot', 'w2', '--base', 'main', '--model', WRITER, '--task-id', 'C2-writer'))
+        finally:
+            os.rename(envelope + '.away', envelope)
+        task2, brief2, _ = r.stdout.splitlines()
+        self.assertEqual(task2, 'C2-writer')
+        self.assertEqual(self.queue()['slots']['w2']['task_id'], 'C2-writer')
+        self.assertNotIn('Worker envelope', self.read(brief2))
+        self.assertIn('Worker envelope', text)
+
+    # A3
+
+    def test_submit_refuses_scope_tests_and_failed_checks(self):
+        # The fast check runs under the gate's timeout: commit a short one to the trusted config first.
+        cfg_path = os.path.join(self.repo, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+        cfg['checks']['gate_timeout_seconds'] = 4
+        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(cfg, f, indent=2)
+        git(self.repo, 'commit', '-am', 'chore: short gate timeout')
+        self.base = git(self.repo, 'rev-parse', 'HEAD')
+        self.plan()
+        self.start()
+        log = os.path.join(self.sdir, 'logs', 'C1-w1.log')
+
+        def refused(sha, *needles):
+            before = self.snap()
+            r = self.flow('submit', 'C1', '--sha', sha)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            for needle in needles:
+                self.assertIn(needle, r.stdout)
+            self.assertEqual(self.snap(), before)
+            return r
+
+        good = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST})
+        stray = os.path.join(self.w1, 'stray.txt')
+        with open(stray, 'w', encoding='utf-8') as f:
+            f.write('left behind\n')
+        r = refused(good, 'FAIL slot clean:')
+        self.assertNotIn('FAIL fast_cmd', r.stdout)
+        os.remove(stray)
+        refused(self.base, 'FAIL head:')
+
+        git(self.w1, 'reset', '--hard', self.base)
+        sha = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST, 'manifest.gen.txt': 'generated\n'})
+        r = refused(sha, 'FAIL generated:')
+        self.assertNotIn('FAIL scope', r.stdout)
+
+        git(self.w1, 'reset', '--hard', self.base)
+        sha = self.commit({'app.py': APP_SUB, 'other.py': 'X = 1\n'})
+        r = refused(sha, 'FAIL scope: 1 changed path(s)', 'other.py', 'FAIL tests:', 'def test_sub')
+        self.assertNotIn('FAIL fast_cmd', r.stdout)
+
+        git(self.w1, 'reset', '--hard', self.base)
+        sha = self.commit({'app.py': APP + '\n\ndef sub(a, b):\n    return a + b\n', 'test_app.py': TESTS + SUB_TEST})
+        r = refused(sha, 'FAIL fast_cmd: exit 1', f'log: {log}', 'FAILED (failures=1)')
+        self.assertNotIn('FAIL scope', r.stdout)
+        self.assertIn('test_sub', self.read(log))
+
+        git(self.w1, 'reset', '--hard', self.base)
+        touch = '\n    def test_touch(self):\n        with open("app.py", "a", encoding="utf-8") as f:\n            f.write("# touched\\n")\n'
+        sha = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST + touch})
+        refused(sha, 'FAIL fast_cmd: changed 1 tracked file(s)')
+        git(self.w1, 'checkout', '--', 'app.py')
+
+        git(self.w1, 'reset', '--hard', self.base)
+        slow = '\n    def test_slow(self):\n        import time\n        time.sleep(60)\n'
+        sha = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST + slow})
+        started = time.monotonic()
+        refused(sha, 'FAIL fast_cmd: exit 124; timed out', f'log: {log}')
+        self.assertLess(time.monotonic() - started, 50)
+
+        self.assertNotIn('RECEIPT', [row['event'] for row in self.rows()])
+        lease = self.queue()['slots']['w1']
+        self.assertEqual((lease['status'], lease['task_id']), ('IN_PROGRESS', 'C1-w1'))
+        self.assertEqual(self.next_fields('C1')['state'], 'BUILDING')
+
+    def test_submit_records_ready_receipt(self):
+        self.plan(tests=['def test_sub', 'def test_add'])
+        self.start()
+        probe = os.path.join(self.tmp, 'probe.json')
+        env_test = ('\n    def test_env(self):\n'
+                    '        import json, os\n'
+                    '        keys = ("OPENAI_API_KEY", "REFINERY_WORKTREE", "REFINERY_CANDIDATE_SHA", "REFINERY_BASE_SHA")\n'
+                    '        with open(os.environ["FLOW_PROBE"], "w", encoding="utf-8") as f:\n'
+                    '            json.dump(dict({k: os.environ.get(k) for k in keys}, cwd=os.getcwd()), f)\n'
+                    '        open("untracked.out", "w").close()\n')
+        sha = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST + env_test})
+        env = dict(os.environ, FLOW_PROBE=probe, OPENAI_API_KEY='sk-do-not-leak')
+        r = self.ok(self.flow('submit', 'C1', '--sha', sha.upper(), env=env))
+        self.assertIn('SUBMITTED', r.stdout)
+        log = os.path.join(self.sdir, 'logs', 'C1-w1.log')
+        rcpt = self.rows()[-1]
+        self.assertEqual({k: rcpt.get(k) for k in ('event', 'ticket', 'task_id', 'status', 'worker_sha', 'base_sha', 'flow', 'log')},
+                         {'event': 'RECEIPT', 'ticket': 'C1', 'task_id': 'C1-w1', 'status': 'READY', 'worker_sha': sha,
+                          'base_sha': self.base, 'flow': 'submit', 'log': log})
+        self.assertIn('Ran 3 tests', self.read(log))
+        lease = self.queue()['slots']['w1']
+        self.assertEqual(lease['status'], 'IDLE')
+        for key in ('ticket_id', 'task_id', 'base_sha', 'branch'):
+            self.assertNotIn(key, lease)
+        with open(probe, encoding='utf-8') as f:
+            seen = json.load(f)
+        self.assertIsNone(seen['OPENAI_API_KEY'])
+        self.assertEqual(os.path.normcase(os.path.realpath(seen['cwd'])), os.path.normcase(self.w1))
+        self.assertEqual(os.path.normcase(seen['REFINERY_WORKTREE']), os.path.normcase(self.w1))
+        self.assertEqual((seen['REFINERY_CANDIDATE_SHA'], seen['REFINERY_BASE_SHA']), (sha, self.base))
+        self.assertTrue(os.path.isfile(os.path.join(self.w1, 'untracked.out')))
+        fields = self.next_fields('C1')
+        self.assertEqual((fields['state'], fields['next']), ('SUBMITTED', 'review'))
+
+    # A4
+
+    def test_review_asks_criteria_and_refuses_same_family(self):
+        sha = self.submitted()
+        before = self.snap()
+        for model in ('openai/gpt-mini', 'mystery-model'):
+            r = self.flow('review', 'C1', '--model', model)
+            self.assertNotEqual(r.returncode, 0, model)
+            self.assertIn("reviewer's family", r.stderr)
+        self.assertEqual(self.snap(), before)
+
+        # The family rule is for Full hosts: under a degraded host the same family may review.
+        self.ok(run_py(CP_PY, self.sdir, 'event', 'RUN_START', 'harness=claude-code', 'lead_model=claude-opus', 'goal=degraded'))
+        r = self.ok(self.flow('review', 'C1', '--model', 'openai/gpt-mini'))
+        task, brief = r.stdout.splitlines()
+        self.assertEqual(task, 'C1-r1')
+        d = self.rows()[-1]
+        self.assertEqual({k: d.get(k) for k in ('event', 'role', 'review_sha', 'read_only', 'asked', 'flow')},
+                         {'event': 'DISPATCH', 'role': 'review', 'review_sha': sha, 'read_only': True,
+                          'asked': ['R1', 'R2', 'R3'], 'flow': 'review'})
+        text = self.read(brief)
+        self.assertLessEqual(len(text.splitlines()), 30)
+        for needle in (os.path.join(self.sdir, 'contracts', 'C1.json'), f'Commit to review: {sha}', f'Base: {self.base}',
+                       'Criteria to answer: R1, R2, R3', '"answer": "pass|fail|uncertain"', '"evidence"', '"notes"', 'Read only'):
+            self.assertIn(needle, text)
+
+        self.ok(self.verdict('C1', sha, [('R1', 'pass', ''), ('R2', 'fail', 'test_app.py:9 has no negative case'),
+                                         ('R3', 'uncertain', 'cannot see callers')], rules=['R3=fail:show the callers']))
+        self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER))
+        sha2 = self.commit({'test_app.py': TESTS + SUB_TEST + NEG_TEST})
+        self.ok(self.flow('submit', 'C1', '--sha', sha2))
+        self.ok(run_py(CP_PY, self.sdir, 'event', 'RUN_START', 'harness=t3-code', 'lead_model=gemini-pro', 'goal=full again'))
+        r = self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+        task2, brief2 = r.stdout.splitlines()
+        self.assertEqual(task2, 'C1-r2')
+        d2 = self.rows()[-1]
+        self.assertEqual((d2['review_sha'], d2['asked']), (sha2, ['R2', 'R3']))
+        text2 = self.read(brief2)
+        self.assertIn('Criteria to answer: R2, R3', text2)
+        self.assertIn(sha, text2)
+
+    # A5
+
+    def test_verdict_form_rules(self):
+        sha = self.submitted()
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+        good = [{'id': 'R1', 'answer': 'pass', 'evidence': ''},
+                {'id': 'R2', 'answer': 'pass', 'evidence': 'test_app.py: sub(5, 7) == -2'},
+                {'id': 'R3', 'answer': 'uncertain', 'evidence': 'cannot see the callers'}]
+        rule = ['--rule', 'R3=pass:no caller changed in the diff']
+        cases = (
+            ('wrong review_sha', {'review_sha': self.base}, rule, 'review_sha must be the submitted commit'),
+            ('missing answer', {'answers': good[1:]}, rule, 'asked ids without an answer: R1'),
+            ('two answers', {'answers': good + [good[0]]}, rule, 'R1 has more than one answer'),
+            ('not asked', {'answers': good + [{'id': 'K1', 'answer': 'pass', 'evidence': ''}]}, rule, "'K1' was not asked"),
+            ('bad answer', {'answers': [dict(good[0], answer='maybe')] + good[1:]}, rule, 'answer must be pass, fail or uncertain'),
+            ('fail without evidence', {'answers': [dict(good[0], answer='fail')] + good[1:]}, rule, 'R1: the answer fail needs evidence'),
+            ('uncertain without evidence', {'answers': good[:2] + [dict(good[2], evidence=' ')]}, rule,
+             'R3: the answer uncertain needs evidence'),
+            ('uncertain without rule', {}, [], 'needs --rule R3=pass:REASON'),
+            ('rule on a pass', {}, rule + ['--rule', 'R1=fail:too thin'], 'not uncertain: R1'),
+            ('rule form', {}, ['--rule', 'R3=maybe:x'], 'must be ID=pass:REASON'),
+            ('extra key', {'verdict': 'APPROVED'}, rule, 'keys must be exactly'),
+            ('notes type', {'notes': 'fine'}, rule, 'notes must be a list'),
+        )
+        before = self.snap()
+        for label, over, rules, needle in cases:
+            path = self.json_file(dict({'review_sha': sha, 'answers': good, 'notes': []}, **over))
+            r = self.flow('verdict', 'C1', '--file', path, *rules)
+            self.assertNotEqual(r.returncode, 0, label)
+            self.assertIn(needle, r.stderr, label)
+            self.assertEqual(self.snap(), before, label)
+        self.assertFalse(os.path.exists(os.path.join(self.sdir, 'verdicts')))
+
+        # A fail ruling on an uncertain answer fails the criterion: REWORK.
+        r = self.ok(self.verdict('C1', sha, [('R1', 'pass', ''), ('R2', 'uncertain', 'only one case'), ('R3', 'pass', '')],
+                                 rules=['R2=fail:add a negative case']))
+        self.assertIn('REWORK -> REWORK failed=R2', r.stdout)
+        rc, rv = self.rows()[-2:]
+        self.assertEqual((rc['event'], rc['status'], rc['review_sha'], rv['event'], rv['verdict'], rv['failed']),
+                         ('RECEIPT', 'REWORK', sha, 'REVIEW', 'REWORK', ['R2']))
+        self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER))
+        sha2 = self.commit({'test_app.py': TESTS + SUB_TEST + NEG_TEST})
+        self.ok(self.flow('submit', 'C1', '--sha', sha2))
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+
+        # A pass ruling counts as pass, and notes never change the verdict.
+        path = self.json_file({'review_sha': sha2.upper(), 'answers': [{'id': 'R2', 'answer': 'uncertain', 'evidence': 'cannot run it'}],
+                               'notes': ['REWORK would be wrong: naming nit only']})
+        with open(path, 'rb') as f:
+            raw = f.read()
+        r = self.ok(self.flow('verdict', 'C1', '--file', path, '--rule', 'R2=pass:the new test covers sub(1, 4)'))
+        self.assertIn('APPROVED -> READY', r.stdout)
+        rows = self.rows()
+        rc, rv = rows[-2:]
+        self.assertEqual({k: rc.get(k) for k in ('event', 'ticket', 'task_id', 'status', 'review_sha')},
+                         {'event': 'RECEIPT', 'ticket': 'C1', 'task_id': 'C1-r2', 'status': 'APPROVED', 'review_sha': sha2})
+        keys = ('event', 'task_id', 'candidate_sha', 'verdict', 'failed', 'verdict_sha256', 'family_independent')
+        self.assertEqual({k: rv.get(k) for k in keys},
+                         {'event': 'REVIEW', 'task_id': 'C1-r2', 'candidate_sha': sha2, 'verdict': 'APPROVED', 'failed': [],
+                          'verdict_sha256': hashlib.sha256(raw).hexdigest(), 'family_independent': True})
+        with open(os.path.join(self.sdir, 'verdicts', 'C1-r2.json'), 'rb') as f:
+            self.assertEqual(f.read(), raw)
+        with open(os.path.join(self.sdir, 'verdicts', 'C1-r2.rules.json'), encoding='utf-8') as f:
+            self.assertEqual(json.load(f), {'R2': {'outcome': 'pass', 'reason': 'the new test covers sub(1, 4)'}})
+        info, err = _load('_flow_test_review', '_review.py').resolve_review(rows, 'C1', sha2)
+        self.assertIsNone(err)
+        self.assertEqual(info['verdict'], 'APPROVED')
+        self.assertEqual(self.next_fields('C1')['state'], 'READY')
+
+    # A6
+
+    def test_fix_round_and_second_rework_stops(self):
+        sha = self.submitted()
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+        r = self.ok(self.verdict('C1', sha, [('R1', 'fail', 'app.py:5 ignores b'), ('R2', 'pass', ''),
+                                             ('R3', 'uncertain', 'unclear')], rules=['R3=fail:needs a test for callers']))
+        self.assertIn('REWORK -> REWORK failed=R1,R3', r.stdout)
+
+        before = self.snap()
+        r = self.flow('fix', 'C1', '--slot', 'w2', '--model', WRITER)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('fix runs in slot w1', r.stderr)
+        self.assertEqual(self.snap(), before)
+
+        r = self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER))
+        task, brief, spath = r.stdout.splitlines()
+        self.assertEqual(task, 'C1-w2')
+        lease = self.queue()['slots']['w1']
+        self.assertEqual({k: lease.get(k) for k in ('status', 'ticket_id', 'task_id', 'base_sha', 'branch')},
+                         {'status': 'IN_PROGRESS', 'ticket_id': 'C1', 'task_id': 'C1-w2', 'base_sha': sha, 'branch': 'slot/w1'})
+        self.assertEqual(git(self.w1, 'rev-parse', 'HEAD'), sha)
+        self.assertEqual(git(self.w1, 'rev-parse', '--abbrev-ref', 'HEAD'), 'slot/w1')
+        d = self.rows()[-1]
+        self.assertEqual((d['event'], d['flow'], d['task_id'], d['role'], d['base_sha']), ('DISPATCH', 'fix', 'C1-w2', 'implementation', sha))
+        text = self.read(brief)
+        self.assertIn('- R1: sub(a, b) returns a - b. | evidence: app.py:5 ignores b', text)
+        self.assertIn('- R3: No other behaviour changes. | evidence: unclear | ruling: needs a test for callers', text)
+        self.assertNotIn('- R2:', text)
+        self.assertIn(f'Base commit: {sha}', text)
+        fields = self.next_fields('C1')
+        self.assertEqual((fields['state'], fields['waits'], fields['builds']), ('FIXING', 'C1-w2', '2'))
+
+        sha2 = self.commit({'test_app.py': TESTS + SUB_TEST + NEG_TEST})
+        self.ok(self.flow('submit', 'C1', '--sha', sha2))
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+        r = self.ok(self.verdict('C1', sha2, [('R1', 'fail', 'app.py:5 still ignores b'), ('R3', 'pass', '')]))
+        self.assertIn('REWORK -> STOPPED', r.stdout)
+        fields = self.next_fields('C1')
+        self.assertEqual((fields['state'], fields['next'], fields['builds'], fields['reviews']), ('STOPPED', 'none', '2', '2'))
+        before = self.snap()
+        r = self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('refused: C1 is STOPPED; allowed: next', r.stderr)
+        self.assertEqual(self.snap(), before)
+
+    # A7
+
+    def test_stop_releases_lease(self):
+        self.plan()
+        self.start()
+        self.ok(self.flow('stop', 'C1', '--reason', 'split into two changes'))
+        b = self.rows()[-1]
+        self.assertEqual({k: b.get(k) for k in ('event', 'ticket', 'reason', 'flow')},
+                         {'event': 'BLOCKED', 'ticket': 'C1', 'reason': 'split into two changes', 'flow': 'stop'})
+        lease = self.queue()['slots']['w1']
+        self.assertEqual(lease['status'], 'IDLE')
+        for key in ('ticket_id', 'task_id', 'dispatch_state', 'base_sha', 'branch'):
+            self.assertNotIn(key, lease)
+        self.assertEqual(self.next_fields('C1')['state'], 'STOPPED')
+        before = self.snap()
+        r = self.flow('stop', 'C1', '--reason', 'again')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('refused: C1 is STOPPED; allowed: next', r.stderr)
+        self.assertEqual(self.snap(), before)
+        self.ok(run_py(SLOTS_PY, '--repo', self.repo, 'prepare', 'w1', '--base', 'main', '--ticket', 'OTHER', '--reserve'))
+
+        self.plan('C2')
+        self.ok(self.flow('stop', 'C2', '--reason', 'dropped'))
+        self.assertEqual(self.next_fields('C2')['state'], 'STOPPED')
+        self.assertEqual(self.queue()['slots']['w1']['ticket_id'], 'OTHER')
+
+    # A8
+
+    def test_next_reports_state_and_minutes(self):
+        self.plan('C1')
+        sha = self.submitted('C2')
+        self.ok(self.flow('review', 'C2', '--model', REVIEWER))
+        self.ok(self.verdict('C2', sha, [('R1', 'fail', 'app.py:5 wrong'), ('R2', 'pass', ''), ('R3', 'pass', '')]))
+        self.ok(self.flow('fix', 'C2', '--slot', 'w1', '--model', WRITER))
+
+        def age(ticket, verb, minutes):
+            path = os.path.join(self.sdir, 'MERGE_LEDGER.jsonl')
+            rows = self.rows()
+            ts = (datetime.datetime.now().astimezone() - datetime.timedelta(minutes=minutes)).isoformat(timespec='seconds')
+            for row in rows:
+                if row.get('ticket') == ticket and row.get('flow') == verb:
+                    row['ts'] = ts
+            with open(path, 'w', encoding='utf-8', newline='\n') as f:
+                f.writelines(json.dumps(row, ensure_ascii=False) + '\n' for row in rows)
+        age('C1', 'plan', 40)
+        age('C2', 'start', 95)
+        age('C2', 'fix', 20)
+
+        def files():
+            out = {}
+            for root, _, names in os.walk(self.sdir):
+                for name in names:
+                    with open(os.path.join(root, name), 'rb') as f:
+                        out[os.path.join(root, name)] = f.read()
+            return out
+        before = files()
+        r = self.ok(self.flow('next'))
+        lines = r.stdout.splitlines()
+        self.assertEqual([ln.split()[0] for ln in lines], ['C1', 'C2'])
+        parsed = [dict(kv.split('=', 1) for kv in ln.split()[1:]) for ln in lines]
+
+        def minutes(v):
+            return int(v[:-1])
+        c1, c2 = parsed
+        self.assertEqual({k: c1[k] for k in ('state', 'next', 'waits', 'since_start', 'builds', 'reviews')},
+                         {'state': 'PLANNED', 'next': 'start', 'waits': '-', 'since_start': '-', 'builds': '0', 'reviews': '0'})
+        self.assertIn(minutes(c1['in_state']), (40, 41))
+        self.assertEqual({k: c2[k] for k in ('state', 'next', 'waits', 'builds', 'reviews')},
+                         {'state': 'FIXING', 'next': 'submit', 'waits': 'C2-w2', 'builds': '2', 'reviews': '1'})
+        self.assertIn(minutes(c2['in_state']), (20, 21))
+        self.assertIn(minutes(c2['since_start']), (95, 96))
+        r = self.ok(self.flow('next', 'C2'))
+        self.assertEqual(r.stdout.splitlines(), [lines[1]])
+        self.assertEqual(files(), before)
+
+    # A9
+
+    def test_verbs_refused_outside_state(self):
+        vfile = self.json_file({'review_sha': self.base, 'answers': [], 'notes': []})
+        calls = {
+            'start': ('start', '{c}', '--slot', 'w1', '--base', 'main', '--model', WRITER),
+            'submit': ('submit', '{c}', '--sha', self.base),
+            'review': ('review', '{c}', '--model', REVIEWER),
+            'verdict': ('verdict', '{c}', '--file', vfile),
+            'fix': ('fix', '{c}', '--slot', 'w1', '--model', WRITER),
+            'stop': ('stop', '{c}', '--reason', 'no longer needed'),
+        }
+
+        def refused(change, state, allowed, verbs):
+            for verb in verbs:
+                before = self.snap()
+                r = self.flow(*[x.format(c=change) for x in calls[verb]])
+                self.assertNotEqual(r.returncode, 0, verb)
+                self.assertIn(f'refused: {change} is {state}; allowed: {allowed}', r.stderr, verb)
+                self.assertEqual(self.snap(), before, verb)
+
+        refused('C9', 'UNPLANNED', 'plan', calls)
+        self.plan()
+        refused('C1', 'PLANNED', 'start', ('submit', 'review', 'verdict', 'fix'))
+        self.start()
+        refused('C1', 'BUILDING', 'submit', ('start', 'review', 'verdict', 'fix'))
+        sha = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST})
+        self.ok(self.flow('submit', 'C1', '--sha', sha))
+        refused('C1', 'SUBMITTED', 'review', ('start', 'submit', 'verdict', 'fix'))
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+        refused('C1', 'REVIEWING', 'verdict', ('start', 'submit', 'review', 'fix'))
+        self.ok(self.flow('stop', 'C1', '--reason', 'superseded'))
+        refused('C1', 'STOPPED', 'next', calls)
+        r = self.flow('plan', self.json_file(self.contract_obj()))
+        self.assertIn('refused: C1 is STOPPED; allowed: next', r.stderr)
+
+        # The state is read and the row appended under one hold of the state lock.
+        fs = _load('_flow_test_fs', '_fs.py')
+        path = self.json_file(self.contract_obj('C2'))
+        before = self.snap()
+        with fs.file_lock(os.path.join(self.sdir, '.cp.lock'), timeout=5):
+            p = subprocess.Popen([sys.executable, '-B', '-W', 'error', FLOW_PY, '--repo', self.repo, 'plan', path],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8')
+            time.sleep(1.5)
+            waiting = p.poll() is None
+            unchanged = self.snap() == before
+        out, err = p.communicate(timeout=60)
+        self.assertTrue(waiting, out + err)
+        self.assertTrue(unchanged)
+        self.assertEqual(p.returncode, 0, out + err)
+        self.assertEqual((self.rows()[-1]['ticket'], self.rows()[-1]['flow']), ('C2', 'plan'))
+
+    # A10
+
+    def test_flow_change_passes_gate_and_promote(self):
+        sha = self.submitted()
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+        r = self.ok(self.verdict('C1', sha, [('R1', 'pass', ''), ('R2', 'pass', ''), ('R3', 'pass', '')]))
+        self.assertIn('APPROVED -> READY', r.stdout)
+        self.assertEqual([row['event'] for row in self.rows() if 'flow' not in row], ['RUN_START'])
+
+        self.ok(run_py(SLOTS_PY, '--repo', self.repo, 'gate', '--candidate', sha, '--base', self.base, '--ticket', 'C1'))
+        r = self.ok(run_py(SLOTS_PY, '--repo', self.repo, 'promote', '--candidate', sha, '--expected-head', self.base, '--ticket', 'C1'))
+        self.assertIn('family_independent=True', r.stdout)
+        self.assertEqual(git(self.repo, 'rev-parse', 'refs/heads/main'), sha)
+        self.assertEqual([row['event'] for row in self.rows() if 'flow' not in row], ['RUN_START', 'PROMOTE'])
+
+        vfile = self.json_file({'review_sha': sha, 'answers': [], 'notes': []})
+        for args in (('plan', self.json_file(self.contract_obj())), ('start', 'C1', '--slot', 'w2', '--base', 'main', '--model', WRITER),
+                     ('submit', 'C1', '--sha', sha), ('review', 'C1', '--model', REVIEWER), ('verdict', 'C1', '--file', vfile),
+                     ('fix', 'C1', '--slot', 'w1', '--model', WRITER), ('stop', 'C1', '--reason', 'late')):
+            before = self.snap()
+            r = self.flow(*args)
+            self.assertNotEqual(r.returncode, 0, args[0])
+            self.assertIn('refused: C1 is READY; allowed: next', r.stderr, args[0])
+            self.assertEqual(self.snap(), before, args[0])
+        fields = self.next_fields('C1')
+        self.assertEqual((fields['state'], fields['next']), ('READY', 'gate'))
+
+
+if __name__ == '__main__':
+    unittest.main()
