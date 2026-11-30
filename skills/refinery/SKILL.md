@@ -62,6 +62,8 @@ Run via `python3` (or `py -3` on Windows). Never read script source into context
 
 ## 3. Pipeline State Machine
 
+Provenance event fields require text (`key=value`) for `ticket`, `task_id`, `role`, `model`, `slot`, `status`, `verdict`, `harness`, `lead_model`, and `*_sha`, and JSON booleans (`key:=true` or `key:=false`) for `lead_fast_path` and `family_independent`.
+
 | Stage | Actor | Gate / Rule | Required Tooling |
 | :--- | :--- | :--- | :--- |
 | **PLAN** | Lead | Serialize shared interface/config tickets before file-disjoint leaf tickets. Keep `QUEUE.json` to live state only; analyses live in ledger or `detail` JSON files. | `cp.py <state> add <T> ...` / `set` |

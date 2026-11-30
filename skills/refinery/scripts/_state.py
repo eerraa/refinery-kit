@@ -11,6 +11,7 @@ from _review import (
     REVIEW_RECEIPT_STATUSES,
     VALID_HARNESSES,
     _json_id_eq,
+    find_malformed_field,
     infer_family,
     is_full_sha,
     resolve_review,
@@ -243,6 +244,11 @@ def append_event_unlocked(state_dir, event, fields, _internal=False):
     rec = {'ts': now(), 'event': ev}
     for k, v in fields:
         put(rec, k, v)
+    bad_field, bad_kind = find_malformed_field(rec)
+    if bad_field is not None:
+        if bad_kind == 'text':
+            fail(f'{ev} field {bad_field!r} must be text (use {bad_field}=value)')
+        fail(f'{ev} field {bad_field!r} must be a JSON boolean (use {bad_field}:=true or {bad_field}:=false)')
     missing = [k for k in NEEDS.get(ev, ()) if not rec.get(k)]
     if missing:
         fail(f"{ev} requires {', '.join(missing)}")

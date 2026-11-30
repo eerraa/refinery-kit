@@ -10,6 +10,13 @@ NON_AUTHOR_ROLES = READ_ONLY_ROLES | frozenset(('evidence',))
 REVIEW_RECEIPT_STATUSES = ('APPROVED', 'REWORK', 'BLOCKED', 'CANCELLED', 'FAILED')
 POS_DECISIONS = frozenset(('APPROVE', 'APPROVED', 'ALLOW', 'ALLOWED'))
 CONSENT_SHA_KEYS = ('candidate_sha', 'governance_sha', 'config_sha', 'post_prepare_sha', 'gate_script_sha')
+TEXT_FIELDS = (
+    'ticket', 'task_id', 'role', 'model', 'slot', 'status',
+    'verdict', 'harness', 'lead_model',
+    'candidate_sha', 'worker_sha', 'review_sha',
+)
+FLAG_FIELDS = ('lead_fast_path', 'family_independent')
+_CHAIN_EVENTS = ('RUN_START', 'DISPATCH', 'RECEIPT', 'REVIEW')
 
 _VENDOR_SEGMENTS = {
     'anthropic': 'claude',
@@ -50,34 +57,21 @@ def sha_eq(a, b):
     return bool(FULL_HEX_SHA_RE.match(sa) and sa == sb)
 
 
-_MIN_40_DIGIT_INT = 10 ** 39
-_MAX_40_DIGIT_INT = 10 ** 40
-
-
-def _sha_matches_stored(val, target_sha):
-    if sha_eq(val, target_sha):
-        return True
-    if isinstance(val, int) and not isinstance(val, bool) and _MIN_40_DIGIT_INT <= val < _MAX_40_DIGIT_INT:
-        return sha_eq(str(val), target_sha)
-    return False
+def find_malformed_field(rec):
+    """Return (field_name, 'text'|'flag') for the first malformed typed field in rec, or (None, None)."""
+    for k in TEXT_FIELDS:
+        if k in rec and not isinstance(rec[k], str):
+            return k, 'text'
+    for k in FLAG_FIELDS:
+        if k in rec and not isinstance(rec[k], bool):
+            return k, 'flag'
+    return None, None
 
 
 def _model_field(row):
-    """Return (present, is_nonempty_str, family) for row['model'].
-
-    Absent, None, or blank string -> (False, False, None).
-    Non-empty string -> (True, True, infer_family(s)).
-    Any other non-null value -> (True, False, 'unknown').
-    """
-    val = row.get('model')
-    if val is None:
-        return False, False, None
-    if isinstance(val, str):
-        s = val.strip()
-        if not s:
-            return False, False, None
-        return True, True, infer_family(s)
-    return True, False, 'unknown'
+    """Return inferred model family for row['model'], or None when absent or blank."""
+    s = (row.get('model') or '').strip()
+    return infer_family(s) if s else None
 
 
 def infer_family(model):
@@ -128,7 +122,7 @@ def active_run_slice(rows):
 
 
 def _run_is_full(rs):
-    return isinstance(rs, dict) and isinstance(rs.get('harness'), str) and rs.get('harness').strip() in FULL_HARNESSES
+    return (rs.get('harness') or '').strip() in FULL_HARNESSES
 
 
 def _safe_repr(val):
@@ -138,26 +132,13 @@ def _safe_repr(val):
         return f'<{type(val).__name__}>'
 
 
-def _is_nonempty_str(val):
-    return isinstance(val, str) and bool(val.strip())
-
-
 def _json_id_eq(a, b):
-    """Compare two JSON scalar identifiers (str, number, bool) with strict JSON type equality.
-
-    Null, lists, and objects are not identifiers: they equal nothing and never recurse.
-    """
-    if isinstance(a, bool) or isinstance(b, bool):
-        return isinstance(a, bool) and isinstance(b, bool) and a is b
-    if isinstance(a, str) and isinstance(b, str):
-        return a == b
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        return a == b
-    return False
+    """Return True when both identifiers are present and equal (absent equals nothing)."""
+    return a is not None and b is not None and a == b
 
 
 def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, require_full_independence=True):
-    if not _is_nonempty_str(ticket):
+    if not isinstance(ticket, str) or not ticket.strip():
         return None, f'ticket must be a non-empty string (got {_safe_repr(ticket)})'
     if not is_full_sha(candidate_sha):
         return None, f'candidate_sha {_safe_repr(candidate_sha)} must be a full 40-hex commit SHA'
@@ -170,26 +151,40 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
     if pending_review is not None and not isinstance(pending_review, dict):
         return None, f'pending_review must be a JSON object (got {type(pending_review).__name__})'
 
+    for idx, r in enumerate(row_list, 1):
+        if not isinstance(r, dict):
+            return None, f'malformed ledger row {idx}: not an object'
+        if r.get('event') in _CHAIN_EVENTS:
+            bad_field, bad_kind = find_malformed_field(r)
+            if bad_field is not None:
+                want = 'a string' if bad_kind == 'text' else 'a JSON boolean'
+                return None, f'malformed ledger row {idx}: field {bad_field!r} must be {want}'
+    if pending_review is not None:
+        bad_field, bad_kind = find_malformed_field(pending_review)
+        if bad_field is not None:
+            want = 'a string' if bad_kind == 'text' else 'a JSON boolean'
+            return None, f'malformed field {bad_field!r} in the REVIEW being recorded: must be {want}'
+
     cand_norm = candidate_sha.strip()
     latest_rs, _ = active_run_slice(row_list)
     if latest_rs is None:
         return None, 'missing RUN_START event (record harness and lead_model before review/promote)'
-    latest_harness = latest_rs.get('harness').strip() if isinstance(latest_rs.get('harness'), str) else ''
-    latest_lead_model = latest_rs.get('lead_model').strip() if isinstance(latest_rs.get('lead_model'), str) else ''
+    latest_harness = (latest_rs.get('harness') or '').strip()
+    latest_lead_model = (latest_rs.get('lead_model') or '').strip()
     if latest_harness not in VALID_HARNESSES or not latest_lead_model:
         return None, f'RUN_START has invalid harness={latest_harness!r} or missing lead_model'
 
     gov_run = [None] * len(row_list)
     cur_rs = None
     for i, r in enumerate(row_list):
-        if isinstance(r, dict) and r.get('event') == 'RUN_START':
+        if r.get('event') == 'RUN_START':
             cur_rs = r
         gov_run[i] = cur_rs
 
     if pending_review is not None:
         rev = pending_review
         if 'ticket' in rev and not _json_id_eq(rev.get('ticket'), ticket):
-            return None, f'REVIEW ticket {_safe_repr(rev.get("ticket"))} does not match ticket {ticket!r}'
+            return None, f'REVIEW ticket {rev.get("ticket")!r} does not match ticket {ticket!r}'
         review_rs = latest_rs
         prefix_len = len(row_list)
     else:
@@ -197,10 +192,9 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
         for i in range(len(row_list) - 1, -1, -1):
             r = row_list[i]
             if (
-                isinstance(r, dict)
-                and r.get('event') == 'REVIEW'
+                r.get('event') == 'REVIEW'
                 and _json_id_eq(r.get('ticket'), ticket)
-                and _sha_matches_stored(r.get('candidate_sha'), cand_norm)
+                and sha_eq(r.get('candidate_sha'), cand_norm)
             ):
                 rev_idx = i
                 break
@@ -212,25 +206,18 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
             return None, 'missing RUN_START event (record harness and lead_model before review/promote)'
         prefix_len = rev_idx
 
-    harness = review_rs.get('harness').strip() if isinstance(review_rs.get('harness'), str) else ''
-    lead_model = review_rs.get('lead_model').strip() if isinstance(review_rs.get('lead_model'), str) else ''
+    harness = (review_rs.get('harness') or '').strip()
+    lead_model = (review_rs.get('lead_model') or '').strip()
     if harness not in VALID_HARNESSES or not lead_model:
         return None, f'RUN_START has invalid harness={harness!r} or missing lead_model'
     lead_family = infer_family(lead_model)
 
     raw_verdict = rev.get('verdict')
-    verdict = raw_verdict.strip().upper() if isinstance(raw_verdict, str) else ''
+    verdict = (raw_verdict or '').strip().upper()
     if verdict not in ('APPROVED', 'REWORK'):
-        return None, f'REVIEW verdict must be APPROVED or REWORK (got {_safe_repr(raw_verdict)})'
-    if pending_review is not None and 'lead_fast_path' in rev and not isinstance(rev['lead_fast_path'], bool):
-        return None, (
-            f'REVIEW lead_fast_path must be a JSON boolean (use lead_fast_path:=true; '
-            f'got {_safe_repr(rev["lead_fast_path"])})'
-        )
+        return None, f'REVIEW verdict must be APPROVED or REWORK (got {raw_verdict!r})'
     if pending_review is None and verdict != 'APPROVED':
         return None, f'latest REVIEW for ticket {ticket!r} at {cand_norm[:12]} is {verdict!r}, not APPROVED'
-    if pending_review is None and not is_full_sha(rev.get('candidate_sha')):
-        return None, f'REVIEW candidate_sha {_safe_repr(rev.get("candidate_sha"))} must be a full 40-hex commit SHA'
 
     # Locate all same-ticket writer RECEIPT rows matching candidate_sha with a strictly preceding same-ticket DISPATCH.
     writer_pairs = []
@@ -238,9 +225,9 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
         if gov_run[ri] is None:
             continue
         r = row_list[ri]
-        if not isinstance(r, dict) or r.get('event') != 'RECEIPT':
+        if r.get('event') != 'RECEIPT':
             continue
-        if not _json_id_eq(r.get('ticket'), ticket) or not _sha_matches_stored(r.get('worker_sha'), cand_norm):
+        if not _json_id_eq(r.get('ticket'), ticket) or not sha_eq(r.get('worker_sha'), cand_norm):
             continue
         wtid = r.get('task_id')
         disp = None
@@ -250,8 +237,7 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
                 break
             d = row_list[di]
             if (
-                isinstance(d, dict)
-                and d.get('event') == 'DISPATCH'
+                d.get('event') == 'DISPATCH'
                 and _json_id_eq(d.get('task_id'), wtid)
                 and _json_id_eq(d.get('ticket'), ticket)
             ):
@@ -266,21 +252,21 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
     writer_fams = set()
     chain_runs = [review_rs]
     for di, w_disp, ri, w_rcpt in writer_pairs:
-        dm_present, dm_str, dm_fam = _model_field(w_disp)
-        rm_present, rm_str, rm_fam = _model_field(w_rcpt)
-        if not (rm_str or dm_str):
-            return None, f'writer DISPATCH {_safe_repr(w_disp.get("task_id"))} missing model'
-        if dm_present:
+        dm_fam = _model_field(w_disp)
+        rm_fam = _model_field(w_rcpt)
+        if dm_fam is None and rm_fam is None:
+            return None, f'writer DISPATCH {w_disp.get("task_id")!r} missing model'
+        if dm_fam is not None:
             writer_fams.add(dm_fam)
-        if rm_present:
+        if rm_fam is not None:
             writer_fams.add(rm_fam)
         chain_runs.append(gov_run[di])
         chain_runs.append(gov_run[ri])
 
     writer_disp, writer_rcpt = writer_pairs[0][1], writer_pairs[0][3]
-    _, _, earliest_dm_fam = _model_field(writer_disp)
-    earliest_rm_present, _, earliest_rm_fam = _model_field(writer_rcpt)
-    author_family = earliest_rm_fam if earliest_rm_present else earliest_dm_fam
+    earliest_dm_fam = _model_field(writer_disp)
+    earliest_rm_fam = _model_field(writer_rcpt)
+    author_family = earliest_rm_fam if earliest_rm_fam is not None else earliest_dm_fam
     author_families = sorted(writer_fams)
     writer_known = bool(writer_fams) and 'unknown' not in writer_fams
 
@@ -292,19 +278,16 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
         if verdict != 'APPROVED':
             return None, 'lead_fast_path only applies to APPROVED reviews'
         if any(
-            isinstance(r, dict)
-            and r.get('event') == 'REVIEW'
+            r.get('event') == 'REVIEW'
             and _json_id_eq(r.get('ticket'), ticket)
-            and isinstance(r.get('verdict'), str)
-            and r.get('verdict').strip().upper() == 'REWORK'
+            and (r.get('verdict') or '').strip().upper() == 'REWORK'
             for r in full_prefix_rows
         ):
             return None, f'lead_fast_path is forbidden for ticket {ticket!r} after a prior REWORK'
         if any(
-            isinstance(r, dict)
-            and r.get('event') == 'REVIEW'
+            r.get('event') == 'REVIEW'
             and _json_id_eq(r.get('ticket'), ticket)
-            and _sha_matches_stored(r.get('candidate_sha'), cand_norm)
+            and sha_eq(r.get('candidate_sha'), cand_norm)
             and r.get('lead_fast_path')
             for r in full_prefix_rows
         ):
@@ -322,12 +305,11 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
             return None, f'lead_fast_path requires distinct known author_family ({author_family}) and lead_family ({lead_family})'
     else:
         raw_rtid = rev.get('task_id')
-        if not _is_nonempty_str(raw_rtid):
+        if not raw_rtid or not raw_rtid.strip():
             return None, 'REVIEW requires non-empty string task_id pointing to a read-only review DISPATCH'
         rtid = raw_rtid
         if any(
-            isinstance(r, dict)
-            and r.get('event') == 'REVIEW'
+            r.get('event') == 'REVIEW'
             and _json_id_eq(r.get('task_id'), rtid)
             for r in full_prefix_rows
         ):
@@ -338,7 +320,7 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
             if gov_run[di] is None:
                 break
             d = row_list[di]
-            if isinstance(d, dict) and d.get('event') == 'DISPATCH' and _json_id_eq(d.get('task_id'), rtid):
+            if d.get('event') == 'DISPATCH' and _json_id_eq(d.get('task_id'), rtid):
                 rev_disp = d
                 rev_disp_idx = di
                 break
@@ -350,29 +332,29 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
         rev_rcpt_idx = None
         for ri in range(prefix_len - 1, rev_disp_idx, -1):
             r = row_list[ri]
-            if isinstance(r, dict) and r.get('event') == 'RECEIPT' and _json_id_eq(r.get('task_id'), rtid):
+            if r.get('event') == 'RECEIPT' and _json_id_eq(r.get('task_id'), rtid):
                 rev_rcpt = r
                 rev_rcpt_idx = ri
                 break
         if rev_rcpt is None or not _json_id_eq(rev_rcpt.get('ticket'), ticket):
             return None, f'REVIEW task_id {rtid!r} missing matching post-DISPATCH same-ticket RECEIPT'
         raw_status = rev_rcpt.get('status')
-        st_tok = (raw_status.strip().split() or [''])[0].upper() if isinstance(raw_status, str) else ''
+        st_tok = ((raw_status or '').strip().split() or [''])[0].upper()
         if pending_review is not None:
             if st_tok != verdict:
-                return None, f'REVIEW {verdict} requires reviewer RECEIPT status={verdict} (got {_safe_repr(raw_status)})'
+                return None, f'REVIEW {verdict} requires reviewer RECEIPT status={verdict} (got {raw_status!r})'
         elif verdict == 'APPROVED' and st_tok != 'APPROVED':
-            return None, f'REVIEW APPROVED requires reviewer RECEIPT status=APPROVED (got {_safe_repr(raw_status)})'
+            return None, f'REVIEW APPROVED requires reviewer RECEIPT status=APPROVED (got {raw_status!r})'
         chain_runs.append(gov_run[rev_disp_idx])
         chain_runs.append(gov_run[rev_rcpt_idx])
         chain_all_full = all(_run_is_full(rs) for rs in chain_runs)
-        rd_present, _, rd_fam = _model_field(rev_disp)
-        rr_present, _, rr_fam = _model_field(rev_rcpt)
-        reviewer_family = rr_fam if rr_present else (rd_fam if rd_present else 'unknown')
+        rd_fam = _model_field(rev_disp)
+        rr_fam = _model_field(rev_rcpt)
+        reviewer_family = rr_fam if rr_fam is not None else (rd_fam if rd_fam is not None else 'unknown')
         rev_fams = set()
-        if rd_present:
+        if rd_fam is not None:
             rev_fams.add(rd_fam)
-        if rr_present:
+        if rr_fam is not None:
             rev_fams.add(rr_fam)
         rev_known = bool(rev_fams) and 'unknown' not in rev_fams
         computed_indep = (
@@ -393,9 +375,6 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
             f'refused forged family_independent=true on harness={harness!r} '
             f'({author_part}, reviewer_family={reviewer_family!r})'
         )
-    if pending_review is None:
-        if claimed is not None and not isinstance(claimed, bool):
-            return None, f'malformed REVIEW family_independent field ({_safe_repr(claimed)})'
 
     if (
         require_full_independence
