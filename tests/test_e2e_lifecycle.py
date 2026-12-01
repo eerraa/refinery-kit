@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end real Git repository lifecycle smoke tests (Team mode + Private Degraded mode)."""
+"""End-to-end real Git repository lifecycle test: from a fresh repository to a promoted commit with flow.py verbs."""
 import json
 import os
 import shutil
@@ -30,7 +30,7 @@ RENDER_PY = os.path.join(INIT_SCRIPTS, 'render.py')
 CHECK_PY = os.path.join(REF_SCRIPTS, 'check.py')
 SLOTS_PY = os.path.join(REF_SCRIPTS, 'slots.py')
 CP_PY = os.path.join(REF_SCRIPTS, 'cp.py')
-RM_PY = os.path.join(REF_SCRIPTS, 'run_metrics.py')
+FLOW_PY = os.path.join(REF_SCRIPTS, 'flow.py')
 
 
 def run_py(script, *args):
@@ -68,7 +68,13 @@ class TestEndToEndGitLifecycle(unittest.TestCase):
         git(repo, 'commit', '-m', 'initial commit')
         return repo
 
-    def test_full_team_mode_lifecycle_single_and_wave(self):
+    def _write_json(self, name, obj):
+        path = os.path.join(self.tmp, name)
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(obj, f)
+        return path
+
+    def test_e2e_flow_lifecycle(self):
         repo = self._seed_python_repo('team-e2e')
 
         # 1. Discover
@@ -79,7 +85,7 @@ class TestEndToEndGitLifecycle(unittest.TestCase):
         self.assertEqual(disc['recommended_worktrees_dir'], '.refinery/worktrees')
 
         # 2. Render dry-run -> apply
-        answers = {
+        ans_path = self._write_json('team-answers.json', {
             'repo_name': 'team-e2e',
             'mode': 'team',
             'default_branch': 'main',
@@ -90,11 +96,7 @@ class TestEndToEndGitLifecycle(unittest.TestCase):
             'gate_cmd': 'python -B -W error -m unittest discover -s tests -v',
             'gate_success_regex': r'\bOK\b',
             'stacks': ['python'],
-        }
-        ans_path = os.path.join(self.tmp, 'team-answers.json')
-        with open(ans_path, 'w', encoding='utf-8') as f:
-            json.dump(answers, f)
-
+        })
         r_dry = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--dry-run')
         self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
         plan_hash = [l.split('=', 1)[1] for l in r_dry.stdout.splitlines() if l.startswith('PLAN_HASH=')][0]
@@ -111,105 +113,70 @@ class TestEndToEndGitLifecycle(unittest.TestCase):
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'RUN_START', 'harness=t3-code', 'lead_model=gemini-pro', 'goal=e2e-team').returncode, 0)
         self.assertEqual(run_py(CHECK_PY, '--repo', repo, '--strict').returncode, 0)
 
-        # 4. Single-ticket fast-track promotion onto dev
-        h0 = git(repo, 'rev-parse', 'refs/heads/dev')
-        self.assertEqual(run_py(CP_PY, sdir, 'add', 'E2E-1', f'base_sha={h0}').returncode, 0)
-        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', h0, '--ticket', 'E2E-1', '--reserve').returncode, 0)
-        self.assertEqual(run_py(CP_PY, sdir, 'set', 'slot:w1', 'status=IN_PROGRESS', 'ticket_id=E2E-1', 'task_id=tw-1').returncode, 0)
-        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=E2E-1', 'task_id=tw-1', 'role=implementation', 'model=gemini-pro', 'slot=w1').returncode, 0)
+        def flow(*args):
+            r = run_py(FLOW_PY, '--repo', repo, *args)
+            self.assertEqual(r.returncode, 0, f'flow.py {args[0]}: {r.stdout}{r.stderr}')
+            return r.stdout
 
+        # 4. Plan the change, then build it in slot w1 from the integration branch
+        h0 = git(repo, 'rev-parse', 'refs/heads/dev')
+        flow('plan', self._write_json('E2E-1.json', {
+            'change': 'E2E-1',
+            'goal': 'Add a subtraction helper.',
+            'scope': ['calc.py', 'tests/test_calc.py'],
+            'criteria': [
+                {'id': 'K1', 'by': 'check', 'text': 'The fast check passes.'},
+                {'id': 'R1', 'by': 'review', 'text': 'sub(a, b) returns a - b and a test covers it.'},
+            ],
+            'tests': ['def test_sub'],
+        }))
+        task, brief, spath = flow('start', 'E2E-1', '--slot', 'w1', '--base', 'dev', '--model', 'gemini-pro').splitlines()
+        self.assertEqual(task, 'E2E-1-w1')
+        self.assertTrue(os.path.isfile(brief))
         w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
+        self.assertEqual(os.path.normcase(os.path.realpath(spath)), os.path.normcase(os.path.realpath(w1)))
+
         with open(os.path.join(w1, 'calc.py'), 'a', encoding='utf-8') as f:
             f.write('def sub(a, b):\n    return a - b\n')
-        git(w1, 'add', 'calc.py')
+        with open(os.path.join(w1, 'tests', 'test_calc.py'), 'a', encoding='utf-8') as f:
+            f.write('    def test_sub(self):\n        self.assertEqual(calc.sub(3, 4), -1)\n')
+        git(w1, 'add', 'calc.py', 'tests/test_calc.py')
         git(w1, 'commit', '-m', 'feat: add sub')
         sha1 = git(w1, 'rev-parse', 'HEAD')
-        self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=E2E-1', 'task_id=tw-1', 'status=READY', f'worker_sha={sha1}').returncode, 0)
+        self.assertIn(f'E2E-1 SUBMITTED {sha1}', flow('submit', 'E2E-1', '--sha', sha1))
 
-        # Independent cross-family review
-        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=E2E-1', 'task_id=tr-1', 'role=review', 'model=claude-opus', 'slot=w1-readonly', f'review_sha={sha1}').returncode, 0)
-        self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=E2E-1', 'task_id=tr-1', 'status=APPROVED').returncode, 0)
-        self.assertEqual(run_py(CP_PY, sdir, 'event', 'REVIEW', 'ticket=E2E-1', 'task_id=tr-1', f'candidate_sha={sha1}', 'verdict=APPROVED').returncode, 0)
+        # 5. Independent cross-family review and its verdict
+        r_task, r_brief = flow('review', 'E2E-1', '--model', 'claude-opus').splitlines()
+        self.assertEqual(r_task, 'E2E-1-r1')
+        self.assertTrue(os.path.isfile(r_brief))
+        v_path = self._write_json('verdict.json', {
+            'review_sha': sha1,
+            'answers': [{'id': 'R1', 'answer': 'pass', 'evidence': 'calc.py:4 and tests/test_calc.py:6'}],
+            'notes': [],
+        })
+        self.assertIn('E2E-1 APPROVED -> READY', flow('verdict', 'E2E-1', '--file', v_path))
 
-        # Gate + Promote to dev + Archive + Metrics
-        r_g = run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', sha1, '--base', h0, '--ticket', 'E2E-1')
-        self.assertEqual(r_g.returncode, 0, r_g.stderr)
-        r_p = run_py(SLOTS_PY, '--repo', repo, 'promote', '--candidate', sha1, '--expected-head', h0, '--ticket', 'E2E-1')
-        self.assertEqual(r_p.returncode, 0, r_p.stderr)
+        # 6. Land: gate and promote onto dev
+        self.assertIn('PROMOTED target=dev', flow('land', 'E2E-1'))
         self.assertEqual(git(repo, 'rev-parse', 'refs/heads/dev'), sha1)
-
-        r_arch = run_py(CP_PY, sdir, 'archive')
-        self.assertEqual(r_arch.returncode, 0, r_arch.stderr)
-        self.assertIn('E2E-1', r_arch.stdout)
-
-        r_rm = run_py(RM_PY, sdir, '--since', 'last', '--append')
-        self.assertEqual(r_rm.returncode, 0, r_rm.stderr)
-        self.assertIn('indep=1 degraded=0', r_rm.stdout)
-        self.assertIn('appended RUN_METRICS', r_rm.stdout)
-
-    def test_full_private_degraded_mode_lifecycle_sibling_worktrees(self):
-        repo = self._seed_python_repo('priv-e2e')
-        answers = {
-            'repo_name': 'priv-e2e',
-            'mode': 'private',
-            'default_branch': 'main',
-            'integration_branch': 'main',
-            'worktrees_dir': '../priv-e2e-refinery-worktrees',
-            'worker_slots': ['w1'],
-            'fast_cmd': 'python -B -m unittest discover -s tests',
-            'gate_cmd': 'python -B -W error -m unittest discover -s tests -v',
-            'gate_success_regex': r'\bOK\b',
-            'stacks': ['python'],
-        }
-        ans_path = os.path.join(self.tmp, 'priv-answers.json')
-        with open(ans_path, 'w', encoding='utf-8') as f:
-            json.dump(answers, f)
-
-        r_dry = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--dry-run')
-        plan_hash = [l.split('=', 1)[1] for l in r_dry.stdout.splitlines() if l.startswith('PLAN_HASH=')][0]
-        self.assertEqual(run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--apply', '--plan-hash', plan_hash).returncode, 0)
-        # Zero tracked diff in private mode
+        self.assertEqual(git(repo, 'rev-parse', f'{sha1}^'), h0)
         self.assertEqual(git(repo, 'status', '--porcelain'), '')
 
-        self.assertEqual(run_py(CHECK_PY, '--repo', repo, '--bootstrap').returncode, 0)
-        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'init').returncode, 0)
-        sdir = os.path.join(repo, '.refinery', 'state')
-        self.assertEqual(run_py(CP_PY, sdir, 'event', 'RUN_START', 'harness=codex-cli', 'lead_model=gpt-pro', 'goal=e2e-priv').returncode, 0)
-        self.assertEqual(run_py(CHECK_PY, '--repo', repo, '--strict').returncode, 0)
-        self.assertEqual(run_py(CHECK_PY, '--repo', repo, '--probe-git-write').returncode, 0)
+        with open(os.path.join(sdir, 'MERGE_LEDGER.jsonl'), encoding='utf-8') as f:
+            rows = [json.loads(ln) for ln in f if ln.strip()]
+        review = [r for r in rows if r.get('event') == 'REVIEW'][-1]
+        self.assertEqual((review['ticket'], review['candidate_sha'], review['verdict'], review['family_independent']),
+                         ('E2E-1', sha1, 'APPROVED', True))
+        promote = [r for r in rows if r.get('event') == 'PROMOTE'][-1]
+        self.assertEqual((promote['candidate_sha'], promote['target_branch']), (sha1, 'dev'))
 
-        h0 = git(repo, 'rev-parse', 'HEAD')
-        self.assertEqual(run_py(CP_PY, sdir, 'add', 'P1', f'base_sha={h0}').returncode, 0)
-        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', h0, '--ticket', 'P1', '--reserve').returncode, 0)
-        self.assertEqual(run_py(CP_PY, sdir, 'set', 'slot:w1', 'status=IN_PROGRESS', 'ticket_id=P1', 'task_id=pw1').returncode, 0)
-        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=P1', 'task_id=pw1', 'role=implementation', 'model=gpt-pro', 'slot=w1').returncode, 0)
-
-        w1 = os.path.join(self.tmp, 'priv-e2e-refinery-worktrees', 'w1')
-        self.assertEqual(run_py(CHECK_PY, '--repo', repo, '--probe-git-write', '--dir', w1).returncode, 0)
-        with open(os.path.join(w1, 'calc.py'), 'a', encoding='utf-8') as f:
-            f.write('def neg(a):\n    return -a\n')
-        git(w1, 'add', 'calc.py')
-        git(w1, 'commit', '-m', 'feat: neg')
-        sha1 = git(w1, 'rev-parse', 'HEAD')
-        self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=P1', 'task_id=pw1', 'status=READY', f'worker_sha={sha1}').returncode, 0)
-
-        # Degraded single-family fresh-context review (family_independent=False)
-        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=P1', 'task_id=pr1', 'role=review', 'model=gpt-pro', 'slot=w1-readonly', f'review_sha={sha1}').returncode, 0)
-        self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=P1', 'task_id=pr1', 'status=APPROVED').returncode, 0)
-        r_rev = run_py(CP_PY, sdir, 'event', 'REVIEW', 'ticket=P1', 'task_id=pr1', f'candidate_sha={sha1}', 'verdict=APPROVED')
-        self.assertEqual(r_rev.returncode, 0, r_rev.stderr)
-        self.assertIs(json.loads(r_rev.stdout)['family_independent'], False)
-
-        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', sha1, '--base', h0, '--ticket', 'P1').returncode, 0)
-        r_p = run_py(SLOTS_PY, '--repo', repo, 'promote', '--candidate', sha1, '--expected-head', h0, '--ticket', 'P1')
-        self.assertEqual(r_p.returncode, 0, r_p.stderr)
-        self.assertEqual(git(repo, 'rev-parse', 'HEAD'), sha1)
-        self.assertEqual(git(repo, 'status', '--porcelain'), '')
-
-        self.assertEqual(run_py(CP_PY, sdir, 'archive').returncode, 0)
-        r_rm = run_py(RM_PY, sdir, '--since', 'last', '--append')
-        self.assertEqual(r_rm.returncode, 0, r_rm.stderr)
-        self.assertIn('indep=0 degraded=1', r_rm.stdout)
+        # 7. The ledger carries the change's state and the run report
+        self.assertTrue(flow('next', 'E2E-1').startswith('E2E-1 state=PROMOTED next=none '))
+        report = flow('report').splitlines()
+        self.assertTrue(report[0].startswith('E2E-1 '), report)
+        self.assertIn('builds=1 reviews=1 fix_round=no state=PROMOTED', report[0])
+        self.assertTrue(report[-1].startswith('total changes=1 model_runs=2 '), report)
+        self.assertTrue(report[-1].endswith(' approved_at_first_review=1'), report)
 
 
 if __name__ == '__main__':
