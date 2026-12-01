@@ -48,14 +48,6 @@ class TestFlowLand(unittest.TestCase):
     def refs(self):
         return tf.git(self.repo, 'for-each-ref', '--format=%(refname) %(objectname)')
 
-    def staging(self):
-        stg = self.wt('staging')
-        return self.queue()['slots']['staging']['status'], tf.git(stg, 'rev-parse', 'HEAD'), tf.git(stg, 'status', '--porcelain')
-
-    def park_staging(self):
-        """Put the idle staging slot at main's head, where a land leaves it after a refusal."""
-        self.ok(tf.run_py(tf.SLOTS_PY, '--repo', self.repo, 'prepare', 'staging', '--base', 'main'))
-
     def states(self, *changes):
         return [self.next_fields(c)['state'] for c in changes]
 
@@ -207,7 +199,6 @@ class TestFlowLand(unittest.TestCase):
 
     def test_land_promotes_ready_change(self):
         sha = self.ready('C1', SUB)
-        stage = self.staging()
         r = self.ok(self.flow('land', 'C1', '--dry-run'))
         for needle in ('[gate] PASS', f'[promote:dry-run] PASS target=main {self.base[:12]} -> {sha[:12]}',
                        f'[land] C1 dry-run PASS target=main candidate={sha}'):
@@ -221,7 +212,6 @@ class TestFlowLand(unittest.TestCase):
         self.assertIn(f'[promote] OK target=main {self.base[:12]} -> {sha[:12]}', r.stdout)
         self.assertIn(f'[land] C1 PROMOTED target=main candidate={sha}', r.stdout)
         self.assertEqual((self.head(), tf.git(self.repo, 'rev-parse', 'HEAD'), tf.git(self.repo, 'status', '--porcelain')), (sha, sha, ''))
-        self.assertEqual(self.staging(), stage)
         with open(os.path.join(self.sdir, 'gates', f'{sha}.json'), encoding='utf-8') as f:
             gate = json.load(f)
         self.assertEqual((gate['exit_code'], gate['base_sha'], gate['ticket_shas']), (0, self.base, {'C1': sha}))
@@ -240,10 +230,12 @@ class TestFlowLand(unittest.TestCase):
         sha1 = self.ready('C1', SUB)
         sha2 = self.ready('C2', NOTES, slot='w2', scope=['notes.md'], tests=[])
         head = self.commit({'README.md': 'demo\n'}, wt=self.repo, msg='docs: the target moves on')
+        before = self.snap(), self.refs(), tf.git(self.repo, 'worktree', 'list', '--porcelain')
         r = self.ok(self.flow('land', 'C1', 'C2', '--dry-run'))
         self.assertIn('[gate] PASS', r.stdout)
         cand = re.search(r'\[land\] C1,C2 dry-run PASS target=main candidate=([0-9a-f]{40})', r.stdout).group(1)
-        self.assertEqual((self.head(), self.staging()), (head, ('IDLE', head, '')))
+        # The candidate is built without a working tree: no queue, ledger, ref or worktree HEAD changed.
+        self.assertEqual((self.snap(), self.refs(), tf.git(self.repo, 'worktree', 'list', '--porcelain')), before)
 
         # The same head and approved commits give the same merge commits, so the gate result of the dry run is reused.
         r = self.ok(self.flow('land', 'C1', 'C2'))
@@ -257,44 +249,31 @@ class TestFlowLand(unittest.TestCase):
         self.assertEqual([tf.git(self.repo, 'log', '-1', '--format=%s', c) for c in (m1, cand)],
                          [f'Merge C1 ({sha1[:12]}) by flow.py land', f'Merge C2 ({sha2[:12]}) by flow.py land'])
         self.assertEqual(tf.git(self.repo, 'diff', '--name-only', head, cand).split(), ['app.py', 'notes.md', 'test_app.py'])
-        self.assertEqual(self.staging(), ('IDLE', cand, ''))
         self.assertEqual([row['tickets'] for row in self.rows() if row['event'] == 'PROMOTE'], [{'C1': sha1, 'C2': sha2}])
         self.assertEqual(self.states('C1', 'C2'), ['PROMOTED', 'PROMOTED'])
 
     # B4
 
-    def test_land_refuses_conflict_busy_staging_and_generated_paths(self):
+    def test_land_refuses_conflict_and_generated_paths(self):
         mul = {'app.py': tf.APP + '\n\ndef mul(a, b):\n    return a * b\n',
                'test_app.py': tf.TESTS + '\n    def test_mul(self):\n        self.assertEqual(app.mul(2, 3), 6)\n'}
         self.ready('C1', SUB)
         self.ready('C2', mul, slot='w2', tests=['def test_mul'])
-        head = self.head()
 
-        def refused(args, needle, touched=False):
+        def refused(args, needle):
             before, refs = self.snap(), self.refs()
             r = self.flow('land', *args)
             self.assertEqual(r.returncode, 2, args)
             self.assertIn(needle, r.stderr, args)
-            self.assertEqual((self.snap()[1], self.refs()), (before[1], refs), args)
-            if not touched:
-                self.assertEqual(self.snap(), before, args)
+            self.assertEqual((self.snap(), self.refs()), (before, refs), args)
 
-        # A busy staging slot: land touches nothing.
-        self.ok(tf.run_py(tf.SLOTS_PY, '--repo', self.repo, 'prepare', 'staging', '--base', 'main', '--ticket', 'WAVE', '--reserve'))
-        refused(('C1',), 'refused: the staging slot staging is IN_PROGRESS (ticket WAVE); land needs it IDLE')
-        refused(('C1', 'C2'), 'refused: the staging slot staging is IN_PROGRESS (ticket WAVE); land needs it IDLE')
-        self.ok(tf.run_py(tf.CP_PY, self.sdir, 'set', 'slot:staging', 'status=IDLE'))
-
-        # Conflicting changes: the merge stops, the staging slot is back at main's head and IDLE, nothing lands.
-        refused(('C1', 'C2'), 'refused: merging C2 conflicts in: app.py, test_app.py; nothing was landed', touched=True)
-        self.assertEqual((self.head(), self.staging()), (head, ('IDLE', head, '')))
+        # Conflicting changes: merge-tree reports the conflicting paths and nothing lands.
+        refused(('C1', 'C2'), 'refused: merging C2 conflicts in: app.py, test_app.py; nothing was landed')
         self.assertEqual(self.states('C1', 'C2'), ['READY', 'READY'])
 
         # The target changed a generated path since C1's base: a script merge would need an integration writer.
-        moved = self.commit({'manifest.gen.txt': 'regenerated\n'}, wt=self.repo, msg='chore: regenerate the manifest')
-        self.park_staging()
+        self.commit({'manifest.gen.txt': 'regenerated\n'}, wt=self.repo, msg='chore: regenerate the manifest')
         refused(('C1',), 'refused: an integration writer is needed: merging C1 meets generated path(s) manifest.gen.txt')
-        self.assertEqual((self.head(), self.staging()), (moved, ('IDLE', moved, '')))
         self.assertEqual(self.states('C1', 'C2'), ['READY', 'READY'])
         self.assertNotIn('land', [row.get('flow') for row in self.rows()])
 
@@ -303,13 +282,12 @@ class TestFlowLand(unittest.TestCase):
         quiet = '\n    def test_quiet(self):\n        import sys\n        self.assertNotIn("-v", sys.argv)\n'
         self.ready('C1', {'app.py': tf.APP_SUB, 'test_app.py': tf.TESTS + tf.SUB_TEST + quiet})
         head = self.commit({'README.md': 'demo\n'}, wt=self.repo, msg='docs: the target moves on')
-        self.park_staging()
         ledger, refs = self.snap()[1], self.refs()
         r = self.flow('land', 'C1')
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn('refinery: gate FAILED for', r.stderr)
         self.assertIn('exit_code=1', r.stderr)
-        self.assertEqual((self.snap()[1], self.refs(), self.head(), self.staging()), (ledger, refs, head, ('IDLE', head, '')))
+        self.assertEqual((self.snap()[1], self.refs(), self.head()), (ledger, refs, head))
         self.assertEqual(self.states('C1'), ['READY'])
 
         # promote refuses a checked-out target with an uncommitted tracked change, after a passing gate.
@@ -345,7 +323,7 @@ class TestFlowLand(unittest.TestCase):
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn('[gate] PASS', r.stdout)
         cand = re.search(r'action=promote-protected candidate_sha=([0-9a-f]{40})', r.stderr).group(1)
-        self.assertEqual((self.head('release'), self.staging(), self.states('C1', 'C2')), (release, ('IDLE', release, ''), ['READY'] * 2))
+        self.assertEqual((self.head('release'), self.states('C1', 'C2')), (release, ['READY'] * 2))
         gate = os.path.join(self.sdir, 'gates', f'{cand}.json')
         with open(gate, 'rb') as f:
             stored = f.read()
@@ -360,120 +338,6 @@ class TestFlowLand(unittest.TestCase):
             self.assertEqual(f.read(), stored)
         self.assertEqual((self.head('release'), self.head('main')), (cand, release))
         self.assertEqual(self.states('C1', 'C2'), ['PROMOTED', 'PROMOTED'])
-
-    # F1 (R2)
-
-    def test_land_refuses_a_merge_over_ignored_staging_files(self):
-        # The review's trigger: local.cache is ignored on main and the staging slot holds a local copy; C1 tracks local.cache,
-        # local.d/conf where the slot has an ignored file local.d and a file build where it has an ignored directory build;
-        # C2 conflicts with C1 on app.py.
-        mul = {'app.py': tf.APP + '\n\ndef mul(a, b):\n    return a * b\n',
-               'test_app.py': tf.TESTS + '\n    def test_mul(self):\n        self.assertEqual(app.mul(2, 3), 6)\n'}
-        self.commit({'.gitignore': 'local.cache\nlocal.d\nbuild/\n'}, wt=self.repo, msg='chore: ignore local files')
-        self.plan('C1', scope=['app.py', 'test_app.py', 'local.cache', 'local.d/conf', 'build'])
-        self.ok(self.flow('start', 'C1', '--slot', 'w1', '--base', 'main', '--model', WRITER))
-        w1 = self.wt('w1')
-        os.makedirs(os.path.join(w1, 'local.d'))
-        for name in ('local.cache', os.path.join('local.d', 'conf')):
-            with open(os.path.join(w1, name), 'w', encoding='utf-8') as f:
-                f.write('tracked by C1\n')
-        tf.git(w1, 'add', '-f', 'local.cache', 'local.d/conf')
-        sha1 = self.commit({**SUB, 'build': 'a file named build\n'}, wt=w1)
-        self.ok(self.flow('submit', 'C1', '--sha', sha1))
-        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
-        self.ok(self.verdict('C1', sha1, PASS3))
-        self.ready('C2', mul, slot='w2', tests=['def test_mul'])
-        self.park_staging()
-        stg, head = self.wt('staging'), self.head()
-        os.makedirs(os.path.join(stg, 'build'))
-        local = {'local.cache': b'local bytes\n', 'local.d': b'a local file\n', os.path.join('build', 'out.bin'): b'\x00built\n'}
-        for name, raw in local.items():
-            with open(os.path.join(stg, name), 'wb') as f:
-                f.write(raw)
-        ledger, refs = self.snap()[1], self.refs()
-        r = self.flow('land', 'C1', 'C2')
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn('refused: merging C1 would overwrite or remove untracked or ignored file(s) in the staging slot: '
-                      'build/out.bin, local.cache, local.d; nothing was landed', r.stderr)
-        for name, raw in local.items():
-            with open(os.path.join(stg, name), 'rb') as f:
-                self.assertEqual(f.read(), raw, name)
-        self.assertEqual((self.snap()[1], self.refs(), self.head(), self.staging()), (ledger, refs, head, ('IDLE', head, '')))
-        self.assertEqual(self.states('C1', 'C2'), ['READY', 'READY'])
-
-    # F2 (R4)
-
-    def test_land_keeps_its_lease_on_a_slot_it_cannot_restore(self):
-        # git's index.lock in the staging worktree makes `git reset --hard` fail there, standing in for a merged file another
-        # process holds open; the gate (the only run with -v) creates it.
-        lock = os.path.join(tf.git(self.wt('staging'), 'rev-parse', '--absolute-git-dir'), 'index.lock')
-        self.addCleanup(lambda: os.path.exists(lock) and os.remove(lock))
-        hold = f'\n    def test_hold(self):\n        import sys\n        if "-v" in sys.argv:\n            open({lock!r}, "w").close()\n'
-        self.ready('C1', {'app.py': tf.APP_SUB, 'test_app.py': tf.TESTS + tf.SUB_TEST + hold})
-        head = self.commit({'README.md': 'demo\n'}, wt=self.repo, msg='docs: the target moves on')
-        ledger = self.snap()[1]
-        r = self.flow('land', 'C1', '--dry-run')
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn('[promote:dry-run] PASS', r.stdout)
-        self.assertNotIn('[land]', r.stdout)
-        self.assertIn(f'was not restored to {head[:12]}', r.stderr)
-        self.assertIn('land keeps its lease', r.stderr)
-        lease = self.queue()['slots']['staging']
-        self.assertEqual((lease['status'], lease['ticket_id']), ('IN_PROGRESS', 'flow-land'))
-        self.assertEqual((self.snap()[1], self.head()), (ledger, head))
-        r = self.flow('land', 'C1')
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn('refused: the staging slot staging is IN_PROGRESS (ticket flow-land); land needs it IDLE', r.stderr)
-
-        # The repair the message names: reset the slot to the target's head, then release the lease.
-        os.remove(lock)
-        tf.git(self.wt('staging'), 'reset', '-q', '--hard', head)
-        self.ok(tf.run_py(tf.CP_PY, self.sdir, 'set', 'slot:staging', 'status=IDLE'))
-        self.assertIn('[land] C1 PROMOTED', self.ok(self.flow('land', 'C1')).stdout)
-
-    # F3
-
-    def test_land_restores_the_slot_after_a_failed_prepare(self):
-        self.ready('C1', SUB)
-        # A trusted post_prepare hook that edits a tracked file in the staging slot and fails while the flag file exists.
-        flag = os.path.join(self.tmp, 'hook-fails')
-        hook = ('import os\nimport sys\n'
-                f'if os.path.basename(os.getcwd()) == "staging" and os.path.exists({flag!r}):\n'
-                '    with open("app.py", "a") as f:\n        f.write("# left by the hook\\n")\n    sys.exit(1)\n')
-        cfg_path = os.path.join(self.repo, '.refinery', 'config.json')
-        with open(cfg_path, encoding='utf-8') as f:
-            cfg = json.load(f)
-        cfg.setdefault('hooks', {})['post_prepare'] = '.refinery/hooks/post_prepare.py'
-        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
-            json.dump(cfg, f, indent=2)
-        os.makedirs(os.path.join(self.repo, '.refinery', 'hooks'), exist_ok=True)
-        with open(os.path.join(self.repo, '.refinery', 'hooks', 'post_prepare.py'), 'w', encoding='utf-8', newline='\n') as f:
-            f.write(hook)
-        tf.git(self.repo, 'add', '.refinery/config.json', '.refinery/hooks/post_prepare.py')
-        tf.git(self.repo, 'commit', '-m', 'chore: add a post_prepare hook')
-        head = self.head()
-
-        # An uncommitted file in the idle slot: prepare refuses before it changes the slot, and land restores nothing.
-        self.park_staging()
-        scratch = os.path.join(self.wt('staging'), 'scratch.txt')
-        with open(scratch, 'w', encoding='utf-8') as f:
-            f.write('keep\n')
-        r = self.flow('land', 'C1')
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn("slot 'staging' has 1 uncommitted entries", r.stderr)
-        self.assertEqual(self.staging(), ('IDLE', head, '?? scratch.txt'))
-        os.remove(scratch)
-
-        # The hook fails after prepare checked out the target's head: land restores the slot to that head and leaves it IDLE.
-        with open(flag, 'w', encoding='utf-8'):
-            pass
-        ledger, refs = self.snap()[1], self.refs()
-        r = self.flow('land', 'C1')
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn('post_prepare hook failed (exit 1)', r.stderr)
-        self.assertEqual((self.snap()[1], self.refs(), self.head(), self.staging()), (ledger, refs, head, ('IDLE', head, '')))
-        os.remove(flag)
-        self.assertIn('[land] C1 PROMOTED', self.ok(self.flow('land', 'C1')).stdout)
 
     # B6
 
