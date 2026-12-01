@@ -2,7 +2,15 @@
 
 All notable changes to `refinery-kit` are documented in this file.
 
-## [2.0.0]
+## [2.0.0] - 2026-12-01
+
+### Upgrading from 1.2.x
+- A state directory and `.refinery/config.json` written by 1.2.x load unchanged; run `check.py --repo "<repo>" --strict` first and fix what it reports. Recording a `REVIEW` and promoting are refused while a `RUN_START`, `DISPATCH`, `RECEIPT` or `REVIEW` row holds a non-text value in a text field (`ticket:=7`) or text in a flag (`lead_fast_path=true`), which 1.2.x accepted; correct such a row in `MERGE_LEDGER.jsonl` first.
+- The `tickets` list stays in `QUEUE.json`, but no script reads or writes it, so keep status notes in the ledger: `cp.py "<state>" event DECISION ticket=<T> what="<note>"`.
+- Finish tickets dispatched under 1.2.x on the hand-driven path of `references/escalation.md`; `flow.py` neither lists nor lands them. Record the receipt of a writer dispatched under 1.2.x with `cp.py "<state>" event RECEIPT ticket=<T> task_id=<id> status=READY worker_sha=<sha>`, since `slots.py receipt` refuses a lease that 1.2.x prepared. Their recorded reviews stay valid, except Lead fast-path approvals (`lead_fast_path:=true`), which `slots.py promote` refuses until a dispatched reviewer approves the commit.
+- Start new work with `flow.py plan`.
+- Removed commands: `cp.py add` (use `flow.py plan`); `cp.py set <ticket>`, `cp.py detail`, `cp.py archive`, `cp.py show <ticket>` and `cp.py show all` (nothing replaces them); `slots.py status` (use `flow.py next`, `cp.py show` and `check.py --strict`); `run_metrics.py` (use `flow.py report`).
+- The config key `no_fast_path_globs` is ignored and can stay.
 
 ### Added
 - **Verified writer receipt command (`skills/refinery/scripts/slots.py`, `_state.py`, `_git.py`, `SKILL.md`, `references/adapters/t3-code.md`)**: Added `slots.py receipt <slot> --task-id <id> --worker-sha <sha>` to check a writer `READY` receipt under `.cp.lock` (lease, latest writer `DISPATCH`, slot `HEAD` and branch, clean slot and primary checkouts, base ancestry with new commits, and `generated_globs` outside `staging`) before recording `RECEIPT` through the same append path as `cp.py` without mutating state on refusal; `slots.py prepare` now owns the lease `base_sha` and `branch` fields (stored on `--reserve`, removed on every transition to `IDLE`, and refused by `cp.py set slot:<s>`); `git_diff_names_no_renames` passes `--ignore-submodules=none` so `receipt` and `promote` include changed submodule gitlinks regardless of `diff.ignoreSubmodules` or `.gitmodules` ignore settings.
