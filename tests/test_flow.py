@@ -285,6 +285,47 @@ class TestFlow(unittest.TestCase):
         self.plan('C2', tests=[])
         self.assertEqual(self.next_fields('C2')['state'], 'PLANNED')
 
+    # Invariants
+
+    def test_plan_accepts_optional_invariants(self):
+        good = self.contract_obj()
+        bad = {
+            'not a list': 'app.py imports nothing.',
+            'null': None,
+            'text type': ['app.py imports nothing.', 3],
+            'empty text': [''],
+            'blank text': [' \t'],
+            'two lines': ['app.py imports\nnothing.'],
+            'trailing newline': ['app.py imports nothing.\n'],
+            'carriage return': ['app.py imports\rnothing.'],
+            'line separator': ['app.py imports nothing.'],
+        }
+        before = self.snap()
+        for label, inv in bad.items():
+            r = self.flow('plan', self.json_file(dict(good, invariants=inv)))
+            self.assertNotEqual(r.returncode, 0, label)
+            self.assertIn('invalid contract', r.stderr, label)
+            self.assertIn('invariants must be a list of non-empty one-line texts', r.stderr, label)
+        # Other unknown keys are still refused, beside invariants or in its place.
+        for label, obj in (('unknown key', dict(good, invariants=[], owner='x')), ('misspelt key', dict(good, invariant=['x']))):
+            r = self.flow('plan', self.json_file(obj))
+            self.assertNotEqual(r.returncode, 0, label)
+            self.assertIn('keys must be exactly change, goal, scope, criteria, tests and optionally invariants', r.stderr, label)
+        self.assertEqual(self.snap(), before)
+        self.assertFalse(os.path.exists(os.path.join(self.sdir, 'contracts')))
+
+        # One-line texts, an empty list and a contract without the key are accepted and stored as given.
+        stored = os.path.join(self.sdir, 'contracts', 'C1.json')
+        for obj in (dict(good, invariants=['app.py imports nothing.', 'sub(a, b)\tnever prints.']), dict(good, invariants=[]), good):
+            path = self.json_file(obj)
+            self.ok(self.flow('plan', path))
+            with open(path, 'rb') as f:
+                raw = f.read()
+            with open(stored, 'rb') as f:
+                self.assertEqual(f.read(), raw)
+            self.assertEqual(self.rows()[-1]['contract_sha256'], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(self.next_fields('C1')['state'], 'PLANNED')
+
     # A2
 
     def test_start_reserves_dispatches_and_briefs(self):
@@ -725,6 +766,63 @@ class TestFlow(unittest.TestCase):
         self.assertIn('APPROVED -> READY', r.stdout)
         rv = self.rows()[-1]
         self.assertEqual((rv['verdict'], rv['findings'], rv['dismissed']), ('APPROVED', [], ['F802']))
+
+    # Review brief: blocking standard
+
+    def test_review_brief_states_blocking_standard(self):
+        standard = ['Findings: report a defect outside the listed ids only when, on the default configuration of git and the tools,',
+                    "with the Lead's input and the repository's trusted config and hooks behaving, content of the reviewed commits",
+                    'gives a wrong outcome that breaks a criterion of the contract or one of its invariants (location, trigger,',
+                    'consequence). Each finding blocks unless the Lead dismisses it. Unusual local configuration, misbehaving trusted',
+                    'parts, more tests, wording and style are notes: notes never change the verdict.']
+        old = ('Report a concrete defect outside the listed ids', 'each finding blocks unless the Lead dismisses it')
+        invariants = ['app.py imports nothing.', 'sub(a, b) never prints.']
+
+        def brief(change, inv):
+            lines = self.read(self.ok(self.flow('review', change, '--model', REVIEWER)).stdout.splitlines()[1]).splitlines()
+            self.assertLessEqual(len(lines), 33 + len(inv))
+            self.assertEqual([ln for ln in lines if ln.startswith(old)], [])
+            self.assertIn(standard[0], lines)
+            # The standard and the invariants stand where the two replaced lines stood.
+            at = lines.index(standard[0])
+            want = standard + (['Invariants of this contract:', *(f'- {t}' for t in inv)] if inv
+                               else ['Invariants of this contract: none stated.'])
+            self.assertEqual(lines[at:at + len(want)], want)
+            self.assertTrue(lines[at - 1].startswith('evidence (file:line and why).'), lines[at - 1])
+            self.assertTrue(lines[at + len(want)].startswith('Return only this JSON object'), lines[at + len(want)])
+            return lines
+
+        # First review of a change with invariants, then its second review, whose brief also names the first's findings.
+        self.plan('C1', invariants=invariants)
+        self.start()
+        sha = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST})
+        self.ok(self.flow('submit', 'C1', '--sha', sha))
+        brief('C1', invariants)
+        finding = {'location': 'app.py:5', 'trigger': 'sub(1, True)', 'consequence': 'returns 0 instead of refusing a bool'}
+        path = self.json_file({'review_sha': sha, 'notes': [], 'findings': [finding],
+                               'answers': [{'id': 'R1', 'answer': 'pass', 'evidence': ''},
+                                           {'id': 'R2', 'answer': 'fail', 'evidence': 'test_app.py:9 has no negative case'},
+                                           {'id': 'R3', 'answer': 'pass', 'evidence': ''}]})
+        self.assertIn('REWORK -> REWORK failed=R2 findings=F1', self.ok(self.flow('verdict', 'C1', '--file', path)).stdout)
+        self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER))
+        sha2 = self.commit({'test_app.py': TESTS + SUB_TEST + NEG_TEST})
+        self.ok(self.flow('submit', 'C1', '--sha', sha2))
+        lines = brief('C1', invariants)
+        self.assertIn('Ids to answer: R2, F1', lines)
+        self.assertEqual(len([ln for ln in lines if ln.startswith((f'The first review read {sha}', 'F ids are blocking findings'))]), 2)
+
+        # Without invariants, the key absent (C2) or the list empty (C3), the brief says none are stated.
+        w2 = os.path.realpath(os.path.join(self.repo, '.refinery', 'worktrees', 'w2'))
+        self.plan('C2')
+        self.start('C2', slot='w2')
+        sha3 = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST}, wt=w2)
+        self.ok(self.flow('submit', 'C2', '--sha', sha3))
+        brief('C2', [])
+        self.plan('C3', invariants=[])
+        self.ok(self.flow('start', 'C3', '--slot', 'w2', '--base', sha3, '--model', WRITER))
+        sha4 = self.commit({'test_app.py': TESTS + SUB_TEST + NEG_TEST}, wt=w2)
+        self.ok(self.flow('submit', 'C3', '--sha', sha4))
+        brief('C3', [])
 
     # A7
 

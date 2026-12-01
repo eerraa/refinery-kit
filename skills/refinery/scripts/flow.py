@@ -105,8 +105,9 @@ def write_brief(sdir, task, lines):
 def check_contract(c, label):
     def bad(msg):
         fail(f'invalid contract {label}: {msg}')
-    if not isinstance(c, dict) or sorted(c) != ['change', 'criteria', 'goal', 'scope', 'tests']:
-        bad('keys must be exactly change, goal, scope, criteria, tests')
+    keys = {'change', 'criteria', 'goal', 'scope', 'tests'}
+    if not isinstance(c, dict) or not keys <= set(c) <= keys | {'invariants'}:
+        bad('keys must be exactly change, goal, scope, criteria, tests and optionally invariants')
     if not isinstance(c['change'], str) or not ID_RE.match(c['change']):
         bad('change must be an id of at most 64 letters, digits, ".", "_" or "-"')
     if not text(c['goal']):
@@ -115,6 +116,10 @@ def check_contract(c, label):
         bad('scope must be a non-empty list of non-empty globs')
     if not isinstance(c['tests'], list) or not all(text(t) and '\n' not in t and '\r' not in t for t in c['tests']):
         bad('tests must be a list of non-empty one-line texts')
+    # Each invariant is one line of the review brief, so no text may hold a line boundary that str.splitlines knows.
+    inv = c.get('invariants', [])
+    if not isinstance(inv, list) or not all(text(t) and t.splitlines() == [t] for t in inv):
+        bad('invariants must be a list of non-empty one-line texts')
     crit = c['criteria']
     if not isinstance(crit, list) or not crit:
         bad('criteria must be a non-empty list')
@@ -410,7 +415,7 @@ def cmd_submit(a, primary, sdir):
     return 0
 
 
-def review_brief(primary, cpath, change, task, sha, base, prev, asked, fpath):
+def review_brief(primary, cpath, change, task, sha, base, prev, asked, fpath, invariants):
     return [f'# Review brief: change {change}, task {task}',
             f'Contract (goal, scope, criteria): {cpath}',
             f'Repository: {primary}',
@@ -423,8 +428,13 @@ def review_brief(primary, cpath, change, task, sha, base, prev, asked, fpath):
             f'Read the change with: git -C "{primary}" diff {prev or base} {sha}',
             'Answer each listed id exactly once with pass, fail or uncertain; a fail or uncertain needs',
             'evidence (file:line and why). Ids that are not listed are refused; the Lead rules on each uncertain.',
-            'Report a concrete defect outside the listed ids as a finding with location, trigger and consequence;',
-            'each finding blocks unless the Lead dismisses it. Put anything else in notes: notes never change the verdict.',
+            'Findings: report a defect outside the listed ids only when, on the default configuration of git and the tools,',
+            "with the Lead's input and the repository's trusted config and hooks behaving, content of the reviewed commits",
+            'gives a wrong outcome that breaks a criterion of the contract or one of its invariants (location, trigger,',
+            'consequence). Each finding blocks unless the Lead dismisses it. Unusual local configuration, misbehaving trusted',
+            'parts, more tests, wording and style are notes: notes never change the verdict.',
+            *(['Invariants of this contract:', *(f'- {t}' for t in invariants)] if invariants
+              else ['Invariants of this contract: none stated.']),
             'Return only this JSON object (UTF-8, at most 64 KB; findings may be empty):',
             f'{{"review_sha": "{sha}", "answers": [{{"id": "<listed id>", "answer": "pass|fail|uncertain",',
             '  "evidence": "<text>"}], "findings": [{"location": "<file:line>", "trigger": "<input or steps>",',
@@ -450,7 +460,7 @@ def cmd_review(a, primary, sdir):
         prev = s['review']['review_sha'] if s['reviews'] else None
         fpath = stored(sdir, 'findings', s['review']['task_id']) if s['findings'] else None
         brief = write_brief(sdir, task, review_brief(primary, cpath, a.change, task, s['sha'], s['first']['base_sha'], prev, asked,
-                                                     fpath))
+                                                     fpath, c.get('invariants', [])))
         append_event_unlocked(sdir, 'DISPATCH', [('ticket', a.change), ('task_id', task), ('role', 'review'), ('model', a.model.strip()),
                                                  ('slot', f"{s['first']['slot']}-readonly"), ('review_sha', s['sha']),
                                                  ('read_only', True), ('flow', 'review'), ('asked', asked)])
