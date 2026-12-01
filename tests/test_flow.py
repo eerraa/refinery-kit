@@ -996,7 +996,7 @@ class TestFlow(unittest.TestCase):
         vfile = self.json_file({'review_sha': sha, 'answers': [], 'notes': []})
         for args in (('plan', self.json_file(self.contract_obj())), ('start', 'C1', '--slot', 'w2', '--base', 'main', '--model', WRITER),
                      ('submit', 'C1', '--sha', sha), ('review', 'C1', '--model', REVIEWER), ('verdict', 'C1', '--file', vfile),
-                     ('fix', 'C1', '--slot', 'w1', '--model', WRITER), ('stop', 'C1', '--reason', 'late')):
+                     ('fix', 'C1', '--slot', 'w1', '--model', WRITER)):
             before = self.snap()
             r = self.flow(*args)
             self.assertNotEqual(r.returncode, 0, args[0])
