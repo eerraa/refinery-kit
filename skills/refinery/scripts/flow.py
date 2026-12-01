@@ -36,11 +36,9 @@ from _proc import build_command_argv, run_managed_process, sanitize_gate_env  # 
 from _review import FULL_HARNESSES, POS_DECISIONS, active_run_slice, infer_family, resolve_review, role_kind, sha_eq  # noqa: E402
 from _state import (  # noqa: E402
     append_event_unlocked,
-    find_ticket,
     iter_ledger_unlocked,
     load_queue_unlocked,
     locked,
-    update_queue_unlocked,
 )
 from _trust import (  # noqa: E402
     load_trusted_governance,
@@ -175,7 +173,7 @@ def derive(rows, change):
             s['failed'], s['findings'] = list(r.get('failed') or []), list(r.get('findings') or [])
             s['found'] += len(s['findings']) + len(r.get('dismissed') or [])  # F ids stay unique within the change
             new = 'READY' if r.get('verdict') == 'APPROVED' else 'REWORK' if s['reviews'] == 1 else 'STOPPED'
-        elif (ev, verb) == ('BLOCKED', 'stop') and st in LIVE:
+        elif (ev, verb) == ('BLOCKED', 'stop') and st in LIVE + ('READY',):
             new = 'STOPPED'
         elif (ev, verb, st) == ('DECISION', 'land', 'READY') and sha_eq(r.get('approved_sha'), s['sha']):
             new = 'PROMOTED'
@@ -237,8 +235,7 @@ def cmd_plan(a, primary, sdir):
         cdir = os.path.dirname(path)
         if any(n.lower() == f'{change}.json'.lower() and n != f'{change}.json' for n in (os.listdir(cdir) if os.path.isdir(cdir) else [])):
             fail(f'refused: a planned change id differs from {change} only in case')
-        if find_ticket(load_queue_unlocked(sdir)[1], change) is None:
-            update_queue_unlocked(sdir, 'add', change, [('title', flat(c['goal'])[:120])])
+        load_queue_unlocked(sdir)
         write_bytes(path, raw)
         append_event_unlocked(sdir, 'DECISION', [('ticket', change), ('what', f'flow plan {change}'), ('flow', 'plan'),
                                                  ('contract_sha256', digest)])
@@ -568,7 +565,7 @@ def cmd_stop(a, primary, sdir):
     if not text(a.reason):
         fail('--reason must be non-empty text')
     with locked(sdir):
-        expect(iter_ledger_unlocked(sdir), a.change, LIVE)
+        expect(iter_ledger_unlocked(sdir), a.change, LIVE + ('READY',))
         q_path, q, seen = load_queue_unlocked(sdir)
         freed = [n for n, ls in q['slots'].items() if isinstance(ls, dict) and ls.get('status') == 'IN_PROGRESS'
                  and ls.get('ticket_id') == a.change]
@@ -724,9 +721,13 @@ def cmd_land(a, primary, sdir):
         cand = next(iter(shas.values()))
         if len(shas) > 1 or not git_ok(primary, 'merge-base', '--is-ancestor', head, cand):
             cand = merge_all(primary, cfg, head, shas)
-        if not gate_kept(sdir, cand, pargs(True)):
-            slots.run_gate(argparse.Namespace(repo=a.repo, primary=a.primary, candidate=cand, base=head, ticket=None, tickets=tickets))
-        slots.run_promote(pargs(a.dry_run))
+        try:
+            if not gate_kept(sdir, cand, pargs(True)):
+                slots.run_gate(argparse.Namespace(repo=a.repo, primary=a.primary, candidate=cand, base=head, ticket=None, tickets=tickets))
+            slots.run_promote(pargs(a.dry_run))
+        except SystemExit:  # the gate or promote refused, and said why
+            print(f"[land] {','.join(shas)} still READY: land again, or stop with flow.py stop CHANGE --reason TEXT", file=sys.stderr)
+            raise
     if not a.dry_run:
         with locked(sdir):
             for ch, sha in shas.items():
@@ -804,7 +805,9 @@ def main(argv=None):
         if change is not None and not ID_RE.match(change):
             fail(f'invalid change id {change!r}')
     primary = resolve_repo_context(a.repo, a.primary)['primary']
-    return VERBS[a.verb](a, primary, state_dir_of(primary))
+    # land and stop run one at a time, so no change is stopped between land's READY check and its promote.
+    with file_lock(os.path.join(state_dir_of(primary), '.land.lock')) if a.verb in ('land', 'stop') else contextlib.nullcontext():
+        return VERBS[a.verb](a, primary, state_dir_of(primary))
 
 
 if __name__ == '__main__':

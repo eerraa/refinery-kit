@@ -1,4 +1,4 @@
 interface:
-  short_description: "Execute a repository's .refinery/ Zero-Edit Lead multi-agent workflow."
+  short_description: "Execute a repository's .refinery/ multi-agent workflow."
 policy:
   allow_implicit_invocation: false

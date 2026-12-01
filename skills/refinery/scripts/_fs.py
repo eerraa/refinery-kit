@@ -130,16 +130,6 @@ def is_reparse_or_link(path):
     return stat.S_ISLNK(st.st_mode)
 
 
-def assert_no_reparse_walk(root, rel_parts, label='path'):
-    """Walk every segment under `root` and fail if any segment is a symlink or NTFS junction."""
-    cur = os.path.realpath(root)
-    for seg in rel_parts:
-        cur = os.path.join(cur, seg)
-        if is_reparse_or_link(cur):
-            fail(f"{label} traverses symlink or junction at {os.path.relpath(cur, root)!r}")
-    return cur
-
-
 def _unlink_reparse_only(path):
     """Remove a symlink or Windows junction reparse point WITHOUT recursing into its target."""
     if os.name == 'nt':

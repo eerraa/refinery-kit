@@ -29,7 +29,7 @@ Scaffold or safely update a repository's `.refinery/` workflow kit using **Inver
    - `git_ok` (must be Git ≥ 2.38), `is_bare`, `primary_checkout`, `default_branch`, `current_branch`, `tracked_refinery_files`, `existing_refinery`.
    - Detected stack, candidate `fast_cmd` and `gate_cmd` (from `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `Makefile`, CI workflows).
    - Detected `scanner_collisions` and `has_primary_node_modules` (if present, read [references/scanner-collisions.md](references/scanner-collisions.md) before Q2).
-   - Existing `AGENTS.md` / `CLAUDE.md` and candidate `generated_globs` / `no_fast_path_globs`.
+   - Existing `AGENTS.md` / `CLAUDE.md` and candidate `generated_globs`.
 
 ## Phase 2 — Minimal Interview (≤8 Questions, Auto-Skip Proven Facts)
 Read [references/interview-guide.md](references/interview-guide.md) when clarifying defaults or edge cases. Ask **only** the unanswered questions below in one concise batch (≤8 total; skip any already settled by user flags or unambiguous discovery):
@@ -39,7 +39,7 @@ Read [references/interview-guide.md](references/interview-guide.md) when clarify
 4. **Worker slot count**: number of parallel worker slots (`w1..wN`, default `2`, plus `staging`).
 5. **Checks & gate**: confirm or adjust discovered `fast_cmd`, `gate_cmd`, optional `gate_success_regex` (proving tests ran), and timeout.
 6. **Exclusive heavy/bench lock**: none (default) or a named exclusive lock (e.g., `heavy-build`, `gpu-bench`)?
-7. **High-risk & generated surfaces**: confirm `no_fast_path_globs` (e.g., auth, migrations, schemas) and `generated_globs` (lockfiles, codegen regenerated once on `staging`).
+7. **Generated surfaces**: confirm `generated_globs` (lockfiles, codegen regenerated once on `staging`).
 8. **Optional bootstrap hook**: none (default) or relative path under `.refinery/hooks/post_prepare.*` for post-checkout slot setup (venv/env link)?
 
 ## Phase 3 — Diff Preview & Verified Render

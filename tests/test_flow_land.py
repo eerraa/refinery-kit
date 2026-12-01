@@ -5,7 +5,9 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -120,11 +122,11 @@ class TestFlowLand(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0, model)
             self.assertIn("reviewer's family", r.stderr, model)
             self.assertEqual(self.snap(), before, model)
-        # Nor may the Lead approve its own build on the fast path.
+        # Nor may the Lead approve its own build with a fast-path verdict.
         r = tf.run_py(tf.CP_PY, self.sdir, 'event', 'REVIEW', 'ticket=C1', f'candidate_sha={sha}', 'verdict=APPROVED',
                       'lead_fast_path:=true')
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn('lead_fast_path requires distinct known author_family (claude) and lead_family (claude)', r.stderr)
+        self.assertIn('REVIEW refused: lead_fast_path is not an approval', r.stderr)
         self.assertEqual(self.snap(), before)
 
         # A later session led by another family does not change who wrote the change.
@@ -223,8 +225,7 @@ class TestFlowLand(unittest.TestCase):
                           'target_branch': 'main'})
         fields = self.next_fields('C1')
         self.assertEqual((fields['state'], fields['next']), ('PROMOTED', 'none'))
-        ticket = [t for t in self.queue()['tickets'] if t['id'] == 'C1'][0]
-        self.assertEqual((ticket['status'], ticket['approved_sha']), ('PROMOTED', sha))
+        self.assertNotIn('tickets', self.queue())
 
     def test_land_merges_diverged_changes_by_script(self):
         sha1 = self.ready('C1', SUB)
@@ -418,6 +419,93 @@ class TestFlowLand(unittest.TestCase):
             'C3 to_ready=- to_promoted=- builds=0 reviews=0 fix_round=no state=PLANNED',
             'total changes=3 model_runs=5 median_to_ready=25.5m approved_at_first_review=1'])
         self.assertEqual(files(), before)
+
+    # S1
+
+    def test_stop_accepts_ready_change(self):
+        self.ready('C1', SUB)
+        refs = self.refs()
+        fs = tf._load('_flow_land_test_fs', '_fs.py')
+        t = time.monotonic()
+        self.ok(self.flow('next'))
+        hold = min(20.0, max(1.5, 4 * (time.monotonic() - t)))
+
+        def held(*args):
+            # Run a verb while this test holds <state>/.land.lock as a running land does: it must wait, writing nothing, until
+            # the lock is free. The hold is scaled as in test_flow's probe of the state lock and stays below the 30 s wait.
+            before = self.snap()
+            with fs.file_lock(os.path.join(self.sdir, '.land.lock'), timeout=5):
+                p = subprocess.Popen([sys.executable, '-B', '-W', 'error', tf.FLOW_PY, '--repo', self.repo, *args],
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8')
+                time.sleep(hold)
+                waiting, unchanged = p.poll() is None, self.snap() == before
+            out, err = p.communicate()
+            self.assertTrue(waiting, args[0] + out + err)
+            self.assertTrue(unchanged, args[0])
+            return p.returncode, out, err
+
+        # stop accepts the READY change once no land runs: it records the BLOCKED row and the change is STOPPED.
+        rc, out, err = held('stop', 'C1', '--reason', 'the gate keeps failing')
+        self.assertEqual((rc, out.splitlines()), (0, ['[stop] C1 STOPPED released=none']), err)
+        row = self.rows()[-1]
+        self.assertEqual({k: row.get(k) for k in ('event', 'ticket', 'reason', 'flow')},
+                         {'event': 'BLOCKED', 'ticket': 'C1', 'reason': 'the gate keeps failing', 'flow': 'stop'})
+        fields = self.next_fields('C1')
+        self.assertEqual((fields['state'], fields['next']), ('STOPPED', 'none'))
+
+        # land, which waits for the same lock, then refuses the stopped change, and stop stays refused for it.
+        rc, _, err = held('land', 'C1')
+        self.assertEqual(rc, 2, err)
+        self.assertIn('refused: C1 is STOPPED; allowed: next', err)
+        for args in (('land', 'C1', '--dry-run'), ('stop', 'C1', '--reason', 'again')):
+            before = self.snap()
+            r = self.flow(*args)
+            self.assertEqual(r.returncode, 2, args)
+            self.assertIn('refused: C1 is STOPPED; allowed: next', r.stderr, args)
+            self.assertEqual(self.snap(), before, args)
+        self.assertEqual(self.refs(), refs)
+
+        # stop stays refused for a PROMOTED change.
+        self.ready('C2', NOTES, slot='w2', scope=['notes.md'], tests=[])
+        self.ok(self.flow('land', 'C2'))
+        before = self.snap()
+        r = self.flow('stop', 'C2', '--reason', 'late')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('refused: C2 is PROMOTED; allowed: next', r.stderr)
+        self.assertEqual(self.snap(), before)
+        self.assertEqual(self.states('C1', 'C2'), ['STOPPED', 'PROMOTED'])
+
+    # S2
+
+    def test_land_refusal_names_next_steps(self):
+        # The gate runs the tests with -v and C1's test_quiet fails only there; promote refuses a checked-out target with an
+        # uncommitted tracked change. Each refusal passes through, and the last line on stderr names the next steps.
+        quiet = '\n    def test_quiet(self):\n        import sys\n        self.assertNotIn("-v", sys.argv)\n'
+        self.ready('C1', {'app.py': tf.APP_SUB, 'test_app.py': tf.TESTS + tf.SUB_TEST + quiet})
+        sha2 = self.ready('C2', NOTES, slot='w2', scope=['notes.md'], tests=[])
+        head = self.head()
+
+        def refused(changes, needle):
+            ledger, refs = self.snap()[1], self.refs()
+            r = self.flow('land', *changes)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn(needle, r.stderr)
+            self.assertEqual(r.stderr.splitlines()[-1],
+                             f"[land] {','.join(changes)} still READY: land again, or stop with flow.py stop CHANGE --reason TEXT")
+            self.assertEqual((self.snap()[1], self.refs(), self.head()), (ledger, refs, head))
+            self.assertEqual(self.states(*changes), ['READY'] * len(changes))
+
+        refused(('C1', 'C2'), 'refinery: gate FAILED for')
+        with open(os.path.join(self.repo, 'app.py'), 'a', encoding='utf-8') as f:
+            f.write('# local edit\n')
+        refused(('C2',), 'refinery: refused promote: checked-out target worktree')
+
+        # Both next steps work: C1 is stopped, and C2 lands once the target is clean, on its stored gate result.
+        tf.git(self.repo, 'checkout', '--', 'app.py')
+        self.ok(self.flow('stop', 'C1', '--reason', 'its test fails under the gate'))
+        r = self.ok(self.flow('land', 'C2'))
+        self.assertNotIn('[gate]', r.stdout)
+        self.assertEqual((self.states('C1', 'C2'), self.head()), (['STOPPED', 'PROMOTED'], sha2))
 
 
 if __name__ == '__main__':

@@ -206,12 +206,13 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
         if review_rs is None:
             return None, 'missing RUN_START event (record harness and lead_model before review/promote)'
         prefix_len = rev_idx
+    if rev.get('lead_fast_path'):
+        return None, f'lead_fast_path is not an approval (the Lead fast path was removed); have another model family review {ticket}@{cand_norm[:12]}'
 
     harness = (review_rs.get('harness') or '').strip()
     lead_model = (review_rs.get('lead_model') or '').strip()
     if harness not in VALID_HARNESSES or not lead_model:
         return None, f'RUN_START has invalid harness={harness!r} or missing lead_model'
-    lead_family = infer_family(lead_model)
 
     raw_verdict = rev.get('verdict')
     verdict = (raw_verdict or '').strip().upper()
@@ -272,98 +273,65 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
     writer_known = bool(writer_fams) and 'unknown' not in writer_fams
 
     full_prefix_rows = row_list[:prefix_len]
-    is_fast_path = bool(rev.get('lead_fast_path'))
-    if is_fast_path:
-        if harness not in FULL_HARNESSES:
-            return None, f'lead_fast_path is forbidden on degraded harness {harness!r}; dispatch an independent review subagent'
-        if verdict != 'APPROVED':
-            return None, 'lead_fast_path only applies to APPROVED reviews'
-        if any(
-            r.get('event') == 'REVIEW'
-            and _json_id_eq(r.get('ticket'), ticket)
-            and (r.get('verdict') or '').strip().upper() == 'REWORK'
-            for r in full_prefix_rows
-        ):
-            return None, f'lead_fast_path is forbidden for ticket {ticket!r} after a prior REWORK'
-        if any(
-            r.get('event') == 'REVIEW'
-            and _json_id_eq(r.get('ticket'), ticket)
-            and sha_eq(r.get('candidate_sha'), cand_norm)
-            and r.get('lead_fast_path')
-            for r in full_prefix_rows
-        ):
-            return None, f'duplicate lead_fast_path REVIEW already recorded on {ticket}@{cand_norm[:12]}'
-        chain_all_full = all(_run_is_full(rs) for rs in chain_runs)
-        reviewer_model = lead_model
-        reviewer_family = lead_family
-        computed_indep = (chain_all_full and writer_known and lead_family != 'unknown' and lead_family not in writer_fams)
-        if not computed_indep:
-            if not chain_all_full:
-                extra = f' (author_families={author_families!r})' if len(author_families) > 1 else ''
-                return None, f'lead_fast_path refused: degraded run in review chain for {ticket}@{cand_norm[:12]}{extra}'
-            if len(author_families) > 1:
-                return None, f'lead_fast_path requires distinct known author_families ({", ".join(author_families)}) and lead_family ({lead_family})'
-            return None, f'lead_fast_path requires distinct known author_family ({author_family}) and lead_family ({lead_family})'
-    else:
-        raw_rtid = rev.get('task_id')
-        if not raw_rtid or not raw_rtid.strip():
-            return None, 'REVIEW requires non-empty string task_id pointing to a read-only review DISPATCH'
-        rtid = raw_rtid
-        if any(
-            r.get('event') == 'REVIEW'
-            and _json_id_eq(r.get('task_id'), rtid)
-            for r in full_prefix_rows
-        ):
-            return None, f'duplicate REVIEW verdict: reviewer task_id {rtid!r} was already consumed'
-        rev_disp = None
-        rev_disp_idx = None
-        for di in range(prefix_len - 1, -1, -1):
-            if gov_run[di] is None:
-                break
-            d = row_list[di]
-            if d.get('event') == 'DISPATCH' and _json_id_eq(d.get('task_id'), rtid):
-                rev_disp = d
-                rev_disp_idx = di
-                break
-        if rev_disp is None or role_kind(rev_disp.get('role')) != 'review':
-            return None, f'REVIEW task_id {rtid!r} has no valid read-only review DISPATCH'
-        if not _json_id_eq(rev_disp.get('ticket'), ticket) or not sha_eq(rev_disp.get('review_sha'), cand_norm):
-            return None, f'REVIEW DISPATCH mismatch for task_id {rtid!r} (ticket or review_sha)'
-        rev_rcpt = None
-        rev_rcpt_idx = None
-        for ri in range(prefix_len - 1, rev_disp_idx, -1):
-            r = row_list[ri]
-            if r.get('event') == 'RECEIPT' and _json_id_eq(r.get('task_id'), rtid):
-                rev_rcpt = r
-                rev_rcpt_idx = ri
-                break
-        if rev_rcpt is None or not _json_id_eq(rev_rcpt.get('ticket'), ticket):
-            return None, f'REVIEW task_id {rtid!r} missing matching post-DISPATCH same-ticket RECEIPT'
-        raw_status = rev_rcpt.get('status')
-        st_tok = ((raw_status or '').strip().split() or [''])[0].upper()
-        if pending_review is not None:
-            if st_tok != verdict:
-                return None, f'REVIEW {verdict} requires reviewer RECEIPT status={verdict} (got {raw_status!r})'
-        elif verdict == 'APPROVED' and st_tok != 'APPROVED':
-            return None, f'REVIEW APPROVED requires reviewer RECEIPT status=APPROVED (got {raw_status!r})'
-        chain_runs.append(gov_run[rev_disp_idx])
-        chain_runs.append(gov_run[rev_rcpt_idx])
-        chain_all_full = all(_run_is_full(rs) for rs in chain_runs)
-        rd_fam = _model_field(rev_disp)
-        rr_fam = _model_field(rev_rcpt)
-        reviewer_family = rr_fam if rr_fam is not None else (rd_fam if rd_fam is not None else 'unknown')
-        rev_fams = set()
-        if rd_fam is not None:
-            rev_fams.add(rd_fam)
-        if rr_fam is not None:
-            rev_fams.add(rr_fam)
-        rev_known = bool(rev_fams) and 'unknown' not in rev_fams
-        computed_indep = (
-            chain_all_full
-            and writer_known
-            and rev_known
-            and writer_fams.isdisjoint(rev_fams)
-        )
+    raw_rtid = rev.get('task_id')
+    if not raw_rtid or not raw_rtid.strip():
+        return None, 'REVIEW requires non-empty string task_id pointing to a read-only review DISPATCH'
+    rtid = raw_rtid
+    if any(
+        r.get('event') == 'REVIEW'
+        and _json_id_eq(r.get('task_id'), rtid)
+        for r in full_prefix_rows
+    ):
+        return None, f'duplicate REVIEW verdict: reviewer task_id {rtid!r} was already consumed'
+    rev_disp = None
+    rev_disp_idx = None
+    for di in range(prefix_len - 1, -1, -1):
+        if gov_run[di] is None:
+            break
+        d = row_list[di]
+        if d.get('event') == 'DISPATCH' and _json_id_eq(d.get('task_id'), rtid):
+            rev_disp = d
+            rev_disp_idx = di
+            break
+    if rev_disp is None or role_kind(rev_disp.get('role')) != 'review':
+        return None, f'REVIEW task_id {rtid!r} has no valid read-only review DISPATCH'
+    if not _json_id_eq(rev_disp.get('ticket'), ticket) or not sha_eq(rev_disp.get('review_sha'), cand_norm):
+        return None, f'REVIEW DISPATCH mismatch for task_id {rtid!r} (ticket or review_sha)'
+    rev_rcpt = None
+    rev_rcpt_idx = None
+    for ri in range(prefix_len - 1, rev_disp_idx, -1):
+        r = row_list[ri]
+        if r.get('event') == 'RECEIPT' and _json_id_eq(r.get('task_id'), rtid):
+            rev_rcpt = r
+            rev_rcpt_idx = ri
+            break
+    if rev_rcpt is None or not _json_id_eq(rev_rcpt.get('ticket'), ticket):
+        return None, f'REVIEW task_id {rtid!r} missing matching post-DISPATCH same-ticket RECEIPT'
+    raw_status = rev_rcpt.get('status')
+    st_tok = ((raw_status or '').strip().split() or [''])[0].upper()
+    if pending_review is not None:
+        if st_tok != verdict:
+            return None, f'REVIEW {verdict} requires reviewer RECEIPT status={verdict} (got {raw_status!r})'
+    elif verdict == 'APPROVED' and st_tok != 'APPROVED':
+        return None, f'REVIEW APPROVED requires reviewer RECEIPT status=APPROVED (got {raw_status!r})'
+    chain_runs.append(gov_run[rev_disp_idx])
+    chain_runs.append(gov_run[rev_rcpt_idx])
+    chain_all_full = all(_run_is_full(rs) for rs in chain_runs)
+    rd_fam = _model_field(rev_disp)
+    rr_fam = _model_field(rev_rcpt)
+    reviewer_family = rr_fam if rr_fam is not None else (rd_fam if rd_fam is not None else 'unknown')
+    rev_fams = set()
+    if rd_fam is not None:
+        rev_fams.add(rd_fam)
+    if rr_fam is not None:
+        rev_fams.add(rr_fam)
+    rev_known = bool(rev_fams) and 'unknown' not in rev_fams
+    computed_indep = (
+        chain_all_full
+        and writer_known
+        and rev_known
+        and writer_fams.isdisjoint(rev_fams)
+    )
 
     claimed = rev.get('family_independent')
     if claimed is True and not computed_indep:
@@ -404,7 +372,6 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
         'author_families': author_families,
         'reviewer_family': reviewer_family,
         'family_independent': computed_indep,
-        'lead_fast_path': is_fast_path,
         'review_event': rev,
         'writer_dispatch': writer_disp,
         'writer_receipt': writer_rcpt,

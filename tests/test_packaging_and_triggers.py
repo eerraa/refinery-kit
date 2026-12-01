@@ -244,6 +244,44 @@ class TestPackagingAndTriggers(unittest.TestCase):
         for snip in required_snippets:
             self.assertIn(snip, text, f'Missing 0-hop T3 invariant in refinery/SKILL.md: {snip}')
 
+    def test_skill_entry_is_short(self):
+        # Word budgets, counted as whitespace-separated words over the whole file.
+        budgets = (
+            (os.path.join(SKILLS_DIR, 'refinery', 'SKILL.md'), 900),
+            (os.path.join(SKILLS_DIR, 'refinery', 'references', 'review.md'), 450),
+            (os.path.join(SKILLS_DIR, 'refinery', 'references', 'escalation.md'), 400),
+        )
+        for path, limit in budgets:
+            with open(path, encoding='utf-8') as f:
+                words = len(f.read().split())
+            self.assertLessEqual(words, limit, f'{os.path.relpath(path, REPO_ROOT)} has {words} words (at most {limit})')
+
+        # The frontmatter keeps its name, and the description keeps what it triggers on without the retired Lead label.
+        fm, _, _ = parse_frontmatter(os.path.join(SKILLS_DIR, 'refinery', 'SKILL.md'))
+        self.assertEqual(fm.get('name'), 'refinery')
+        desc = fm.get('description', '')
+        for phrase in ("a repository's .refinery/", 'worktree slots', 'independent review', 'isolated gates', 'T3 Code', 'Paseo',
+                       'Claude Code', 'Codex CLI', 'Antigravity', 'Invoke explicitly to run refinery orchestration.'):
+            self.assertIn(phrase, desc)
+        self.assertNotIn('zero' + '-edit', desc.lower())
+
+    def test_documents_name_no_removed_tool(self):
+        # Built from pieces so that this file, which is checked too, never holds the names themselves.
+        removed = ['run_' + 'metrics', 'slots.py ' + 'status', 'lead_fast' + '_path', 'no_fast' + '_path_globs', 'zero' + '-edit',
+                   'fast' + ' path', 'fast' + '-path', 'cp.py <state> ' + 'add', 'cp.py <state> ' + 'archive',
+                   'cp.py <state> ' + 'detail']
+        refs = os.path.join(SKILLS_DIR, 'refinery', 'references')
+        paths = [os.path.join(SKILLS_DIR, 'refinery', 'SKILL.md'), os.path.join(SKILLS_DIR, 'refinery', 'agents', 'openai.yaml'),
+                 os.path.join(SKILLS_DIR, 'refinery-council', 'SKILL.md'), os.path.join(REPO_ROOT, 'README.md'),
+                 os.path.join(REPO_ROOT, 'SECURITY.md'), os.path.abspath(__file__)]
+        paths += [os.path.join(r, fn) for r, _, fns in os.walk(refs) for fn in fns]
+        self.assertGreaterEqual(len(paths), 13)
+        for path in paths:
+            with open(path, encoding='utf-8') as f:
+                text = f.read().lower()
+            for name in removed:
+                self.assertFalse(name in text, f'{os.path.relpath(path, REPO_ROOT)} names the removed {name!r}')
+
     def test_standalone_single_skill_copy_isolation(self):
         """Installing either skill alone via `npx skills add --copy` must run with zero cross-skill imports."""
         tmp = tempfile.mkdtemp(prefix='refinery-standalone-')

@@ -81,7 +81,7 @@ def make_repo(parent_dir, name='flowdemo'):
         'worktrees_dir': '.refinery/worktrees', 'worker_slots': ['w1', 'w2'],
         'fast_cmd': 'python -B -m unittest test_app.py',
         'gate_cmd': 'python -B -m unittest test_app.py -v', 'gate_success_regex': r'\bOK\b',
-        'no_fast_path_globs': ['security/**'], 'gate_definition_globs': [], 'generated_globs': ['manifest.gen.txt'],
+        'gate_definition_globs': [], 'generated_globs': ['manifest.gen.txt'],
     }
     ans_path = os.path.join(parent_dir, f'{name}-answers.json')
     with open(ans_path, 'w', encoding='utf-8') as f:
@@ -248,8 +248,7 @@ class TestFlow(unittest.TestCase):
             n_rows = len(rows)
             self.assertEqual({k: rows[-1].get(k) for k in ('event', 'ticket', 'flow', 'contract_sha256')},
                              {'event': 'DECISION', 'ticket': 'C1', 'flow': 'plan', 'contract_sha256': hashlib.sha256(raw).hexdigest()})
-        tickets = [t for t in self.queue()['tickets'] if t.get('id') == 'C1']
-        self.assertEqual(len(tickets), 1)
+        self.assertNotIn('tickets', self.queue())
         self.assertEqual(self.next_fields('C1')['state'], 'PLANNED')
 
         # After the first start a new contract needs the owner's decision naming its sha256.
@@ -997,7 +996,7 @@ class TestFlow(unittest.TestCase):
         vfile = self.json_file({'review_sha': sha, 'answers': [], 'notes': []})
         for args in (('plan', self.json_file(self.contract_obj())), ('start', 'C1', '--slot', 'w2', '--base', 'main', '--model', WRITER),
                      ('submit', 'C1', '--sha', sha), ('review', 'C1', '--model', REVIEWER), ('verdict', 'C1', '--file', vfile),
-                     ('fix', 'C1', '--slot', 'w1', '--model', WRITER), ('stop', 'C1', '--reason', 'late')):
+                     ('fix', 'C1', '--slot', 'w1', '--model', WRITER)):
             before = self.snap()
             r = self.flow(*args)
             self.assertNotEqual(r.returncode, 0, args[0])

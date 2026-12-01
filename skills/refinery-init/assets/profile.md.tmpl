@@ -4,7 +4,6 @@ Repository-specific workflow deltas for `${repo_name}`. Core invariants live in 
 
 ## Hard Invariants (NEVER)
 - **Primary checkout**: Never edit tracked files or author commits directly in the primary checkout; all changes flow through prepared manual worktree slots.
-- **No Lead fast-path** (always require an independent reviewer): any diff touching `.refinery/**`, gate definitions (`${gate_definition_globs_csv}`), or high-risk paths (`${no_fast_path_globs_csv}`), or any fix after `REWORK`.
 - **Shared generated files**: Workers never hand-edit generated surfaces (`${generated_globs_csv}`); regenerate once on `staging` during wave integration.
 ${extra_never_block}
 
@@ -22,5 +21,4 @@ ${extra_never_block}
 
 ## 3. Conflict Surfaces & Sequencing
 - Promote shared interfaces, schemas, and build/test config changes as serialized tickets before dependent parallel leaf tickets.
-- High-risk / serialized surfaces: `${no_fast_path_globs_csv}`
 - Existing repository guidance: `${existing_guidance_label}`

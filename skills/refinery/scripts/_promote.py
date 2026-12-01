@@ -7,7 +7,6 @@ from _fs import fail, now, write_json
 from _gate import gate_lock, parse_ticket_map
 from _git import (
     MIN_GIT_VERSION,
-    any_glob_match,
     find_checked_out_worktree_for_branch,
     git_diff_names_no_renames,
     git_untracked_files,
@@ -19,7 +18,6 @@ from _git import (
 from _review import has_user_decision, resolve_review
 from _state import (
     append_event_unlocked,
-    find_ticket,
     iter_ledger_unlocked,
     load_queue_unlocked,
     locked,
@@ -36,7 +34,7 @@ from _trust import (
 
 
 def record_promotion_state_unlocked(state_dir, journal):
-    """Idempotently record PROMOTE event & update QUEUE.json integration_head/ticket statuses."""
+    """Idempotently record PROMOTE event & update QUEUE.json integration_head."""
     cand_sha = journal['candidate_sha']
     expected = journal['expected_head']
     target_branch = journal['target_branch']
@@ -46,11 +44,6 @@ def record_promotion_state_unlocked(state_dir, journal):
     q_path, q, seen = load_queue_unlocked(state_dir)
     if is_integ:
         q['integration_head'] = cand_sha
-    for tid, tsha in ticket_shas.items():
-        t = find_ticket(q, tid)
-        if t is not None:
-            t['status'] = 'PROMOTED'
-            t['approved_sha'] = tsha
     write_json(q_path, q, backup=True, expect=seen)
 
     rows = iter_ledger_unlocked(state_dir)
@@ -88,11 +81,9 @@ def _audit_wave_extra_commits(primary, cand_sha, expected_head, ticket_shas, row
         unverified.append(c[:12])
     if not unverified:
         return
-    chain, err = resolve_review(rows, wave_ticket, cand_sha, require_full_independence=True)
+    _, err = resolve_review(rows, wave_ticket, cand_sha, require_full_independence=True)
     if err:
         fail(f"wave commit {cand_sha[:12]} has unverified wave commit(s) {','.join(unverified)} requiring APPROVED REVIEW for {wave_ticket!r}: {err}")
-    if chain['lead_fast_path']:
-        fail(f'wave commit {cand_sha[:12]} with extra edits requires a delegated reviewer (Lead fast-path refused)')
 
 
 def run_promote(args):
@@ -130,7 +121,6 @@ def run_promote(args):
         _, pp_sha, _, gs_sha = load_trusted_hooks(primary, cfg, gov_ref, sdir)
         verify_private_trust_anchor(sdir, gov_ref, cfg_sha, pp_sha, gs_sha)
         expected_cmd_sha = compute_gate_cmd_sha(cfg, pp_sha, gs_sha)
-        no_fp_globs = list(cfg.get('no_fast_path_globs') or []) + list(cfg.get('gate_definition_globs') or []) + ['.refinery/**']
 
         rows = iter_ledger_unlocked(sdir)
 
@@ -175,11 +165,6 @@ def run_promote(args):
             chain, err = resolve_review(rows, tid, tsha, require_full_independence=True)
             if err:
                 fail(f'refused promote: review validation failed for {tid}@{tsha[:12]}: {err}')
-            if chain['lead_fast_path']:
-                tdiff = git_diff_names_no_renames(primary, expected_sha, tsha)
-                hit = any_glob_match(tdiff, no_fp_globs)
-                if hit:
-                    fail(f"refused promote: Lead fast-path forbidden for {tid} touching protected path(s): {', '.join(hit)}")
             all_indep = all_indep and bool(chain['family_independent'])
 
         if len(ticket_shas) > 1 or list(ticket_shas.values()) != [cand_sha]:
