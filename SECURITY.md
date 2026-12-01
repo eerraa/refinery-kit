@@ -21,7 +21,7 @@ Only the latest release on `main` is actively maintained.
 3. **Promotion & Consent Chain**:
    - Promotions require exact 40-hex commit SHAs, matching same-ticket writer `DISPATCH` + `RECEIPT`, pre-review ledger provenance, Full-host cross-family independence (`author_family != reviewer_family`), verified wave `--no-ff` membership (`git merge-tree --write-tree`), exact-case promotion target allowlisting, and compare-and-swap `git update-ref`.
    - Protected branches, `.refinery/**` diffs, anchor drift, and anchor recovery each require an explicit, operation-specific `USER_DECISION` (`decision=APPROVE action=<action>`) with latest-wins revocation.
-   - `flow.py land` merges approved commits only by script (`--no-ff` in the staging slot, refusing any conflict or `generated_globs` path, with nothing edited by hand) and reaches the target only through `slots.py gate` and `slots.py promote`, so each merge commit still passes the `git merge-tree --write-tree` check above.
+   - `flow.py land` merges approved commits only by script (`--no-ff` in the staging slot, refusing any conflict, `generated_globs` path or untracked or ignored slot file a merge would overwrite or remove, with nothing edited by hand) and reaches the target only through `slots.py gate` and `slots.py promote`, so each merge commit still passes the `git merge-tree --write-tree` check above.
 4. **Known OS-Level Boundary**:
    - On a single-user workstation where candidate test processes run under the same OS user account as the Lead, `refinery-kit` provides **tamper detection** (fail-closed refusal on state/hook/ref mutation), not kernel-level sandboxing. For untrusted third-party code, run gates inside an isolated container or VM.
 

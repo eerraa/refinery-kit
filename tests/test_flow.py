@@ -903,10 +903,10 @@ class TestFlow(unittest.TestCase):
             before = self.snap()
             r = self.flow(*args)
             self.assertNotEqual(r.returncode, 0, args[0])
-            self.assertIn('refused: C1 is READY; allowed: next', r.stderr, args[0])
+            self.assertIn('refused: C1 is READY; allowed: land', r.stderr, args[0])
             self.assertEqual(self.snap(), before, args[0])
         fields = self.next_fields('C1')
-        self.assertEqual((fields['state'], fields['next']), ('READY', 'gate'))
+        self.assertEqual((fields['state'], fields['next']), ('READY', 'land'))
 
 
 if __name__ == '__main__':

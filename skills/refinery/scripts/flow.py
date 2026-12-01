@@ -54,7 +54,7 @@ ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
 MAX_BYTES = 64 * 1024
 LIVE = ('PLANNED', 'BUILDING', 'SUBMITTED', 'REVIEWING', 'REWORK', 'FIXING')
 ALLOWED = {None: 'plan', 'PLANNED': 'start', 'BUILDING': 'submit', 'SUBMITTED': 'review', 'REVIEWING': 'verdict',
-           'REWORK': 'fix', 'FIXING': 'submit', 'READY': 'next', 'STOPPED': 'next', 'PROMOTED': 'next'}
+           'REWORK': 'fix', 'FIXING': 'submit', 'READY': 'land', 'STOPPED': 'next', 'PROMOTED': 'next'}
 RELEASE_KEYS = ('ticket_id', 'task_id', 'dispatch_state', 'reservation_id', 'release_on', 'pinned_at', 'base_sha', 'branch')
 CHARTER_MAX = 16 * 1024
 LAND_LEASE = 'flow-land'  # ticket_id of the staging lease land holds while it merges
@@ -610,7 +610,7 @@ def cmd_next(a, primary, sdir):
         if st in ('PROMOTED', 'STOPPED') and not (a.change or a.all):
             continue
         waits = (s['review'] if st == 'REVIEWING' else s['writer'] if st in ('BUILDING', 'FIXING') else None) or {}
-        step = {'READY': 'gate', 'STOPPED': 'none', 'PROMOTED': 'none'}.get(st, ALLOWED[st])
+        step = {'STOPPED': 'none', 'PROMOTED': 'none'}.get(st, ALLOWED[st])
         print(f"{n} state={st or 'UNPLANNED'} next={step} waits={waits.get('task_id', '-')} in_state={mins(s['since'])} "
               f"since_start={mins((s['first'] or {}).get('ts'))} builds={s['builds']} reviews={s['reviews']}")
     return 0
@@ -654,13 +654,37 @@ def git_ok(cwd, *args):
     return run_git(cwd, *args, check=False).returncode == 0
 
 
+def clobbered(spath, sha):
+    """The slot's untracked or ignored paths that merging sha would overwrite or remove (git merge replaces ignored files)."""
+    mt = run_git(spath, 'merge-tree', '--write-tree', 'HEAD', sha, check=False)  # first line: the merged tree, conflicts or not
+    if mt.returncode not in (0, 1):
+        fail(f'git merge-tree failed in {spath}: {flat(mt.stderr or mt.stdout)[:300]}')
+    fold = str.lower if run_git(spath, 'config', '--bool', 'core.ignorecase', check=False).stdout.strip() == 'true' else str
+    added = run_git(spath, 'diff', '-z', '--name-only', '--no-renames', '--diff-filter=A', 'HEAD', mt.stdout.split('\n', 1)[0].strip())
+    others = {fold(u.rstrip('/')): u for u in run_git(spath, 'ls-files', '-z', '--others').stdout.split('\0') if u}
+    inside = {}  # each directory holding untracked or ignored files -> those files
+    for k, u in others.items():
+        for n in range(1, k.count('/') + 1):
+            inside.setdefault(k.rsplit('/', n)[0], []).append(u)
+    hits = set()
+    for p in map(fold, filter(None, added.stdout.split('\0'))):  # the path itself or a file where it needs a directory
+        hits.update(others[q] for q in [p, *(p.rsplit('/', n)[0] for n in range(1, p.count('/') + 1))] if q in others)
+        hits.update(inside.get(p, ()))  # a directory where it needs a file
+    return sorted(hits)
+
+
 def merge_all(primary, spath, head, shas):
-    """Merge each approved commit --no-ff, in the given order, onto the slot at head; return a refusal naming conflicts, or None."""
+    """Merge each approved commit --no-ff, in the given order, onto the slot at head; return a refusal naming conflicts or the
+    untracked or ignored slot files a merge would overwrite or remove, or None."""
     # Dates fixed by the inputs: the same head and approved commits give the same merge SHAs, so a later land of the same
     # list builds the candidate whose stored gate result and owner decisions it can reuse.
     ts = max(int(t) for t in run_git(primary, 'show', '-s', '--format=%ct', head, *shas.values()).stdout.split())
     env = dict(os.environ, GIT_AUTHOR_DATE=f'{ts} +0000', GIT_COMMITTER_DATE=f'{ts} +0000')
     for ch, sha in shas.items():
+        hit = clobbered(spath, sha)
+        if hit:
+            return (f"refused: merging {ch} would overwrite or remove untracked or ignored file(s) in the staging slot: "
+                    f"{', '.join(hit[:5])}; nothing was landed")
         p = run_git(spath, 'merge', '--no-ff', '--no-edit', '-m', f'Merge {ch} ({sha[:12]}) by flow.py land', sha, check=False, env=env)
         if p.returncode:
             paths = run_git(spath, 'diff', '--name-only', '--diff-filter=U').stdout.splitlines()
@@ -668,19 +692,38 @@ def merge_all(primary, spath, head, shas):
     return None
 
 
-def park(sdir, staging, spath, head, promoted):
-    """Release land's staging lease to IDLE; unless its candidate was promoted, first reset the slot to the target's head."""
-    if not promoted:
-        run_git(spath, 'reset', '-q', '--hard', head, check=False)
-        run_git(spath, 'clean', '-fdq', check=False)
-    with locked(sdir):
+def restore(spath, head):
+    """Reset the slot to head and remove its untracked files; return why it is not clean at head, or None."""
+    for args in (('reset', '-q', '--hard', head), ('clean', '-fdq')):
+        p = run_git(spath, *args, check=False)
+        if p.returncode:
+            return f'git {args[0]}: {flat(p.stderr or p.stdout)[:300]}'
+    left = run_git(spath, 'status', '--porcelain', check=False)
+    if left.returncode or left.stdout.strip() or run_git(spath, 'rev-parse', 'HEAD', check=False).stdout.strip() != head:
+        return f'HEAD or files differ: {flat(left.stdout + left.stderr)[:300]}'
+    return None
+
+
+def park(sdir, staging, spath, head, promoted, held=True):
+    """Unless its candidate was promoted, restore the staging slot to the target's head, then release land's lease to IDLE.
+    held=False: land's prepare failed and released the lease, so only an IDLE slot is restored. A slot that is not restored
+    keeps land's lease (or takes it back), so nothing prepares or lands on it until it is repaired and released."""
+    with locked(sdir):  # held while restoring, so the lease cannot change hands meanwhile
         q_path, q, seen = load_queue_unlocked(sdir)
         ls = q['slots'].get(staging)
-        if isinstance(ls, dict) and ls.get('status') == 'IN_PROGRESS' and ls.get('ticket_id') == LAND_LEASE:
+        if not isinstance(ls, dict) or ([ls.get('status'), ls.get('ticket_id')] != ['IN_PROGRESS', LAND_LEASE] if held
+                                        else ls.get('status') != 'IDLE'):
+            return
+        bad = None if promoted else restore(spath, head)
+        if held or bad:
             for k in RELEASE_KEYS:
                 ls.pop(k, None)
-            ls.update(status='IDLE', reason=f"flow land {'promoted' if promoted else 'refused'}")
+            ls.update({'status': 'IN_PROGRESS', 'ticket_id': LAND_LEASE, 'reason': f'flow land: not restored to {head[:12]}'} if bad
+                      else {'status': 'IDLE', 'reason': f"flow land {'promoted' if promoted else 'refused'}"})
             write_json(q_path, q, backup=True, expect=seen)
+    if bad:
+        fail(f'the staging slot {spath} was not restored to {head[:12]} ({bad}); land keeps its lease: reset the slot to that head, '
+             f'then release it: cp.py "{sdir}" set slot:{staging} status=IDLE')
 
 
 def gate_kept(sdir, cand, pargs):
@@ -694,18 +737,26 @@ def gate_kept(sdir, cand, pargs):
         return False
 
 
-def prepare_staging(a, primary, cfg, staging, head, shas):
-    """Refuse paths an integration writer must regenerate, then prepare and reserve the staging slot at the target's head."""
+def prepare_staging(a, primary, sdir, cfg, staging, head, shas):
+    """Refuse paths an integration writer must regenerate, then prepare and reserve the staging slot at the target's head.
+    A prepare that fails after it moved the clean slot to that head is followed by the restoration of any later refusal."""
     for ch, sha in shas.items():
         mb = run_git(primary, 'merge-base', head, sha).stdout.strip()
         hits = any_glob_match(git_diff_names_no_renames(primary, mb, sha) + git_diff_names_no_renames(primary, mb, head),
                               cfg.get('generated_globs'))
         if hits:
             fail(f"refused: an integration writer is needed: merging {ch} meets generated path(s) {', '.join(sorted(set(hits))[:5])}")
-    with contextlib.redirect_stdout(sys.stderr):
-        slots.cmd_prepare(argparse.Namespace(repo=a.repo, primary=a.primary, slot=staging, base=head, ticket=LAND_LEASE, branch=None,
-                                             reserve=True, discard_dirty=False, force_reset_unpromoted=False))
-    return slot_path(primary, cfg, staging)
+    spath = slot_path(primary, cfg, staging)
+    st = run_git(spath, 'status', '--porcelain', check=False)  # a dirty slot is refused by prepare as it is: nothing to restore
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            slots.cmd_prepare(argparse.Namespace(repo=a.repo, primary=a.primary, slot=staging, base=head, ticket=LAND_LEASE, branch=None,
+                                                 reserve=True, discard_dirty=False, force_reset_unpromoted=False))
+    except SystemExit:
+        if not (st.returncode or st.stdout.strip()) and run_git(spath, 'rev-parse', 'HEAD', check=False).stdout.strip() == head:
+            park(sdir, staging, spath, head, False, held=False)
+        raise
+    return spath
 
 
 def cmd_land(a, primary, sdir):
@@ -735,7 +786,7 @@ def cmd_land(a, primary, sdir):
     if not all(landed(ch, sha) for ch, sha in shas.items()):
         cand = next(iter(shas.values()))
         if len(shas) > 1 or not git_ok(primary, 'merge-base', '--is-ancestor', head, cand):
-            spath = prepare_staging(a, primary, cfg, staging, head, shas)
+            spath = prepare_staging(a, primary, sdir, cfg, staging, head, shas)
         try:
             if spath:
                 err = merge_all(primary, spath, head, shas)
