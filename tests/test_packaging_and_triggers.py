@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Packaging, agentskills.io compliance, 0-hop T3 inline, standalone isolation, leak, and trigger evals."""
+import datetime
 import importlib.util
 import json
 import os
@@ -281,6 +282,43 @@ class TestPackagingAndTriggers(unittest.TestCase):
                 text = f.read().lower()
             for name in removed:
                 self.assertFalse(name in text, f'{os.path.relpath(path, REPO_ROOT)} names the removed {name!r}')
+
+    def test_changelog_headings_are_dated(self):
+        with open(os.path.join(REPO_ROOT, 'CHANGELOG.md'), encoding='utf-8') as f:
+            headings = [line for line in f.read().splitlines() if line.startswith('## [')]
+        self.assertTrue(headings, 'CHANGELOG.md has no release heading')
+        self.assertEqual(headings[0], '## [2.0.0] - 2026-12-01')
+        for heading in headings:
+            m = re.fullmatch(r'## \[\d+\.\d+\.\d+\] - (\d{4}-\d{2}-\d{2})', heading)
+            self.assertIsNotNone(m, f'release heading without a date in the form "## [x.y.z] - YYYY-MM-DD": {heading!r}')
+            try:
+                datetime.date.fromisoformat(m.group(1))
+            except ValueError:
+                self.fail(f'release heading with an impossible date: {heading!r}')
+
+    def test_changelog_has_upgrade_notes(self):
+        title = 'Upgrading from 1.2.x'
+        with open(os.path.join(REPO_ROOT, 'CHANGELOG.md'), encoding='utf-8') as f:
+            lines = f.read().splitlines()
+        self.assertTrue('## [2.0.0] - 2026-12-01' in lines, 'CHANGELOG.md has no heading "## [2.0.0] - 2026-12-01"')
+        start = lines.index('## [2.0.0] - 2026-12-01') + 1
+        end = next((i for i in range(start, len(lines)) if lines[i].startswith('## ')), len(lines))
+        section = lines[start:end]
+        subs = [i for i, line in enumerate(section) if line.startswith('### ')]
+        # Directly under the 2.0.0 heading (only blank lines between), and the next subsection is ### Added.
+        self.assertGreaterEqual(len(subs), 2, 'the 2.0.0 section needs the upgrade subsection and ### Added')
+        self.assertEqual(section[subs[0]], f'### {title}')
+        self.assertFalse(any(line.strip() for line in section[:subs[0]]), f'text stands between the 2.0.0 heading and ### {title}')
+        self.assertEqual(section[subs[1]], '### Added')
+        # Word budget, counted as whitespace-separated words from the subsection heading up to ### Added.
+        words = len(' '.join(section[subs[0]:subs[1]]).split())
+        self.assertLessEqual(words, 220, f'### {title} has {words} words (at most 220)')
+
+        # README.md points to the subsection in one sentence, by the anchor GitHub derives from its heading.
+        anchor = re.sub(r'[^a-z0-9 _-]', '', title.lower()).replace(' ', '-')
+        with open(os.path.join(REPO_ROOT, 'README.md'), encoding='utf-8') as f:
+            pointers = [line for line in f.read().splitlines() if f'(CHANGELOG.md#{anchor})' in line]
+        self.assertEqual(len(pointers), 1, f'README.md needs exactly one line that links CHANGELOG.md#{anchor}')
 
     def test_standalone_single_skill_copy_isolation(self):
         """Installing either skill alone via `npx skills add --copy` must run with zero cross-skill imports."""
