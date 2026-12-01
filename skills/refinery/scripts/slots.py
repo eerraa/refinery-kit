@@ -2,7 +2,6 @@
 """Refinery worktree pool, isolated gate runner, and atomic promotion CLI.
 
   slots.py [--repo PATH] [--primary PATH] init [--recover-anchor]
-  slots.py [--repo PATH] [--primary PATH] status
   slots.py [--repo PATH] [--primary PATH] prepare SLOT --base REF --ticket ID [--branch NAME]
            [--reserve] [--discard-dirty] [--force-reset-unpromoted]
   slots.py [--repo PATH] [--primary PATH] receipt SLOT --task-id ID --worker-sha SHA
@@ -149,45 +148,6 @@ def cmd_init(args):
 
     pin_note = f" pinned_preexisting={','.join(pinned_existing)}" if pinned_existing else ''
     print(f"[init] OK primary={primary} state={sdir} integration={integ_branch}@{integ_head[:12]} slots={','.join(slot_names)} created={','.join(created) or 'none'}{pin_note}")
-    return 0
-
-
-def cmd_status(args):
-    ctx = resolve_repo_context(args.repo, args.primary)
-    primary = ctx['primary']
-    cfg, _, gov_ref = load_trusted_governance(primary, allow_uncommitted_team=True)
-    sdir = state_dir_of(primary)
-    wt_root = resolve_worktrees_dir(primary, cfg)
-    q = None
-    if os.path.isfile(os.path.join(sdir, 'QUEUE.json')):
-        _, q, _ = load_queue_unlocked(sdir)
-    reg = [e for e in list_worktrees(primary) if not e.get('bare')]
-    reg_paths = {os.path.realpath(e['path']): e for e in reg}
-    managed = {os.path.realpath(primary)}
-    integ_br = str(cfg.get('integration_branch') or cfg.get('default_branch') or 'main')
-    integ_wt = find_checked_out_worktree_for_branch(primary, integ_br)
-    if integ_wt:
-        managed.add(integ_wt)
-
-    print(f'primary: {primary} (governance={gov_ref}, pending_journal={os.path.exists(os.path.join(sdir, JOURNAL_FILENAME))})')
-    if integ_wt and integ_wt != os.path.realpath(primary):
-        ih = run_git(integ_wt, 'rev-parse', '--short=12', 'HEAD').stdout.strip()
-        print(f'  [integration] {integ_wt} branch={integ_br} head={ih}')
-    for sname in configured_slots(cfg):
-        spath = os.path.realpath(os.path.join(wt_root, sname))
-        managed.add(spath)
-        exists = spath in reg_paths and os.path.isdir(spath)
-        br = run_git(spath, 'rev-parse', '--abbrev-ref', 'HEAD').stdout.strip() if exists else '-'
-        hd = run_git(spath, 'rev-parse', '--short=12', 'HEAD').stdout.strip() if exists else '-'
-        dirty = len([l for l in run_git(spath, 'status', '--porcelain').stdout.splitlines() if l.strip()]) if exists else -1
-        _, lease, _ = find_lease(q, sname) if q else (sname, None, True)
-        lst = lease.get('status', '-') if lease else '-'
-        tid = (lease.get('ticket_id') or '-') if lease else '-'
-        print(f'  {sname:<10} exists={str(exists):<5} branch={br:<20} head={hd:<12} dirty={dirty:<3} lease={lst} ticket={tid}')
-    for ep, entry in reg_paths.items():
-        if ep not in managed:
-            br = (entry.get('branch') or 'detached').replace('refs/heads/', '')
-            print(f"  [unmanaged] {ep} branch={br} head={str(entry.get('head') or '')[:12]}")
     return 0
 
 
@@ -409,9 +369,6 @@ def main(argv=None):
     p_init = sub.add_parser('init')
     p_init.add_argument('--recover-anchor', action='store_true')
     p_init.set_defaults(func=cmd_init)
-
-    p_st = sub.add_parser('status')
-    p_st.set_defaults(func=cmd_status)
 
     p_prep = sub.add_parser('prepare')
     p_prep.add_argument('slot')
