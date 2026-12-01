@@ -1,6 +1,6 @@
 # Harness Adapter: Codex CLI (Degraded Single-Family Mode)
 
-> **Degraded Mode Disclosure**: Codex CLI runs within a single model family (`family_independent=false`). Lead MUST disclose degraded single-family review at `RUN_START` and final close, NEVER use Lead fast-path, NEVER self-approve, and ALWAYS dispatch a fresh non-forked read-only reviewer subagent.
+> **Degraded Mode Disclosure**: Codex CLI runs within a single model family (`family_independent=false`). Lead MUST disclose degraded single-family review at `RUN_START` and final close, NEVER self-approve, and ALWAYS dispatch a fresh non-forked read-only reviewer subagent.
 
 ## 1. Detection & Preflight (Priority 4)
 - Match when Codex native `spawn_agent` tool is present and neither T3 Code (`orchestrator_capabilities`) nor Paseo (`create_agent`) is present.
@@ -17,6 +17,6 @@
 ## 3. Dispatch Signatures (`spawn_agent` v2 — Mandatory `fork_turns: "none"`)
 - **CRITICAL**: Codex v2 `spawn_agent` defaults to `fork_turns: "all"`, which leaks parent context and violates fresh-context review. **ALWAYS pass `fork_turns: "none"`** on both Writers and Reviewers!
 - Detect whether the active host exposes single-agent (`task_name`, `message`, `fork_turns: "none"`) or batch schema and pass explicit slot absolute paths in `message`.
-- **Writer / Wave Integrator**: `spawn_agent(task_name="<T>-writer", fork_turns="none", message=<slot path + base_sha + owned_paths + worker-envelope.md>)`.
-- **Independent Reviewer** (mandatory for EVERY ticket): `spawn_agent(task_name="<T>-review-r<N>", fork_turns="none", message=<read-only guardrail + acceptance criteria + git diff base..worker_sha + .refinery/review-checklist.md>)`.
-- `cp.py` enforces `family_independent=false`, distinct reviewer `task_id`, `review_sha == candidate_sha`, and one verdict per review task.
+- **Writer / Wave Integrator**: `spawn_agent(task_name="<T>-writer", fork_turns="none", message=<the writer brief path that flow.py start or fix printed>)`.
+- **Independent Reviewer** (mandatory for EVERY change): `spawn_agent(task_name="<T>-review-r<N>", fork_turns="none", message=<read-only guardrail + the review brief path that flow.py review printed + .refinery/review-checklist.md>)`.
+- The review chain records `family_independent=false` and requires a distinct reviewer `task_id`, `review_sha == candidate_sha`, and one verdict per review task.

@@ -1,6 +1,6 @@
 # `refinery-kit`
 
-A shareable, harness-agnostic [`agentskills.io`](https://agentskills.io) multi-skill platform for bootstrapping (`refinery-init`) and operating (`refinery`) repository-local **Zero-Edit Lead** multi-agent workflows — plus a lightweight, zero-ceremony `refinery-council` skill for ad-hoc committee debates and post-edit advisor verification where the Lead edits directly.
+A shareable, harness-agnostic [`agentskills.io`](https://agentskills.io) multi-skill platform for bootstrapping (`refinery-init`) and operating (`refinery`) repository-local multi-agent workflows that carry each change from a fixed contract through independent review and an isolated gate to the target branch — plus a lightweight, zero-ceremony `refinery-council` skill for ad-hoc committee debates and post-edit advisor verification where the Lead edits directly.
 
 ## Prerequisites
 
@@ -14,7 +14,7 @@ Each skill under `skills/` is **100% self-contained** (zero cross-skill imports,
 | Skill | Pattern | Role |
 | :--- | :--- | :--- |
 | **[`refinery-init`](skills/refinery-init/SKILL.md)** | Inversion + Generator | Auto-discovers repo facts (`discover.py`), runs a ≤8-question interview, previews diffs (`render.py --dry-run`), and renders/safely updates `.refinery/` governance config only (never touches runtime state or worktrees). Explicit-only. |
-| **[`refinery`](skills/refinery/SKILL.md)** | Pipeline + Tool Wrapper + Reviewer | Initializes runtime `state/` + manual worktrees (`slots.py init`), enforces v1 leases & review chains (`cp.py`), runs isolated detached gates (`slots.py gate`), promotes via old-OID CAS (`slots.py promote`), and reports metrics (`run_metrics.py`). Explicit-only. |
+| **[`refinery`](skills/refinery/SKILL.md)** | Pipeline + Tool Wrapper + Reviewer | Initializes runtime `state/` + manual worktrees (`slots.py init`), carries each change from a fixed contract to the target branch (`flow.py` `plan`, `start`, `submit`, `review`, `verdict`, `fix`, `land`; `next` and `report` read the ledger), enforces v1 leases & review chains (`cp.py`), runs isolated detached gates (`slots.py gate`), and promotes via old-OID CAS (`slots.py promote`). Explicit-only. |
 | **[`refinery-council`](skills/refinery-council/SKILL.md)** | Lightweight Council + Advisor | Markdown-only protocol for ordinary edits where the Lead writes code directly and uses peers for a 1–2 round committee debate or post-edit advisor verification (reads `~/.config/refinery/roster.json` read-only; zero `.refinery/` setup or scripts). Narrow implicit trigger by default. |
 
 ## Installation
@@ -54,15 +54,15 @@ Because model quotas and role preferences are personal, `refinery-kit` never har
 | :-: | :--- | :--- | :--- | :--- |
 | 1 | **T3 Code** | **Full** | `orchestrator_capabilities` (incl. deferred lookup / `T3_ACP_MCP_*`; 0-hop inline in `SKILL.md`) | `family_independent=true` required (`author_family != reviewer_family`) |
 | 2 | **Paseo** (`getpaseo/paseo`) | **Full** | Paseo MCP `create_agent` + `get_agent_status` / `cancel_agent` | `family_independent=true` required (`author_family != reviewer_family`) |
-| 3 | **Claude Code** | **Degraded** | Native `Agent` tool (non-forked `Plan` reviewer) | `family_independent=false` enforced; no Lead fast-path or self-approval |
-| 4 | **Codex CLI** | **Degraded** | Native `spawn_agent` (`fork_turns: "none"` + `.git` write probe) | `family_independent=false` enforced; no Lead fast-path or self-approval |
-| 5 | **Antigravity** | **Degraded** | Native `invoke_subagent` (`Workspace: "inherit"`, strictly outside T3) | `family_independent=false` enforced; no Lead fast-path or self-approval |
+| 3 | **Claude Code** | **Degraded** | Native `Agent` tool (non-forked `Plan` reviewer) | `family_independent=false` enforced; no self-approval |
+| 4 | **Codex CLI** | **Degraded** | Native `spawn_agent` (`fork_turns: "none"` + `.git` write probe) | `family_independent=false` enforced; no self-approval |
+| 5 | **Antigravity** | **Degraded** | Native `invoke_subagent` (`Workspace: "inherit"`, strictly outside T3) | `family_independent=false` enforced; no self-approval |
 
 For `/refinery`, unrecognized or ambiguous hosts fail closed (`STOP`); `refinery-council` uses any available fresh-context, same-working-tree delegation tool and stops before editing if none exists.
 
 ## Security, Compatibility & Platform Notes
 
-- **Security & Threat Model**: See [SECURITY.md](SECURITY.md) for trust boundaries, sanitized gate environments, non-recursive Windows NTFS junction cleanup, and operation-scoped `USER_DECISION` consent.
+- **Security & Threat Model**: See [SECURITY.md](SECURITY.md) for trust boundaries, sanitized gate environments, non-recursive Windows NTFS junction cleanup, operation-scoped `USER_DECISION` consent, and known limits.
 - **Frontmatter Extensions & Invocation Policy (`skills-ref` / claude.ai upload)**: All `SKILL.md` files use core `agentskills.io` frontmatter (`name`, `description`, `license`) plus allowlisted client extension keys (`argument-hint`, and `disable-model-invocation: true` on `refinery-init`/`refinery`). `refinery-init` and `refinery` are explicit-only (`allow_implicit_invocation: false` in `agents/openai.yaml`). `refinery-council` defaults to narrow implicit triggering with explicit negative boundaries (excluding quick opinions, read-only reviews, agent-sent briefs, and active `/refinery` runs); to lock `refinery-council` to explicit-only in a personal copy, add `disable-model-invocation: true` to its `SKILL.md`, set `allow_implicit_invocation: false` in its `agents/openai.yaml`, and on Antigravity (which ignores `disable-model-invocation`) also replace its description's `Use when...` sentence with an `Invoke explicitly...` guard.
 - **Windows / WSL Lock Boundary**: `cp.py` and `slots.py` use byte-0 `msvcrt.LK_NBLCK` on Windows and `fcntl.flock` on POSIX. Run all control-plane scripts from one OS side per repository.
 - **Worktree Placement**: Defaults to `.refinery/worktrees` when clean; recommends sibling `../<repo>-refinery-worktrees` when `<primary>/node_modules` or colliding scanners (Jest, Vitest, Flat ESLint, Pytest custom `norecursedirs`, Dockerfile) are detected. Isolated gates use short `<worktrees_dir>/.g-<8hex>` paths to stay within Windows path-length limits.

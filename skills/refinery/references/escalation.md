@@ -1,34 +1,26 @@
-# Blocker Escalation, Provider Failover & Restart Recovery
+# Escalation (`refinery`)
 
-Load this reference when a ticket hits `REWORK` cap 2, a blocker stalls progress, a provider fails, or a session resumes after interruption.
+## 1. What stops a change
+- A second review that does not approve stops the change; there is no third round.
+- Run `flow.py stop C --reason TEXT` when the writer returns `BLOCKED`, the contract proves wrong, no eligible reviewer is left, or the model that `start`, `fix` or `review` recorded cannot run (never dispatch another model under that record).
+- A stopped change accepts only `next`: plan the remaining work as a new change with a new id.
 
-## 1. Blocker Classification (Before Any Escalation)
-1. **Evidence-Limited** *(unobserved failure, e.g., device-only, flaky CI, or remote runtime bug that local checks cannot reproduce)*:
-   - Localize only enough to narrow the fault (e.g., one bisect against a known-good base), then stop localizing.
-   - Dispatch one single-question diagnostic build recording **both sides** of the failing exchange.
-   - Never promote diagnostic-only revisions; keep them on `probe/*` branches and archive captures before recycling the slot.
-   - Run diagnostic review in parallel: data-invalidating flaws stop the run; other notes gate only interpreting the capture.
-   - Feed the measured constraint into a fail-first local test before implementing a fix.
-2. **Reasoning-Limited** *(evidence exists; root cause or design is contested)*:
-   - An attempt counts ONLY when backed by concrete evidence testing a distinct root-cause hypothesis (reruns, syntax fixes, and guesses do not count).
-   - Attempts 1–2: Lead scopes distinct hypotheses and executes via worker slots (no advisor).
-   - After 3 failed distinct attempts: consult one cross-family advisor (Full mode) or fresh-context diagnostic subagent (Degraded mode) with symptoms, evidence, file paths, and what each attempt tested (no diagnosis anchoring).
-   - After 4th distinct failure (or on user request): run a 3-peer committee (Full mode: two cross-family advisors in parallel, up to 2 rebuttal rounds as fresh dispatches; Degraded mode: escalate to user with complete evidence summary).
+## 2. What goes to the owner
+Record only the owner's own decision: `cp.py "<state>" event USER_DECISION decision=APPROVE action=<action> <field> what="<the owner's words>"`.
+- `promote-protected candidate_sha=<sha>`: promotion to a protected branch.
+- `governance-change candidate_sha=<sha>`: a candidate that changes `.refinery/`, landed with `--allow-governance-change`.
+- `contract-change contract_sha256=<sha>`: a new contract for a started change.
+- `rework-past-cap ticket=<T>`: each rework unit past two (a writer dispatch after the ticket's first receipt, or a review of a commit under `REWORK`); only hand-dispatched tickets get there.
+- `anchor-drift` or `recover-anchor` naming each new hash: private-mode governance changed or its anchor is lost; then `slots.py init` (`--recover-anchor` for recovery).
+- Product choices and scope beyond a contract.
 
-## 2. Drift & Budget Hygiene
-- Every blocked ticket must record an `open_question`; skip steps that do not move it (no confidence re-runs or re-testing settled premises).
-- Pre-existing unrelated defects get separate tickets and block only if they invalidate current measurements.
-- Never cut required verification to fit a timeout or resource budget — name the binding budget and split the work cleanly.
+## 3. Hand-driven wave path
+For merges that `flow.py land` refuses (conflicts, `generated_globs` paths), with `<W>` a new wave ticket, `<head>` the target's head and `C1=<sha1>,...` the READY changes with their last submitted commits:
+1. `slots.py prepare staging --base <head> --ticket <W> --reserve`, then `cp.py "<state>" event DISPATCH ticket=<W> task_id=<W>-w1 role=implementation model="<m>" slot=staging`.
+2. Dispatch a writer that merges each approved commit there with `git merge --no-ff`, resolves conflicts, regenerates the `generated_globs` files once and commits `<wave>`; record `slots.py receipt staging --task-id <W>-w1 --worker-sha <wave>`.
+3. Dispatch a fresh reviewer (on Full hosts of another family than the writer's) for `<wave>` and record the `cp.py` events `DISPATCH ticket=<W> task_id=<W>-r1 role=review model="<m>" slot=staging-readonly review_sha=<wave>`, `RECEIPT ticket=<W> task_id=<W>-r1 status=<verdict>` and `REVIEW ticket=<W> task_id=<W>-r1 candidate_sha=<wave> verdict=<verdict>`.
+4. After `APPROVED`: `slots.py gate --candidate <wave> --base <head> --tickets C1=<sha1>,...`, then `slots.py promote --candidate <wave> --expected-head <head> --tickets C1=<sha1>,... --wave-ticket <W>`.
+5. `flow.py land C1 ...` (same `--target`) records the changes as PROMOTED.
 
-## 3. Provider Outage / Refusal Failover
-- On provider outage or refusal, re-dispatch the same role on another available model while preserving `author_family != reviewer_family` on Full hosts, log `ESCALATION`, and notify the user.
-- If no cross-family reviewer is available on a Full host, **STOP and report** — never silently degrade to same-family approval.
-
-## 4. Restart & Compaction Recovery
-1. Inspect live control-plane state and worktrees first:
-   - `python3 "<skill-dir>/scripts/cp.py" "<state>" show`
-   - `python3 "<skill-dir>/scripts/slots.py" --repo "<repo>" status`
-2. If `.promote.journal.json` exists, run `check.py --repo "<repo>" --reconcile` (stops safely if target ref drifted to an unexpected third OID).
-3. On T3 Code after a `server restart` notice: call `task_status` **once** on in-flight `taskId`s and inspect `git log -1` / `git status -sb` in assigned slots to salvage committed `worker_sha`s before releasing leases or re-dispatching.
-4. Salvage any already-committed `worker_sha` or `approved_sha` before preparing/resetting slots.
-5. Recording `RUN_START` after a restart does not invalidate earlier reviews.
+## 4. Restart
+Before preparing a slot, run `flow.py next`, `cp.py "<state>" show` (slot leases) and `check.py --strict` (a pending promotion journal: `check.py --reconcile`), and submit commits writers already made. A new `RUN_START` keeps earlier reviews valid.

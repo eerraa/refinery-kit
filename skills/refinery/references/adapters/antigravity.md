@@ -2,7 +2,7 @@
 
 > **CRITICAL BOUNDARY**: Use this adapter **ONLY** when running standalone Antigravity **outside** T3 Code (`orchestrator_capabilities` is absent). When running Antigravity **inside** T3 Code, Priority 1 (T3 Code) wins and `invoke_subagent` is strictly forbidden.
 >
-> **Degraded Mode Disclosure**: Standalone Antigravity runs within a single model family (`family_independent=false`). Lead MUST disclose degraded single-family review at `RUN_START` and final close, NEVER use Lead fast-path, NEVER self-approve, and ALWAYS dispatch a fresh read-only reviewer subagent.
+> **Degraded Mode Disclosure**: Standalone Antigravity runs within a single model family (`family_independent=false`). Lead MUST disclose degraded single-family review at `RUN_START` and final close, NEVER self-approve, and ALWAYS dispatch a fresh read-only reviewer subagent.
 
 ## 1. Detection & Discovery (Priority 5)
 - Match when `invoke_subagent` is present AND `orchestrator_capabilities` (including deferred lookup / ACP env) is absent AND Paseo `create_agent` is absent.
@@ -16,8 +16,8 @@
 ## 3. Dispatch & Cancellation Signatures
 Detect whether the host exposes single-subagent (`{TypeName, Role, Prompt, Workspace}`) or batch (`{Subagents: [...]}`) parameter schema:
 - **Writer / Wave Integrator**:
-  - `TypeName: "self"`, `Workspace: "inherit"`, `Role: "Slot Worker (<slot>)"`, `Prompt`: explicit slot absolute path, `base_sha`, `owned_paths`, and `.refinery/worker-envelope.md` (including Step 1 git-write probe & Child Role Guard).
-- **Independent Reviewer** (mandatory for EVERY ticket):
-  - `TypeName: "research"` *(read-only sandbox, no edits)*, `Workspace: "inherit"`, `Role: "Independent Reviewer (<ticket>)"`, `Prompt`: acceptance criteria, `git diff <base>..<worker_sha>` inside the slot path, and `.refinery/review-checklist.md`.
+  - `TypeName: "self"`, `Workspace: "inherit"`, `Role: "Slot Worker (<slot>)"`, `Prompt`: the writer brief path that `flow.py start` or `fix` printed (it names the slot's absolute path, branch, base commit and `.refinery/worker-envelope.md`, whose Step 1 git-write probe and Child Role Guard apply).
+- **Independent Reviewer** (mandatory for EVERY change):
+  - `TypeName: "research"` *(read-only sandbox, no edits)*, `Workspace: "inherit"`, `Role: "Independent Reviewer (<change>)"`, `Prompt`: the review brief path that `flow.py review` printed and `.refinery/review-checklist.md`.
 - **Cancellation**: Cancel unneeded or superseded subagents via `manage_subagents(Action="kill", ConversationIds=[...])`.
-- `cp.py` enforces `family_independent=false`, distinct reviewer `task_id`, `review_sha == candidate_sha`, and one verdict per review task.
+- The review chain records `family_independent=false` and requires a distinct reviewer `task_id`, `review_sha == candidate_sha`, and one verdict per review task.
