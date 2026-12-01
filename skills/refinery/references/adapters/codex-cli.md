@@ -17,6 +17,6 @@
 ## 3. Dispatch Signatures (`spawn_agent` v2 — Mandatory `fork_turns: "none"`)
 - **CRITICAL**: Codex v2 `spawn_agent` defaults to `fork_turns: "all"`, which leaks parent context and violates fresh-context review. **ALWAYS pass `fork_turns: "none"`** on both Writers and Reviewers!
 - Detect whether the active host exposes single-agent (`task_name`, `message`, `fork_turns: "none"`) or batch schema and pass explicit slot absolute paths in `message`.
-- **Writer / Wave Integrator**: `spawn_agent(task_name="<T>-writer", fork_turns="none", message=<the writer brief path that flow.py start or fix printed>)`.
+- **Writer / Wave Integrator**: `spawn_agent(task_name="<T>-writer", fork_turns="none", message=<the writer brief path that flow.py start or fix printed>)`; a wave integrator's `message` is a brief the Lead writes with the staging slot's absolute path and branch, `<head>`, the approved commits to merge, the `generated_globs` to regenerate and `.refinery/worker-envelope.md` ([escalation.md](../escalation.md) §3), because `flow.py start` and `fix` refuse the staging slot.
 - **Independent Reviewer** (mandatory for EVERY change): `spawn_agent(task_name="<T>-review-r<N>", fork_turns="none", message=<read-only guardrail + the review brief path that flow.py review printed + .refinery/review-checklist.md>)`.
 - The review chain records `family_independent=false` and requires a distinct reviewer `task_id`, `review_sha == candidate_sha`, and one verdict per review task.

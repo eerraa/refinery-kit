@@ -13,7 +13,7 @@
 
 ## 3. Dispatch Signatures (Non-Forked Fresh Contexts)
 - **Writer / Wave Integrator**:
-  - Call `Agent` with a fresh non-forked general-purpose subagent (never fork the Lead conversation), `run_in_background: true` for parallel disjoint slots when supported, passing the writer brief path (it names the slot, branch, base commit and `.refinery/worker-envelope.md`).
+  - Call `Agent` with a fresh non-forked general-purpose subagent (never fork the Lead conversation), `run_in_background: true` for parallel disjoint slots when supported, passing the writer brief path (it names the slot, branch, base commit and `.refinery/worker-envelope.md`). `flow.py start` and `fix` refuse the staging slot, so a wave integrator gets a brief the Lead writes with the staging slot's absolute path and branch, `<head>`, the approved commits to merge, the `generated_globs` to regenerate and `.refinery/worker-envelope.md` ([escalation.md](../escalation.md) §3).
 - **Independent Reviewer** (mandatory for EVERY change):
   - Call `Agent` with **`subagent_type: "Plan"`** (read-only, non-forked fresh context, retains parent model reasoning capability — do not use search-oriented `Explore`).
   - Provide ONLY the review brief path that `flow.py review` printed and `.refinery/review-checklist.md` (zero author reasoning history).

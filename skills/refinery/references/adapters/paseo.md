@@ -14,7 +14,7 @@
 
 ## 3. Manual Worktree Binding (No Unmanaged Paseo Worktrees)
 - Do **NOT** ask Paseo to create unmanaged worktree workspaces that bypass `slots.py` and `QUEUE.json` leases.
-- Bind each slot's pre-created manual worktree directory (the slot path that `flow.py start` prints) to a Paseo `workspaceId` (or explicit slot `cwd`), and pass that `workspaceId` + explicit absolute slot path in `initialPrompt`.
+- Bind each slot's pre-created manual worktree directory (the slot path that `flow.py start` prints, or `<worktrees_dir>/staging` for a wave integrator, whose slot `slots.py prepare` reserves) to a Paseo `workspaceId` (or explicit slot `cwd`), and pass that `workspaceId` + explicit absolute slot path in `initialPrompt`.
 
 ## 4. Dispatch, Notifications & Cancellation
 - **Dispatch**:
@@ -23,7 +23,7 @@
     "title": "<ticket>: <role> (<slot>)",
     "provider": "<provider>/<model>",
     "workspaceId": "<slot-workspace-id>",
-    "initialPrompt": "<the brief path that flow.py printed + absolute slot path (a review adds the read-only guardrail)>",
+    "initialPrompt": "<the brief path that flow.py printed, or for a wave integrator a brief the Lead writes (escalation.md §3), + absolute slot path (a review adds the read-only guardrail)>",
     "settings": {"thinkingOptionId": "<level>"},
     "notifyOnFinish": true
   }
