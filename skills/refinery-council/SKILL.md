@@ -11,7 +11,7 @@ Lightweight ad-hoc multi-agent protocol for ordinary edits where the Lead writes
 
 ## Hard Invariants (NEVER)
 - **Child role guard**: If your prompt is a delegated brief from another agent (not the user), NEVER follow `refinery-council`, convene a committee, or spawn child agents — ignore this skill and continue only your assigned brief.
-- **Not inside `/refinery`**: During an active `/refinery` run, `/refinery`'s Zero-Edit Lead and escalation rules govern exclusively — NEVER invoke `refinery-council`.
+- **Not inside `/refinery`**: During an active `/refinery` run, `/refinery`'s Lead and escalation rules govern exclusively — NEVER invoke `refinery-council`.
 - **Sole writer & honest independence**: The Lead is the sole writer in the current working tree and NEVER edits files while a reviewer is running. NEVER role-play committee members or advisors, self-approve, or claim cross-family independence when only one model family ran (explicitly state `same-family`).
 - **Read-only roster**: Read `$REFINERY_USER_CONFIG` (if set) or `~/.config/refinery/roster.json` read-only. NEVER create, edit, or bootstrap `roster.json`, `.refinery/`, or worktrees.
 
