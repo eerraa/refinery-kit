@@ -75,15 +75,14 @@ class TestEnforcedControlPlane(unittest.TestCase):
         self.assertEqual(run_tool(CP_PY, fresh, 'init').returncode, 0)
         with open(os.path.join(fresh, 'QUEUE.json'), encoding='utf-8') as f:
             q = json.load(f)
-        self.assertEqual(q, {'control_plane': 'refinery', 'schema_version': 1, 'integration_head': None, 'slots': {}, 'tickets': []})
+        self.assertEqual(q, {'control_plane': 'refinery', 'schema_version': 1, 'integration_head': None, 'slots': {}})
         # Re-init refused
         self.assertNotEqual(run_tool(CP_PY, fresh, 'init').returncode, 0)
 
-        # Reserved event & queue & ticket fields refused
+        # Reserved event & queue fields refused
         for args in (
             ('event', 'DECISION', 'what=x', 'event=REVIEW'),
             ('event', 'DECISION', 'what=x', 'ts.nested=1'),
-            ('add', 'T1', 'id=T2'),
             ('set', 'queue', 'control_plane=other'),
             ('set', 'queue', 'schema_version:=2'),
             ('set', 'queue', 'integration_head=abc'),
@@ -141,17 +140,84 @@ class TestEnforcedControlPlane(unittest.TestCase):
         self.assertEqual(run_tool(CP_PY, self.tmp, 'event', 'RECEIPT', 'ticket=T1', 'task_id=t-pin', 'status=APPROVED').returncode, 0)
         self.assertEqual(self.load_q()['slots']['w1']['status'], 'PINNED')
 
-    def test_6_add_refuses_ticket_id_kept_in_archive_file(self):
-        with open(os.path.join(self.tmp, 'QUEUE.archive.json'), 'w', encoding='utf-8') as f:
-            json.dump({'schema_version': 1, 'tickets': [{'id': 'DONE1', 'status': 'PROMOTED'}]}, f)
+    def test_ticket_commands_are_gone(self):
+        # A queue an older release left may hold tickets: no command reads or writes them.
+        tickets = [{'id': 'T1', 'title': 'old work', 'status': 'IN_PROGRESS', 'worker_sha': None, 'approved_sha': None}]
+        q = self.load_q()
+        q.update(tickets=tickets, integration_head='a' * 40)
+        with open(self.q_path, 'w', encoding='utf-8') as f:
+            json.dump(q, f, indent=2)
 
-        # Shadowing archived ticket id refused
-        r2 = run_tool(CP_PY, self.tmp, 'add', 'DONE1')
-        self.assertNotEqual(r2.returncode, 0)
-        self.assertIn('QUEUE.archive.json', r2.stderr)
+        def snap():
+            out = []
+            for p in (self.q_path, self.l_path):
+                with open(p, 'rb') as f:
+                    out.append(f.read())
+            return out
+        before = snap()
+        for args, needle in ((('add', 'T2'), "unknown command 'add'"), (('add', 'T2', 'title=x'), "unknown command 'add'"),
+                             (('set', 'T1', 'status=DONE'), "cannot set 'T1': QUEUE.json keeps no tickets"),
+                             (('set', 'T2', 'title=x'), "cannot set 'T2': QUEUE.json keeps no tickets"),
+                             (('show', 'all'), 'QUEUE.json keeps no tickets'), (('show', 'T1'), 'QUEUE.json keeps no tickets')):
+            r = run_tool(CP_PY, self.tmp, *args)
+            self.assertEqual(r.returncode, 2, args)
+            self.assertIn(needle, r.stderr, args)
+        self.assertEqual(snap(), before)
+        self.assertIn('usage: cp.py DIR (init|show|set|event) ...', run_tool(CP_PY, self.tmp).stderr)
+
+        # show prints the integration head and the slots; set slot:, show slot:, event and init stay.
+        r = run_tool(CP_PY, self.tmp, 'show')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ['control_plane refinery schema_version 1', f"integration_head {'a' * 12}",
+                                                 'slot staging: IDLE  init', 'slot w1: IDLE  init', 'slot w2: IDLE  init'])
+        self.assertEqual(run_tool(CP_PY, self.tmp, 'set', 'slot:w1', 'status=PINNED', 'ticket_id=T1', 'release_on=owner verdict').returncode, 0)
+        r = run_tool(CP_PY, self.tmp, 'show', 'slot:w1')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)['w1']['status'], 'PINNED')
+        self.assertEqual(run_tool(CP_PY, self.tmp, 'event', 'DECISION', 'what=x').returncode, 0)
+        self.assertEqual(self.load_q()['tickets'], tickets)
+
+        # Promotion records the PROMOTE row and integration head and writes no ticket status or approved_sha.
+        sys.path.insert(0, REF_SCRIPTS)
+        import _promote as ref_promote  # noqa: E402
+        import _state as ref_state  # noqa: E402
+        cand = 'b' * 40
+        ref_promote.record_promotion_state_unlocked(self.tmp, {
+            'candidate_sha': cand, 'expected_head': 'a' * 40, 'target_branch': 'main', 'is_integration_branch': True,
+            'ticket_shas': {'T1': cand}, 'family_independent': True})
+        self.assertEqual((self.load_q()['integration_head'], self.load_q()['tickets']), (cand, tickets))
+        with open(self.l_path, encoding='utf-8') as f:
+            promote = [json.loads(ln) for ln in f if ln.strip()][-1]
+        self.assertEqual((promote['event'], promote['candidate_sha'], promote['tickets']), ('PROMOTE', cand, {'T1': cand}))
+        for name in ('find_ticket', 'load_archive_unlocked', 'TICKET_FIELDS', 'DEFAULT_ARCHIVE_STATUSES'):
+            self.assertFalse(hasattr(ref_state, name), name)
+            self.assertFalse(hasattr(ref_promote, name), name)
+
+        # flow.py plan writes the contract and its ledger row and leaves QUEUE.json alone.
+        repo = os.path.realpath(tempfile.mkdtemp(prefix='refinery-plan-'))
+        self.addCleanup(lambda: _rmtree_force(repo))
+        subprocess.run(['git', 'init', '-q', repo], check=True, capture_output=True)
+        sdir = os.path.join(repo, '.refinery', 'state')
+        self.assertEqual(run_tool(CP_PY, sdir, 'init').returncode, 0)
+        with open(os.path.join(sdir, 'QUEUE.json'), 'rb') as f:
+            queue = f.read()
+        contract = os.path.join(repo, 'C1.json')
+        with open(contract, 'w', encoding='utf-8') as f:
+            json.dump({'change': 'C1', 'goal': 'Add a helper.', 'scope': ['app.py'], 'tests': [],
+                       'criteria': [{'id': 'R1', 'by': 'review', 'text': 'The helper works.'}]}, f)
+        r = run_tool(FLOW_PY, '--repo', repo, 'plan', contract)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(os.path.join(sdir, 'QUEUE.json'), 'rb') as f:
+            self.assertEqual(f.read(), queue)
+        with open(os.path.join(sdir, 'MERGE_LEDGER.jsonl'), encoding='utf-8') as f:
+            plan = [json.loads(ln) for ln in f if ln.strip()][-1]
+        self.assertEqual((plan['event'], plan['ticket'], plan['flow']), ('DECISION', 'C1', 'plan'))
 
     def test_removed_commands_are_unknown(self):
-        self.assertEqual(run_tool(CP_PY, self.tmp, 'add', 'T1', 'status=DONE', 'detail=details/T1.json').returncode, 0)
+        q = self.load_q()
+        q['tickets'] = [{'id': 'T1', 'status': 'DONE', 'detail': 'details/T1.json'}]
+        with open(self.q_path, 'w', encoding='utf-8') as f:
+            json.dump(q, f, indent=2)
         state = [os.path.join(self.tmp, n) for n in ('QUEUE.json', 'MERGE_LEDGER.jsonl')]
 
         def snap():
@@ -242,15 +308,6 @@ class TestEnforcedControlPlane(unittest.TestCase):
         r = run_tool(CP_PY, sdir, 'show')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('slot w1: PINNED OPEN1 waiting', r.stdout)
-        self.assertIn('OPEN1: IN_PROGRESS', r.stdout)
-        r_all = run_tool(CP_PY, sdir, 'show', 'all')
-        self.assertEqual(r_all.returncode, 0, r_all.stderr)
-        self.assertIn('OPEN1: IN_PROGRESS', r_all.stdout)
-        self.assertIn(f'DONE1: PROMOTED {sha[:12]} finished work', r_all.stdout)
-        self.assertNotIn('ARCH1', r.stdout + r_all.stdout)
-        r_t = run_tool(CP_PY, sdir, 'show', 'OPEN1')
-        self.assertEqual(r_t.returncode, 0, r_t.stderr)
-        self.assertEqual(json.loads(r_t.stdout)['detail'], 'details/OPEN1.json')
 
         for args in (('next',), ('next', '--all')):
             r_n = run_tool(FLOW_PY, '--repo', repo, *args)
@@ -293,12 +350,11 @@ class TestEnforcedControlPlane(unittest.TestCase):
         self.assertEqual(rec['author_family'], 'google')
         self.assertEqual(rec['reviewer_family'], 'openai')
 
-        # Degraded host blocks lead_fast_path & forged family_independent=true
+        # Degraded host blocks forged family_independent=true
         self.assertEqual(run_tool(CP_PY, self.tmp, 'event', 'RUN_START', 'harness=claude-code', 'lead_model=claude-opus', 'goal=deg').returncode, 0)
         self._reserve_slot('w2', 'T3')
         self.assertEqual(run_tool(CP_PY, self.tmp, 'event', 'DISPATCH', 'ticket=T3', 'task_id=w-3', 'role=implementation', 'model=claude-opus', 'slot=w2').returncode, 0)
         self.assertEqual(run_tool(CP_PY, self.tmp, 'event', 'RECEIPT', 'ticket=T3', 'task_id=w-3', 'status=READY', f'worker_sha={sha2}').returncode, 0)
-        self.assertNotEqual(run_tool(CP_PY, self.tmp, 'event', 'REVIEW', 'ticket=T3', f'candidate_sha={sha2}', 'verdict=APPROVED', 'lead_fast_path:=true').returncode, 0)
         self.assertEqual(run_tool(CP_PY, self.tmp, 'event', 'DISPATCH', 'ticket=T3', 'task_id=r-3', 'role=review', 'model=claude-opus', 'slot=w2-readonly', f'review_sha={sha2}').returncode, 0)
         self.assertEqual(run_tool(CP_PY, self.tmp, 'event', 'RECEIPT', 'ticket=T3', 'task_id=r-3', 'status=APPROVED').returncode, 0)
         self.assertNotEqual(run_tool(CP_PY, self.tmp, 'event', 'REVIEW', 'ticket=T3', 'task_id=r-3', f'candidate_sha={sha2}', 'verdict=APPROVED', 'family_independent:=true').returncode, 0)
@@ -315,7 +371,7 @@ class TestEnforcedControlPlane(unittest.TestCase):
         # Foreign schema_version=2 queue without control_plane="refinery" refused on ALL commands
         with open(os.path.join(foreign, 'QUEUE.json'), 'w', encoding='utf-8') as f:
             json.dump({'schema_version': 2, 'workflow_id': 'legacy', 'tickets': []}, f)
-        for cmd in (('show',), ('add', 'T1'), ('event', 'DECISION', 'what=x')):
+        for cmd in (('show',), ('set', 'slot:w1', 'status=IDLE'), ('event', 'DECISION', 'what=x')):
             r = run_tool(CP_PY, foreign, *cmd)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn('not a Refinery queue', r.stderr)
@@ -334,7 +390,7 @@ class TestEnforcedControlPlane(unittest.TestCase):
             self.assertNotEqual(probe.returncode, 0)
             self.assertIn('timed out waiting for lock', probe.stderr)
 
-    def test_10_review_executed_model_duplicate_rework_fastpath_wrong_ticket_and_gate_lock(self):
+    def test_10_review_executed_model_duplicate_rework_wrong_ticket_and_gate_lock(self):
         sha1 = '3' * 40
         sha2 = '4' * 40
         self.assertEqual(run_tool(CP_PY, self.tmp, 'event', 'RUN_START', 'harness=t3-code', 'lead_model=claude-opus', 'goal=r1').returncode, 0)
@@ -356,8 +412,7 @@ class TestEnforcedControlPlane(unittest.TestCase):
         self.assertNotEqual(r_same.returncode, 0)
         self.assertIn('family_independent=true', r_same.stderr)
 
-        # 3. REWORK by distinct family (claude) succeeds, duplicate REVIEW for same task_id refused,
-        #    and Lead fast-path is forbidden for TR1 after REWORK even on a new commit sha2!
+        # 3. REWORK by distinct family (claude) succeeds, duplicate REVIEW for same task_id refused.
         self.assertEqual(run_tool(CP_PY, self.tmp, 'event', 'DISPATCH', 'ticket=TR1', 'task_id=rr-rw', 'role=review', 'model=claude-opus', 'slot=w1-readonly', f'review_sha={sha1}').returncode, 0)
         self.assertEqual(run_tool(CP_PY, self.tmp, 'event', 'RECEIPT', 'ticket=TR1', 'task_id=rr-rw', 'status=REWORK').returncode, 0)
         self.assertEqual(run_tool(CP_PY, self.tmp, 'event', 'REVIEW', 'ticket=TR1', 'task_id=rr-rw', f'candidate_sha={sha1}', 'verdict=REWORK').returncode, 0)
@@ -368,18 +423,12 @@ class TestEnforcedControlPlane(unittest.TestCase):
         self._reserve_slot('w1', 'TR1')
         self.assertEqual(run_tool(CP_PY, self.tmp, 'event', 'DISPATCH', 'ticket=TR1', 'task_id=tw-r2', 'role=implementation', 'model=gemini-pro', 'slot=w1').returncode, 0)
         self.assertEqual(run_tool(CP_PY, self.tmp, 'event', 'RECEIPT', 'ticket=TR1', 'task_id=tw-r2', 'status=READY', f'worker_sha={sha2}').returncode, 0)
-        r_fp = run_tool(CP_PY, self.tmp, 'event', 'REVIEW', 'ticket=TR1', f'candidate_sha={sha2}', 'verdict=APPROVED', 'lead_fast_path:=true')
-        self.assertNotEqual(r_fp.returncode, 0)
-        self.assertIn('after a prior REWORK', r_fp.stderr)
 
-        # 3b. Cross-RUN_START REWORK persistence + single-use reviewer task_id + post-DISPATCH causality:
+        # 3b. After a new RUN_START: single-use reviewer task_id + post-DISPATCH causality:
         self.assertEqual(run_tool(CP_PY, self.tmp, 'event', 'RUN_START', 'harness=t3-code', 'lead_model=claude-opus', 'goal=new-session').returncode, 0)
         self._reserve_slot('w1', 'TR1')
         self.assertEqual(run_tool(CP_PY, self.tmp, 'event', 'DISPATCH', 'ticket=TR1', 'task_id=tw-r3', 'role=implementation', 'model=gemini-pro', 'slot=w1').returncode, 0)
         self.assertEqual(run_tool(CP_PY, self.tmp, 'event', 'RECEIPT', 'ticket=TR1', 'task_id=tw-r3', 'status=READY', f'worker_sha={sha2}').returncode, 0)
-        r_fp_xrun = run_tool(CP_PY, self.tmp, 'event', 'REVIEW', 'ticket=TR1', f'candidate_sha={sha2}', 'verdict=APPROVED', 'lead_fast_path:=true')
-        self.assertNotEqual(r_fp_xrun.returncode, 0)
-        self.assertIn('after a prior REWORK', r_fp_xrun.stderr)
 
         # Reusing reviewer task_id rr-rw on a DIFFERENT sha2 MUST be refused (single-use reviewer task_id)
         self.assertEqual(run_tool(CP_PY, self.tmp, 'event', 'DISPATCH', 'ticket=TR1', 'task_id=rr-rw', 'role=review', 'model=claude-opus', 'slot=w1-readonly', f'review_sha={sha2}').returncode, 0)
@@ -507,7 +556,6 @@ class TestReviewRecordIntegrity(unittest.TestCase):
 
     def test_ra_a1_a2_review_chain_survives_later_run_start(self):
         sha = '1' * 40
-        sha_fp = '2' * 40
         # R-A / A1: approved chain in run 1 survives a later RUN_START on the promote path.
         self.assertEqual(self._cp('event', 'RUN_START', 'harness=t3-code', 'lead_model=claude-opus', 'goal=s1').returncode, 0)
         self._reserve_slot('w1', 'T1')
@@ -521,22 +569,12 @@ class TestReviewRecordIntegrity(unittest.TestCase):
         self.assertIsNone(err1)
         self.assertTrue(info1['family_independent'])
 
-        # Fast-path approval under run 1 (lead=claude-opus vs author=openai).
-        self._reserve_slot('w2', 'T2')
-        self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=T2', 'task_id=w-2', 'role=implementation', 'model=openai/gpt-pro', 'slot=w2').returncode, 0)
-        self.assertEqual(self._cp('event', 'RECEIPT', 'ticket=T2', 'task_id=w-2', 'status=READY', f'worker_sha={sha_fp}').returncode, 0)
-        self.assertEqual(self._cp('event', 'REVIEW', 'ticket=T2', f'candidate_sha={sha_fp}', 'verdict=APPROVED', 'lead_fast_path:=true').returncode, 0)
-
-        # Second RUN_START with lead_model in the author's family (openai): both T1 and T2 still resolve under run 1 (A1, A2).
+        # Second RUN_START with lead_model in the author's family (openai): T1 still resolves under run 1 (A1).
         self.assertEqual(self._cp('event', 'RUN_START', 'harness=t3-code', 'lead_model=openai/gpt-pro', 'goal=s2').returncode, 0)
         rows = self._load_rows()
         info_after, err_after = self.review.resolve_review(rows, 'T1', sha)
         self.assertIsNone(err_after)
         self.assertTrue(info_after['family_independent'])
-        info_fp, err_fp = self.review.resolve_review(rows, 'T2', sha_fp)
-        self.assertIsNone(err_fp)
-        self.assertTrue(info_fp['family_independent'])
-        self.assertEqual(info_fp['reviewer_family'], 'claude')
 
         # A2: a row that no RUN_START precedes is not a chain row.
         sha_pre = '3' * 40
@@ -654,13 +692,6 @@ class TestReviewRecordIntegrity(unittest.TestCase):
                 self.assertIsNone(err_noreq)
                 self.assertFalse(info_noreq['family_independent'])
 
-        # Degraded writer + Full lead_fast_path must also be refused
-        fp_prefix = [rs_deg, w_disp, w_rcpt, rs_full]
-        fp_rev = {'event': 'REVIEW', 'ticket': 'T1', 'candidate_sha': sha, 'verdict': 'APPROVED', 'lead_fast_path': True}
-        info_fp, err_fp = self.review.resolve_review(fp_prefix, 'T1', sha, pending_review=fp_rev, require_full_independence=True)
-        self.assertIsNone(info_fp)
-        self.assertIsNotNone(err_fp)
-
     def test_rb_b1_b2_b3_b4_author_union_and_evidence_role(self):
         sha1 = '9' * 40
         sha2 = 'a' * 40
@@ -685,40 +716,6 @@ class TestReviewRecordIntegrity(unittest.TestCase):
         self.assertNotEqual(r_ref.returncode, 0)
         self.assertIn('google', r_ref.stderr)
         self.assertIn('openai', r_ref.stderr)
-
-        # B4: lead_fast_path with lead_model=gemini-pro (in writer union {google, openai}) is refused naming both
-        r_fp_bad = self._cp('event', 'REVIEW', 'ticket=TRB1', f'candidate_sha={sha1}', 'verdict=APPROVED', 'lead_fast_path:=true')
-        self.assertNotEqual(r_fp_bad.returncode, 0)
-        self.assertIn('google', r_fp_bad.stderr)
-        self.assertIn('openai', r_fp_bad.stderr)
-
-        # B4: lead_fast_path with lead_model outside writer union (claude) succeeds and records author_families
-        rows_fp_ok = [
-            {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'claude-opus'},
-            {'event': 'DISPATCH', 'ticket': 'TFP', 'task_id': 'wfp1', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
-            {'event': 'RECEIPT', 'ticket': 'TFP', 'task_id': 'wfp1', 'status': 'READY', 'worker_sha': sha1},
-            {'event': 'DISPATCH', 'ticket': 'TFP', 'task_id': 'wfp2', 'role': 'test', 'model': 'gemini-pro', 'slot': 'w1'},
-            {'event': 'RECEIPT', 'ticket': 'TFP', 'task_id': 'wfp2', 'status': 'READY', 'worker_sha': sha1},
-        ]
-        info_fp_ok, err_fp_ok = self.review.resolve_review(
-            rows_fp_ok, 'TFP', sha1,
-            pending_review={'event': 'REVIEW', 'ticket': 'TFP', 'candidate_sha': sha1, 'verdict': 'APPROVED', 'lead_fast_path': True},
-        )
-        self.assertIsNone(err_fp_ok)
-        self.assertTrue(info_fp_ok['family_independent'])
-        self.assertEqual(info_fp_ok['author_family'], 'openai')
-        self.assertEqual(info_fp_ok['author_families'], ['google', 'openai'])
-
-        # B4: lead_fast_path where lead_family equals earliest writer (openai) and differs from latest (google) must be refused naming both
-        rows_fp_earliest = [dict(r) for r in rows_fp_ok]
-        rows_fp_earliest[0] = {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'openai/gpt-pro'}
-        info_fp_earliest, err_fp_earliest = self.review.resolve_review(
-            rows_fp_earliest, 'TFP', sha1,
-            pending_review={'event': 'REVIEW', 'ticket': 'TFP', 'candidate_sha': sha1, 'verdict': 'APPROVED', 'lead_fast_path': True},
-        )
-        self.assertIsNone(info_fp_earliest)
-        self.assertIn('google', err_fp_earliest)
-        self.assertIn('openai', err_fp_earliest)
 
         # Distinct family reviewer (claude) is accepted; author_family stays earliest ('openai') and author_families is sorted list.
         self.assertEqual(self._cp('event', 'DISPATCH', 'ticket=TRB1', 'task_id=r-cl', 'role=review', 'model=claude-opus', 'slot=w1-readonly', f'review_sha={sha1}').returncode, 0)
@@ -913,7 +910,7 @@ class TestReviewRecordIntegrity(unittest.TestCase):
             {'event': 'DISPATCH', 'ticket': 'T', 'task_id': 1, 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
             {'event': 'DISPATCH', 'ticket': 'U', 'task_id': True, 'role': 'implementation', 'model': 'gemini-pro', 'slot': 'w2'},
             {'event': 'RECEIPT', 'ticket': 'T', 'task_id': True, 'status': 'READY', 'worker_sha': sha},
-            {'event': 'REVIEW', 'ticket': 'T', 'candidate_sha': sha, 'verdict': 'APPROVED', 'lead_fast_path': True},
+            {'event': 'REVIEW', 'ticket': 'T', 'task_id': 'r1', 'candidate_sha': sha, 'verdict': 'APPROVED'},
         ]
         info_p, err_p = self.review.resolve_review(rows, 'T', sha)
         self.assertIsNone(info_p)
@@ -929,7 +926,7 @@ class TestReviewRecordIntegrity(unittest.TestCase):
         for bad_tkt in (True, 1):
             info_tkt, err_tkt = self.review.resolve_review(
                 rows_tkt, bad_tkt, sha,
-                pending_review={'event': 'REVIEW', 'ticket': bad_tkt, 'candidate_sha': sha, 'verdict': 'APPROVED', 'lead_fast_path': True},
+                pending_review={'event': 'REVIEW', 'ticket': bad_tkt, 'task_id': 'r1', 'candidate_sha': sha, 'verdict': 'APPROVED'},
             )
             self.assertIsNone(info_tkt)
             self.assertIn('non-empty string', err_tkt)
@@ -942,7 +939,7 @@ class TestReviewRecordIntegrity(unittest.TestCase):
         ]
         info_same, err_same = self.review.resolve_review(
             rows_num_tid, 'T', sha,
-            pending_review={'event': 'REVIEW', 'ticket': 'T', 'candidate_sha': sha, 'verdict': 'APPROVED', 'lead_fast_path': True},
+            pending_review={'event': 'REVIEW', 'ticket': 'T', 'task_id': 'r1', 'candidate_sha': sha, 'verdict': 'APPROVED'},
         )
         self.assertIsNone(info_same)
         self.assertIn('2', err_same)
@@ -1011,7 +1008,7 @@ class TestReviewRecordIntegrity(unittest.TestCase):
             {'event': 'DISPATCH', 'ticket': 'TDEEP', 'task_id': deep_val, 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
             {'event': 'RECEIPT', 'ticket': 'TDEEP', 'task_id': deep_val, 'status': 'READY', 'worker_sha': sha},
         ]
-        rev_deep = {'event': 'REVIEW', 'ticket': 'TDEEP', 'candidate_sha': sha, 'verdict': 'APPROVED', 'lead_fast_path': True}
+        rev_deep = {'event': 'REVIEW', 'ticket': 'TDEEP', 'task_id': 'r1', 'candidate_sha': sha, 'verdict': 'APPROVED'}
         info_app, err_app = self.review.resolve_review(rows_deep, 'TDEEP', sha, pending_review=rev_deep)
         self.assertIsNone(info_app)
         self.assertIn('2', err_app)
@@ -1027,7 +1024,7 @@ class TestReviewRecordIntegrity(unittest.TestCase):
             {'event': 'DISPATCH', 'ticket': 'T1', 'task_id': 'w1', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
             {'event': 'RECEIPT', 'ticket': 'T1', 'task_id': 'w1', 'status': 'READY', 'worker_sha': sha},
         ]
-        valid_rev = {'event': 'REVIEW', 'ticket': 'T1', 'candidate_sha': sha, 'verdict': 'APPROVED', 'lead_fast_path': True}
+        valid_rev = {'event': 'REVIEW', 'ticket': 'T1', 'task_id': 'r1', 'candidate_sha': sha, 'verdict': 'APPROVED'}
         with unittest.mock.patch.object(self.review, 'infer_family', side_effect=RuntimeError('synthetic boom')):
             info_boom, err_boom = self.review.resolve_review(valid_rows, 'T1', sha, pending_review=valid_rev)
         self.assertIsNone(info_boom)
@@ -1040,7 +1037,7 @@ class TestReviewRecordIntegrity(unittest.TestCase):
             (42, None),
             ([None, 123, 'bad'] + valid_rows, 'not-a-dict'),
             ([{'event': 'RUN_START', 'harness': deep_val, 'lead_model': deep_val}], valid_rev),
-            (valid_rows, {'event': 'REVIEW', 'ticket': 'T1', 'candidate_sha': sha, 'verdict': deep_val, 'lead_fast_path': True}),
+            (valid_rows, {'event': 'REVIEW', 'ticket': 'T1', 'task_id': 'r1', 'candidate_sha': sha, 'verdict': deep_val}),
         ):
             info_m, err_m = self.review.resolve_review(bad_rows, 'T1', sha, pending_review=bad_pending)
             self.assertIsNone(info_m)
@@ -1056,7 +1053,7 @@ class TestReviewRecordIntegrity(unittest.TestCase):
                     {'event': 'DISPATCH', 'ticket': 'T', 'task_id': bad_tid, 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
                     {'event': 'RECEIPT', 'ticket': 'T', 'task_id': bad_tid, 'status': 'READY', 'worker_sha': sha},
                 ]
-                rev = {'event': 'REVIEW', 'ticket': 'T', 'candidate_sha': sha, 'verdict': 'APPROVED', 'lead_fast_path': True}
+                rev = {'event': 'REVIEW', 'ticket': 'T', 'task_id': 'r1', 'candidate_sha': sha, 'verdict': 'APPROVED'}
                 for path_name, rlist, pend in (('append', rows_bad, rev), ('promote', rows_bad + [rev], None)):
                     info, err = self.review.resolve_review(rlist, 'T', sha, pending_review=pend)
                     self.assertIsNone(info, f'{path_name} should refuse {bad_tid!r}')
@@ -1071,7 +1068,7 @@ class TestReviewRecordIntegrity(unittest.TestCase):
                     {'event': 'DISPATCH', 'ticket': bad_tkt, 'task_id': 'w1', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
                     {'event': 'RECEIPT', 'ticket': bad_tkt, 'task_id': 'w1', 'status': 'READY', 'worker_sha': sha},
                 ]
-                rev_t = {'event': 'REVIEW', 'ticket': bad_tkt, 'candidate_sha': sha, 'verdict': 'APPROVED', 'lead_fast_path': True}
+                rev_t = {'event': 'REVIEW', 'ticket': bad_tkt, 'task_id': 'r1', 'candidate_sha': sha, 'verdict': 'APPROVED'}
                 for path_name, rlist, pend in (('append', rows_t, rev_t), ('promote', rows_t + [rev_t], None)):
                     info, err = self.review.resolve_review(rlist, bad_tkt, sha, pending_review=pend)
                     self.assertIsNone(info, f'{path_name} should refuse ticket={bad_tkt!r}')
@@ -1171,13 +1168,13 @@ class TestReviewRecordIntegrity(unittest.TestCase):
         self.assertIn('7', err_rw)
         self.assertIn('candidate_sha', err_rw)
 
-        # 2. E2 refuses stored lead_fast_path REVIEW with 40-digit int candidate_sha naming row position and field.
+        # 2. E2 refuses a stored REVIEW with 40-digit int candidate_sha on the append path naming row position and field.
         fp_rows = base_rows[:3] + [
-            {'event': 'REVIEW', 'ticket': 'T', 'candidate_sha': sha_int, 'verdict': 'APPROVED', 'lead_fast_path': True},
+            {'event': 'REVIEW', 'ticket': 'T', 'task_id': 'r0', 'candidate_sha': sha_int, 'verdict': 'APPROVED'},
         ]
         info_fp, err_fp = self.review.resolve_review(
             fp_rows, 'T', sha,
-            pending_review={'event': 'REVIEW', 'ticket': 'T', 'candidate_sha': sha, 'verdict': 'APPROVED', 'lead_fast_path': True},
+            pending_review={'event': 'REVIEW', 'ticket': 'T', 'task_id': 'r1', 'candidate_sha': sha, 'verdict': 'APPROVED'},
         )
         self.assertIsNone(info_fp)
         self.assertIn('4', err_fp)

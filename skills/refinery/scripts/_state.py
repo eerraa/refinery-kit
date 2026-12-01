@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enforced Refinery control-plane state: QUEUE.json, QUEUE.archive.json, MERGE_LEDGER.jsonl."""
+"""Enforced Refinery control-plane state: QUEUE.json, MERGE_LEDGER.jsonl."""
 import json
 import os
 import re
@@ -24,10 +24,6 @@ from _review import (
 CONTROL_PLANE_ID = 'refinery'
 SCHEMA_VERSION = 1
 LEASES = ('IDLE', 'IN_PROGRESS', 'PINNED')
-DEFAULT_ARCHIVE_STATUSES = (
-    'DONE', 'PROMOTED', 'CANCELLED', 'CLOSED', 'SUPERSEDED',
-    'MERGED', 'ARCHIVED', 'COMPLETED', 'DROPPED', 'OBSOLETE', 'FINISHED',
-)
 EVENTS = frozenset((
     'RUN_START', 'DISPATCH', 'RECEIPT', 'REVIEW', 'PROMOTE',
     'DECISION', 'USER_DECISION', 'BLOCKED', 'ESCALATION', 'SLOT_RESET', 'CORRECTION',
@@ -47,10 +43,6 @@ NEEDS = {
 }
 RESERVED_QUEUE_KEYS = frozenset(('control_plane', 'schema_version', 'integration_head', 'slots', 'tickets'))
 RESERVED_EVENT_KEYS = frozenset(('event', 'ts'))
-TICKET_FIELDS = (
-    'id', 'title', 'status', 'base_sha', 'worker_sha', 'approved_sha',
-    'slot', 'branch', 'depends_on', 'blocked_by', 'detail', 'next',
-)
 _RELEASE_ON_HINT = re.compile(r'\b(verdict|approval|approved|decision|merge|promote|done|pass|complete|owner)\b', re.I)
 
 
@@ -69,8 +61,6 @@ def validate_queue_obj(q, path='QUEUE.json'):
         fail(f'{path} unsupported schema_version={sv!r} (expected integer 1)')
     if not isinstance(q.get('slots'), dict):
         fail(f'{path} missing required slots map')
-    if not isinstance(q.get('tickets'), list):
-        fail(f'{path} missing required tickets list')
     seen_low = {}
     for k in q['slots']:
         low = str(k).lower()
@@ -111,7 +101,6 @@ def init_queue_unlocked(state_dir, allow_existing=False):
         'schema_version': SCHEMA_VERSION,
         'integration_head': None,
         'slots': {},
-        'tickets': [],
     }
     write_json(path, q)
     ledger = os.path.join(state_dir, 'MERGE_LEDGER.jsonl')
@@ -119,20 +108,6 @@ def init_queue_unlocked(state_dir, allow_existing=False):
         with open(ledger, 'a', encoding='utf-8'):
             pass
     return path, q
-
-
-def load_archive_unlocked(state_dir):
-    path = os.path.join(state_dir, 'QUEUE.archive.json')
-    if not os.path.exists(path):
-        return path, {'schema_version': SCHEMA_VERSION, 'tickets': []}, None
-    try:
-        with open(path, encoding='utf-8') as f:
-            data = json.load(f)
-    except ValueError as e:
-        fail(f'corrupt {path}: {e}')
-    if not isinstance(data, dict) or not isinstance(data.get('tickets'), list):
-        fail(f'{path} must be a JSON object with a tickets list')
-    return path, data, file_stat_sig(path)
 
 
 def iter_ledger_unlocked(state_dir):
@@ -153,13 +128,6 @@ def iter_ledger_unlocked(state_dir):
                 fail(f'non-object JSONL row in {path}:{i}')
             rows.append(obj)
     return rows
-
-
-def find_ticket(q, tid):
-    for t in q.get('tickets', []):
-        if isinstance(t, dict) and t.get('id') == tid:
-            return t
-    return None
 
 
 def find_lease(q, slot_name):
@@ -369,31 +337,15 @@ def append_event_unlocked(state_dir, event, fields, _internal=False):
     return rec, freed
 
 
-def update_queue_unlocked(state_dir, cmd, target, fields, _internal=False):
+def update_queue_unlocked(state_dir, target, fields, _internal=False):
     q_path, q, seen = load_queue_unlocked(state_dir)
     is_slot = target.startswith('slot:')
 
     if target == 'queue':
-        if cmd != 'set':
-            fail('use set queue ...')
         for k, _ in fields:
             if k.split('.')[0] in RESERVED_QUEUE_KEYS:
-                fail(f"field {k!r} is reserved on queue; use slots.py or slot:/ticket commands")
+                fail(f"field {k!r} is reserved on queue; use slots.py or slot: commands")
         obj = q
-    elif cmd == 'add':
-        if is_slot:
-            fail('slots are managed via slots.py init / set slot:<name>')
-        if find_ticket(q, target):
-            fail(f'ticket {target} already exists; use set')
-        _, arch, _ = load_archive_unlocked(state_dir)
-        if find_ticket(arch, target):
-            fail(f'ticket {target} already exists in QUEUE.archive.json; choose a new ticket id')
-        for k, _ in fields:
-            if k.split('.')[0] == 'id':
-                fail('ticket id cannot be overwritten')
-        obj = {k: ([] if k in ('depends_on', 'blocked_by') else None) for k in TICKET_FIELDS}
-        obj['id'] = target
-        q['tickets'].append(obj)
     elif is_slot:
         sname = target[5:]
         if not sname:
@@ -407,12 +359,7 @@ def update_queue_unlocked(state_dir, cmd, target, fields, _internal=False):
         prev_ticket = obj.get('ticket_id')
         prev_task = obj.get('task_id')
     else:
-        for k, _ in fields:
-            if k.split('.')[0] == 'id':
-                fail('ticket id cannot be overwritten')
-        obj = find_ticket(q, target)
-        if obj is None:
-            fail(f'no ticket {target}; use add')
+        fail(f'cannot set {target!r}: QUEUE.json keeps no tickets; set slot:NAME or queue')
 
     if is_slot:
         for k, _ in fields:

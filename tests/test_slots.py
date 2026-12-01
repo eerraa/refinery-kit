@@ -28,7 +28,9 @@ INIT_SCRIPTS = os.path.join(REPO_ROOT, 'skills', 'refinery-init', 'scripts')
 CP_PY = os.path.join(REF_SCRIPTS, 'cp.py')
 SLOTS_PY = os.path.join(REF_SCRIPTS, 'slots.py')
 CHECK_PY = os.path.join(REF_SCRIPTS, 'check.py')
+FLOW_PY = os.path.join(REF_SCRIPTS, 'flow.py')
 RENDER_PY = os.path.join(INIT_SCRIPTS, 'render.py')
+DISCOVER_PY = os.path.join(INIT_SCRIPTS, 'discover.py')
 
 
 def run_py(script, *args, cwd=None):
@@ -73,7 +75,6 @@ def make_team_repo(parent_dir, name='demo', integration_branch='main', gate_cmd=
         'fast_cmd': 'python -B -m unittest test_app.py',
         'gate_cmd': gate_cmd or 'python -B -m unittest test_app.py -v',
         'gate_success_regex': gate_regex if gate_regex is not None else r'\bOK\b',
-        'no_fast_path_globs': ['security/**'],
         'gate_definition_globs': ['test_app.py'],
         'generated_globs': ['manifest.gen.txt'],
         'post_prepare': post_prepare,
@@ -170,7 +171,6 @@ class TestSlotsAndPromotion(unittest.TestCase):
         base = git(repo, 'rev-parse', 'refs/heads/dev')
 
         # Ticket T1 in w1
-        self.assertEqual(run_py(CP_PY, sdir, 'add', 'T1', f'base_sha={base}').returncode, 0)
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'T1', '--reserve').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'set', 'slot:w1', 'status=IN_PROGRESS', 'ticket_id=T1', 'task_id=tw1').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T1', 'task_id=tw1', 'role=implementation', 'model=gemini-pro', 'slot=w1').returncode, 0)
@@ -183,7 +183,6 @@ class TestSlotsAndPromotion(unittest.TestCase):
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=T1', 'task_id=tw1', 'status=READY', f'worker_sha={sha1}').returncode, 0)
 
         # Ticket T2 in w2
-        self.assertEqual(run_py(CP_PY, sdir, 'add', 'T2', f'base_sha={base}').returncode, 0)
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w2', '--base', base, '--ticket', 'T2', '--reserve').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'set', 'slot:w2', 'status=IN_PROGRESS', 'ticket_id=T2', 'task_id=tw2').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T2', 'task_id=tw2', 'role=implementation', 'model=gemini-pro', 'slot=w2').returncode, 0)
@@ -264,7 +263,6 @@ class TestSlotsAndPromotion(unittest.TestCase):
         sdir = self._bootstrap_and_start(repo)
         base = git(repo, 'rev-parse', 'HEAD')
 
-        self.assertEqual(run_py(CP_PY, sdir, 'add', 'TGOV', f'base_sha={base}').returncode, 0)
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'TGOV', '--reserve').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'set', 'slot:w1', 'status=IN_PROGRESS', 'ticket_id=TGOV', 'task_id=twg').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=TGOV', 'task_id=twg', 'role=implementation', 'model=gemini-pro', 'slot=w1').returncode, 0)
@@ -357,8 +355,7 @@ class TestSlotsAndPromotion(unittest.TestCase):
         sdir = self._bootstrap_and_start(repo, harness='t3-code', lead_model='claude-opus')
         base = git(repo, 'rev-parse', 'HEAD')
 
-        # T1 edits test_app.py (in gate_definition_globs -> Lead fast-path must be rejected at promote)
-        self.assertEqual(run_py(CP_PY, sdir, 'add', 'T1', f'base_sha={base}').returncode, 0)
+        # T1 edits test_app.py (in gate_definition_globs)
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'T1', '--reserve').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'set', 'slot:w1', 'status=IN_PROGRESS', 'ticket_id=T1', 'task_id=tw1').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T1', 'task_id=tw1', 'role=implementation', 'model=gemini-pro', 'slot=w1').returncode, 0)
@@ -370,12 +367,7 @@ class TestSlotsAndPromotion(unittest.TestCase):
         sha1 = git(w1, 'rev-parse', 'HEAD')
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=T1', 'task_id=tw1', 'status=READY', f'worker_sha={sha1}').returncode, 0)
 
-        # Lead fast-path succeeds in cp.py (cross-family claude vs gemini), then slots.py promote blocks it due to gate_definition_globs
-        self.assertEqual(run_py(CP_PY, sdir, 'event', 'REVIEW', 'ticket=T1', f'candidate_sha={sha1}', 'verdict=APPROVED', 'lead_fast_path:=true').returncode, 0)
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', sha1, '--base', base, '--ticket', 'T1').returncode, 0)
-        r_fp = run_py(SLOTS_PY, '--repo', repo, 'promote', '--candidate', sha1, '--expected-head', base, '--ticket', 'T1')
-        self.assertNotEqual(r_fp.returncode, 0)
-        self.assertIn('protected path', r_fp.stderr)
 
         # Proper delegated cross-family review approves T1, then a subsequent REWORK invalidates it
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T1', 'task_id=r1a', 'role=review', 'model=openai/gpt-pro', 'slot=w1-readonly', f'review_sha={sha1}').returncode, 0)
@@ -560,7 +552,6 @@ class TestSlotsAndPromotion(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0, f'should refuse --branch {bad_br}')
 
         # 2. Rename out of .refinery/ MUST be caught by --no-renames -z governance check
-        self.assertEqual(run_py(CP_PY, sdir, 'add', 'TREN', f'base_sha={base}').returncode, 0)
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'TREN', '--reserve', '--branch', 'ticket/TREN').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'set', 'slot:w1', 'status=IN_PROGRESS', 'ticket_id=TREN', 'task_id=twr').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=TREN', 'task_id=twr', 'role=implementation', 'model=gemini-pro', 'slot=w1').returncode, 0)
@@ -876,6 +867,141 @@ class TestSlotsAndPromotion(unittest.TestCase):
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn("invalid choice: 'status'", r.stderr)
 
+    def _approve_t1(self, repo, sdir, base, review=True):
+        """Reserve w1 for T1, commit a writer change (gemini) and record its receipt, then a reviewer (openai) receipt and,
+        unless review is false, its APPROVED verdict; return the writer commit."""
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'T1', '--reserve').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T1', 'task_id=tw1', 'role=implementation', 'model=gemini-pro', 'slot=w1').returncode, 0)
+        w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
+        with open(os.path.join(w1, 'mod1.py'), 'w', encoding='utf-8') as f:
+            f.write('X = 1\n')
+        git(w1, 'add', 'mod1.py')
+        git(w1, 'commit', '-m', 'feat: mod1')
+        sha1 = git(w1, 'rev-parse', 'HEAD')
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=T1', 'task_id=tw1', 'status=READY', f'worker_sha={sha1}').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T1', 'task_id=r1', 'role=review', 'model=openai/gpt-pro', 'slot=w1-readonly', f'review_sha={sha1}').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=T1', 'task_id=r1', 'status=APPROVED').returncode, 0)
+        if review:
+            r = run_py(CP_PY, sdir, 'event', 'REVIEW', 'ticket=T1', 'task_id=r1', f'candidate_sha={sha1}', 'verdict=APPROVED')
+            self.assertEqual(r.returncode, 0, r.stderr)
+        return sha1
+
+    def test_previous_queue_with_tickets_still_loads(self):
+        # QUEUE.json with a tickets list of any content and QUEUE.archive.json beside it, as an older release left them.
+        repo = make_team_repo(self.tmp, name='oldqueue')
+        sdir = self._bootstrap_and_start(repo, harness='t3-code', lead_model='claude-opus')
+        base = git(repo, 'rev-parse', 'HEAD')
+        tickets = [
+            {'id': 'T1', 'title': 'old ticket with the promoted id', 'status': 'IN_PROGRESS', 'base_sha': base, 'worker_sha': None,
+             'approved_sha': None, 'slot': 'w1', 'branch': None, 'depends_on': [], 'blocked_by': [], 'detail': None, 'next': None},
+            {'id': 'DONE1', 'status': 'PROMOTED', 'approved_sha': base},
+            {'no_id': True, 'nested': {'k': [1, 2.5, None, 'ü']}},
+            'a string', 42, None, ['x'], [],
+        ]
+        q = self._read_queue(sdir)
+        q['tickets'] = tickets
+        with open(os.path.join(sdir, 'QUEUE.json'), 'w', encoding='utf-8') as f:
+            json.dump(q, f, indent=2)
+        arch_path = os.path.join(sdir, 'QUEUE.archive.json')
+        with open(arch_path, 'w', encoding='utf-8') as f:
+            json.dump({'schema_version': 1, 'tickets': [{'id': 'ARCH1', 'status': 'DONE', 'approved_sha': base}]}, f)
+        with open(arch_path, 'rb') as f:
+            archive = f.read()
+
+        def kept():
+            self.assertEqual(self._read_queue(sdir)['tickets'], tickets)
+            with open(arch_path, 'rb') as f:
+                self.assertEqual(f.read(), archive)
+
+        r = run_py(CP_PY, sdir, 'show')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('slot w1: IDLE', r.stdout)
+        self.assertNotIn('old ticket', r.stdout)
+        r = run_py(FLOW_PY, '--repo', repo, 'next')
+        self.assertEqual((r.returncode, r.stdout), (0, ''), r.stderr)
+        r = run_py(CHECK_PY, '--repo', repo, '--strict')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        kept()
+
+        sha1 = self._approve_t1(repo, sdir, base)
+        kept()
+        r = run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', sha1, '--base', base, '--ticket', 'T1')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        kept()
+        r = run_py(SLOTS_PY, '--repo', repo, 'promote', '--candidate', sha1, '--expected-head', base, '--ticket', 'T1')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((git(repo, 'rev-parse', 'refs/heads/main'), self._read_queue(sdir)['integration_head']), (sha1, sha1))
+        kept()
+
+    def test_fast_path_review_is_refused(self):
+        repo = make_team_repo(self.tmp, name='nofastpath')
+        sdir = self._bootstrap_and_start(repo, harness='t3-code', lead_model='claude-opus')
+        base = git(repo, 'rev-parse', 'HEAD')
+        l_path = os.path.join(sdir, 'MERGE_LEDGER.jsonl')
+        # Writer gemini, Lead claude, and a reviewer of another family who returned APPROVED: only the flag can refuse.
+        sha1 = self._approve_t1(repo, sdir, base, review=False)
+
+        def snap():
+            out = []
+            for p in (os.path.join(sdir, 'QUEUE.json'), l_path):
+                with open(p, 'rb') as f:
+                    out.append(f.read())
+            return out
+        before = snap()
+        for extra in ((), ('task_id=r1',)):
+            r = run_py(CP_PY, sdir, 'event', 'REVIEW', 'ticket=T1', f'candidate_sha={sha1}', 'verdict=APPROVED', *extra, 'lead_fast_path:=true')
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn('REVIEW refused: lead_fast_path is not an approval', r.stderr)
+            self.assertEqual(snap(), before, extra)
+
+        # A fast-path approval an older release recorded is no approval for promote.
+        old = {'ts': '2026-11-29T10:00:00+09:00', 'event': 'REVIEW', 'ticket': 'T1', 'candidate_sha': sha1, 'verdict': 'APPROVED',
+               'lead_fast_path': True, 'author_family': 'google', 'reviewer_family': 'claude', 'family_independent': True}
+        with open(l_path, 'a', encoding='utf-8', newline='\n') as f:
+            f.write(json.dumps(old) + '\n')
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', sha1, '--base', base, '--ticket', 'T1').returncode, 0)
+        r = run_py(SLOTS_PY, '--repo', repo, 'promote', '--candidate', sha1, '--expected-head', base, '--ticket', 'T1')
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn(f'review validation failed for T1@{sha1[:12]}: lead_fast_path is not an approval', r.stderr)
+        self.assertEqual(git(repo, 'rev-parse', 'refs/heads/main'), base)
+
+        # The ledger holding that row still parses: the reviewer's verdict (lead_fast_path:=false as before) approves.
+        r = run_py(CP_PY, sdir, 'event', 'REVIEW', 'ticket=T1', 'task_id=r1', f'candidate_sha={sha1}', 'verdict=APPROVED', 'lead_fast_path:=false')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = run_py(SLOTS_PY, '--repo', repo, 'promote', '--candidate', sha1, '--expected-head', base, '--ticket', 'T1')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(git(repo, 'rev-parse', 'refs/heads/main'), sha1)
+
+    def test_config_with_old_fast_path_key_loads(self):
+        repo = make_team_repo(self.tmp, name='oldcfg')
+        # refinery-init neither offers the key nor writes it.
+        r = run_py(DISCOVER_PY, '--repo', repo, '--json')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn('no_fast_path_globs', json.loads(r.stdout))
+        for name in ('config.json', 'profile.md', 'review-checklist.md', 'worker-envelope.md'):
+            with open(os.path.join(repo, '.refinery', name), encoding='utf-8') as f:
+                text = f.read()
+            for needle in ('no_fast_path', 'fast-path'):
+                self.assertNotIn(needle, text, name)
+
+        # A config.json written by an older release still holds the key: every script loads it.
+        cfg_path = os.path.join(repo, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+        cfg['no_fast_path_globs'] = ['**']
+        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(cfg, f, indent=2)
+        git(repo, 'commit', '-am', 'chore: config.json as an older release wrote it')
+        sdir = self._bootstrap_and_start(repo, harness='t3-code', lead_model='claude-opus')
+        base = git(repo, 'rev-parse', 'HEAD')
+        sha1 = self._approve_t1(repo, sdir, base)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', sha1, '--base', base, '--ticket', 'T1').returncode, 0)
+        r = run_py(SLOTS_PY, '--repo', repo, 'promote', '--candidate', sha1, '--expected-head', base, '--ticket', 'T1')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(git(repo, 'rev-parse', 'refs/heads/main'), sha1)
+        r = run_py(RENDER_PY, '--repo', repo, '--answers', os.path.join(self.tmp, 'oldcfg-answers.json'), '--dry-run', '--update')
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_check_strict_ignores_queue_tickets(self):
         repo = make_team_repo(self.tmp, name='chkqueue')
         sdir = self._bootstrap_and_start(repo)
@@ -888,7 +1014,10 @@ class TestSlotsAndPromotion(unittest.TestCase):
 
         # An approved ticket whose commit is neither promoted nor reviewed raises no warning.
         unreviewed = git(repo, 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'feat: unreviewed')
-        self.assertEqual(run_py(CP_PY, sdir, 'add', 'T1', 'status=APPROVED', f'approved_sha={unreviewed}').returncode, 0)
+        q = self._read_queue(sdir)
+        q['tickets'] = [{'id': 'T1', 'status': 'APPROVED', 'approved_sha': unreviewed}]
+        with open(os.path.join(sdir, 'QUEUE.json'), 'w', encoding='utf-8') as f:
+            json.dump(q, f, indent=2)
         self.assertEqual(strict(), (True, [], []))
 
         # The ledger is not read either: an unreadable one changes nothing.
@@ -909,7 +1038,6 @@ class TestSlotsAndPromotion(unittest.TestCase):
         sdir = self._bootstrap_and_start(repo)
         base = git(repo, 'rev-parse', 'HEAD')
 
-        self.assertEqual(run_py(CP_PY, sdir, 'add', 'T1', f'base_sha={base}').returncode, 0)
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'T1', '--reserve').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T1', 'task_id=tw1', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
 
@@ -969,7 +1097,6 @@ class TestSlotsAndPromotion(unittest.TestCase):
         sdir = self._bootstrap_and_start(repo)
         base = git(repo, 'rev-parse', 'HEAD')
 
-        self.assertEqual(run_py(CP_PY, sdir, 'add', 'T1', f'base_sha={base}').returncode, 0)
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'T1', '--reserve').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T1', 'task_id=tw1', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
 
@@ -1211,7 +1338,6 @@ class TestSlotsAndPromotion(unittest.TestCase):
 
         sdir = self._bootstrap_and_start(repo)
         base = git(repo, 'rev-parse', 'HEAD')
-        self.assertEqual(run_py(CP_PY, sdir, 'add', 'T1', f'base_sha={base}').returncode, 0)
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'T1', '--reserve').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T1', 'task_id=tw1', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
 

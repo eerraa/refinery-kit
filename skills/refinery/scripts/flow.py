@@ -36,11 +36,9 @@ from _proc import build_command_argv, run_managed_process, sanitize_gate_env  # 
 from _review import FULL_HARNESSES, POS_DECISIONS, active_run_slice, infer_family, resolve_review, role_kind, sha_eq  # noqa: E402
 from _state import (  # noqa: E402
     append_event_unlocked,
-    find_ticket,
     iter_ledger_unlocked,
     load_queue_unlocked,
     locked,
-    update_queue_unlocked,
 )
 from _trust import (  # noqa: E402
     load_trusted_governance,
@@ -237,8 +235,7 @@ def cmd_plan(a, primary, sdir):
         cdir = os.path.dirname(path)
         if any(n.lower() == f'{change}.json'.lower() and n != f'{change}.json' for n in (os.listdir(cdir) if os.path.isdir(cdir) else [])):
             fail(f'refused: a planned change id differs from {change} only in case')
-        if find_ticket(load_queue_unlocked(sdir)[1], change) is None:
-            update_queue_unlocked(sdir, 'add', change, [('title', flat(c['goal'])[:120])])
+        load_queue_unlocked(sdir)
         write_bytes(path, raw)
         append_event_unlocked(sdir, 'DECISION', [('ticket', change), ('what', f'flow plan {change}'), ('flow', 'plan'),
                                                  ('contract_sha256', digest)])

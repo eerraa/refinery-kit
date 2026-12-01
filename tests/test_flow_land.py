@@ -120,11 +120,11 @@ class TestFlowLand(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0, model)
             self.assertIn("reviewer's family", r.stderr, model)
             self.assertEqual(self.snap(), before, model)
-        # Nor may the Lead approve its own build on the fast path.
+        # Nor may the Lead approve its own build with a fast-path verdict.
         r = tf.run_py(tf.CP_PY, self.sdir, 'event', 'REVIEW', 'ticket=C1', f'candidate_sha={sha}', 'verdict=APPROVED',
                       'lead_fast_path:=true')
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn('lead_fast_path requires distinct known author_family (claude) and lead_family (claude)', r.stderr)
+        self.assertIn('REVIEW refused: lead_fast_path is not an approval', r.stderr)
         self.assertEqual(self.snap(), before)
 
         # A later session led by another family does not change who wrote the change.
@@ -223,8 +223,7 @@ class TestFlowLand(unittest.TestCase):
                           'target_branch': 'main'})
         fields = self.next_fields('C1')
         self.assertEqual((fields['state'], fields['next']), ('PROMOTED', 'none'))
-        ticket = [t for t in self.queue()['tickets'] if t['id'] == 'C1'][0]
-        self.assertEqual((ticket['status'], ticket['approved_sha']), ('PROMOTED', sha))
+        self.assertNotIn('tickets', self.queue())
 
     def test_land_merges_diverged_changes_by_script(self):
         sha1 = self.ready('C1', SUB)

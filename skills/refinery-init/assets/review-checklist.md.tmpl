@@ -4,7 +4,7 @@ Repository-specific blocking defect classes for `${repo_name}` (applied alongsid
 
 ## Blocking Defect Classes
 1. **Contract & Interface Drift**: Breaking changes to public APIs, schemas, CLI flags, or serialized formats without matching updates and tests.
-2. **High-Risk Surfaces** (`${no_fast_path_globs_csv}`): Unverified edge cases, auth/permission regressions, migration hazards, or broken invariants.
+2. **High-Risk Surfaces**: Unverified edge cases, auth/permission regressions, migration hazards, or broken invariants.
 3. **Gate & Test Integrity** (`${gate_definition_globs_csv}`): Weakened assertions, skipped/disabled tests, or altered runner configs that make `${gate_cmd}` pass falsely.
 4. **Shared Generated Surfaces** (`${generated_globs_csv}`): Unintended hand edits in worker commits that should be regenerated once on `staging`.
 5. **Scope & Hygiene**: Edits outside `owned_paths`, leftover debug artifacts, untracked temp files, or missing fail-first coverage for behavior fixes.

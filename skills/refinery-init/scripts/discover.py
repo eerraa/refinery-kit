@@ -70,7 +70,7 @@ def _inspect_worktrees(primary):
 
 
 def _scan_dir(base_dir, rel_prefix=''):
-    stacks, fast, gate, runners, gen_globs, no_fp, gate_defs = [], [], [], [], [], [], []
+    stacks, fast, gate, runners, gen_globs, gate_defs = [], [], [], [], [], []
 
     def _p(fn):
         return f'{rel_prefix}/{fn}' if rel_prefix else fn
@@ -156,16 +156,11 @@ def _scan_dir(base_dir, rel_prefix=''):
                 if os.path.isfile(fp) and fn.endswith(('.py', '.ps1', '.sh')) and RUNNER_PATTERN.search(fn):
                     runners.append(_p(f'{sub}/{fn}'))
 
-    if not rel_prefix:
-        for pat in ('.github/workflows', 'bootloader', 'auth', 'migrations', 'security'):
-            if os.path.isdir(os.path.join(base_dir, pat)):
-                no_fp.append(f'{pat}/**')
-
-    return stacks, fast, gate, runners, gen_globs, no_fp, gate_defs
+    return stacks, fast, gate, runners, gen_globs, gate_defs
 
 
 def _discover_stacks(primary):
-    stacks, fast, gate, runners, gen_globs, no_fp, gate_defs = _scan_dir(primary, '')
+    stacks, fast, gate, runners, gen_globs, gate_defs = _scan_dir(primary, '')
     subcomponents = []
     for entry in sorted(os.listdir(primary)):
         full = os.path.join(primary, entry)
@@ -173,11 +168,11 @@ def _discover_stacks(primary):
             continue
         if os.path.isfile(os.path.join(full, '.git')):
             continue
-        s, f, g, r, gen, nfp, gd = _scan_dir(full, entry)
+        s, f, g, r, gen, gd = _scan_dir(full, entry)
         if s or r:
             subcomponents.append({'dir': entry, 'stacks': s, 'runners': r})
         stacks.extend(s); fast.extend(f); gate.extend(g); runners.extend(r)
-        gen_globs.extend(gen); no_fp.extend(nfp); gate_defs.extend(gd)
+        gen_globs.extend(gen); gate_defs.extend(gd)
 
     ci_hints = []
     wf_dir = os.path.join(primary, '.github', 'workflows')
@@ -200,7 +195,6 @@ def _discover_stacks(primary):
         'runner_hints': _uniq(runners)[:20],
         'ci_run_hints': _uniq(ci_hints)[:10],
         'generated_globs': _uniq(gen_globs),
-        'no_fast_path_globs': _uniq(no_fp),
         'gate_definition_globs': _uniq(gate_defs),
     }
 
