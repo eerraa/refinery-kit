@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Enforced Refinery control-plane state: QUEUE.json, QUEUE.archive.json, details/, MERGE_LEDGER.jsonl."""
+"""Enforced Refinery control-plane state: QUEUE.json, QUEUE.archive.json, MERGE_LEDGER.jsonl."""
 import json
 import os
 import re
 
-from _fs import assert_no_reparse_walk, fail, file_lock, file_stat_sig, now, warn, write_json
+from _fs import fail, file_lock, file_stat_sig, now, warn, write_json
 from _review import (
     FULL_HARNESSES,
     READ_ONLY_ROLES,
@@ -172,14 +172,6 @@ def find_lease(q, slot_name):
         if k.lower() == low:
             return k, v, False
     return slot_name, None, True
-
-
-def active_lease_tickets(q):
-    held = set()
-    for lease in (q.get('slots') or {}).values():
-        if isinstance(lease, dict) and lease.get('status') in ('IN_PROGRESS', 'PINNED') and lease.get('ticket_id'):
-            held.add(lease['ticket_id'])
-    return held
 
 
 def parse_fields(items):
@@ -460,97 +452,3 @@ def update_queue_unlocked(state_dir, cmd, target, fields, _internal=False):
                         obj.pop(k, None)
     write_json(q_path, q, backup=True, expect=seen)
     return q
-
-
-def update_detail(state_dir, ticket_id, fields):
-    with locked(state_dir):
-        _, q, _ = load_queue_unlocked(state_dir)
-        t = find_ticket(q, ticket_id)
-        if t is None or not t.get('detail'):
-            fail(f'ticket {ticket_id} has no detail file')
-        rel_detail = str(t['detail']).split('#')[0]
-        if os.path.isabs(rel_detail):
-            fail(f"detail path {t['detail']!r} must be relative under details/")
-        parts = [p for p in rel_detail.replace('\\', '/').split('/') if p not in ('', '.')]
-        if '..' in parts:
-            fail(f"detail path {t['detail']!r} escapes control-plane directory")
-        if len(parts) < 2 or parts[0].lower() != 'details':
-            fail(f"detail path {t['detail']!r} must reside under details/")
-        real_d = os.path.realpath(state_dir)
-        path = assert_no_reparse_walk(real_d, parts, label=f"detail path {t['detail']!r}")
-        details_root = os.path.realpath(os.path.join(real_d, 'details'))
-        real_p = os.path.realpath(path)
-        try:
-            in_details = os.path.commonpath([details_root, real_p]) == details_root and real_p != details_root
-        except ValueError:
-            in_details = False
-        if not in_details:
-            fail(f"detail path {t['detail']!r} must reside under details/")
-        if not path.endswith('.json'):
-            fail(f"{t['detail']} is not a JSON detail file")
-        data = {}
-        if os.path.exists(path):
-            with open(path, encoding='utf-8') as f:
-                data = json.load(f)
-        for k, v in fields:
-            put(data, k, v)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        write_json(path, data)
-        return os.path.relpath(path, state_dir)
-
-
-def _status_matches(ticket_status, wanted):
-    st = str(ticket_status or '').strip()
-    if not st:
-        return False
-    first = st.split()[0]
-    return any(st == w or first == w or st.startswith(w + ' ') for w in wanted)
-
-
-def archive_tickets(state_dir, statuses=None, ids=None, dry_run=False):
-    statuses = list(statuses or ([] if ids else DEFAULT_ARCHIVE_STATUSES))
-    ids = list(ids or [])
-    id_set = set(ids)
-    with locked(state_dir):
-        q_path, q, q_seen = load_queue_unlocked(state_dir)
-        tickets = q['tickets']
-        present = {t.get('id') for t in tickets}
-        missing = [tid for tid in ids if tid not in present]
-        if missing:
-            fail(f"ticket(s) not found in QUEUE.json: {', '.join(missing)}")
-        held = active_lease_tickets(q)
-        held_explicit = [tid for tid in ids if tid in held]
-        if held_explicit:
-            fail(f"cannot archive ticket(s) held by active slot lease: {', '.join(held_explicit)}")
-        chosen, kept, skipped_held = [], [], []
-        for t in tickets:
-            tid = t.get('id')
-            matched = (tid in id_set) or (bool(statuses) and _status_matches(t.get('status'), statuses))
-            if matched and tid in held:
-                skipped_held.append(str(tid))
-                kept.append(t)
-            elif matched:
-                chosen.append(t)
-            else:
-                kept.append(t)
-        if dry_run or not chosen:
-            return chosen, skipped_held, []
-        a_path, arch, a_seen = load_archive_unlocked(state_dir)
-        arch_by_id = {t.get('id'): t for t in arch['tickets'] if isinstance(t, dict)}
-        to_append, deduped = [], []
-        for t in chosen:
-            tid = t.get('id')
-            if tid in arch_by_id:
-                if arch_by_id[tid] == t:
-                    deduped.append(str(tid))
-                else:
-                    fail(f'archive conflict: ticket {tid!r} already in QUEUE.archive.json with different payload')
-            else:
-                to_append.append(t)
-                arch_by_id[tid] = t
-        if to_append:
-            arch['tickets'].extend(to_append)
-            write_json(a_path, arch, backup=True, expect=a_seen)
-        q['tickets'] = kept
-        write_json(q_path, q, backup=True, expect=q_seen)
-        return chosen, skipped_held, deduped
