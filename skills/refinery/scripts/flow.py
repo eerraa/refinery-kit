@@ -156,7 +156,7 @@ def load_contract(sdir, change, s):
 def derive(rows, change):
     """Fold the change's rows written by flow.py into its state; rows without a `flow` field never move it."""
     s = dict(state=None, since=None, plan=None, first=None, writer=None, review=None, sha=None, failed=[], findings=[], found=0,
-             builds=0, reviews=0, own=0, at={})
+             builds=0, reviews=0, own=0, at={}, verdicts=[])
     for r in rows:
         if r.get('ticket') != change or not isinstance(r.get('flow'), str):
             continue
@@ -174,6 +174,7 @@ def derive(rows, change):
         elif (ev, verb, st) == ('REVIEW', 'verdict', 'REVIEWING') and r.get('task_id') == s['review'].get('task_id'):
             s['failed'], s['findings'] = list(r.get('failed') or []), list(r.get('findings') or [])
             s['found'] += len(s['findings']) + len(r.get('dismissed') or [])  # F ids stay unique within the change
+            s['verdicts'].append(r.get('task_id'))
             new = 'READY' if r.get('verdict') == 'APPROVED' else 'REWORK' if s['reviews'] == 1 else 'STOPPED'
         elif (ev, verb) == ('BLOCKED', 'stop') and st in LIVE + ('READY',):
             new = 'STOPPED'
@@ -228,10 +229,11 @@ def cmd_plan(a, primary, sdir):
     path = contract_path(sdir, change)
     with locked(sdir):
         rows = iter_ledger_unlocked(sdir)
-        state = derive(rows, change)['state']
+        s = derive(rows, change)
+        state = s['state']
         if state in ('READY', 'STOPPED', 'PROMOTED'):
             expect(rows, change, LIVE)
-        if state not in (None, 'PLANNED') and not consented(rows, digest):
+        if state not in (None, 'PLANNED') and not consented(rows, digest) and not writer_completion(sdir, change, s, c):
             fail(f"refused: {change} is {state}; a contract change after start needs the owner's decision: cp.py \"{sdir}\" event "
                  f"USER_DECISION decision=APPROVE action=contract-change contract_sha256={digest} what=\"<the owner's words>\"")
         cdir = os.path.dirname(path)
@@ -245,7 +247,22 @@ def cmd_plan(a, primary, sdir):
     return 0
 
 
-def writer_brief(primary, cpath, change, task, spath, lease, extra, gate_at_submit=True):
+def writer_completion(sdir, change, s, c):
+    """True when c keeps the stored change, goal, scope, invariants and start's criteria while BUILDING."""
+    if s['state'] != 'BUILDING' or not (s['first'] and s['first'].get('task_id')):
+        return False
+    sp = stored(sdir, 'start_criteria', s['first']['task_id'])
+    if not os.path.isfile(sp):
+        return False
+    old = load_contract(sdir, change, s)[1]
+    if (c['change'], c['goal'], c['scope'], c.get('invariants', [])) != (
+            old['change'], old['goal'], old['scope'], old.get('invariants', [])):
+        return False
+    by_id = {k['id']: k for k in c['criteria']}
+    return all(by_id.get(k['id']) == k for k in read_json(sp, None)[1])
+
+
+def writer_brief(primary, cpath, change, task, spath, lease, extra, gate_at_submit=True, add_criteria=False):
     env = os.path.join(primary, '.refinery', 'worker-envelope.md')
     check_lines = (
         ['matches a scope glob, every text under tests occurs in a file of the commit, and the isolated gate passes on it.']
@@ -268,7 +285,12 @@ def writer_brief(primary, cpath, change, task, spath, lease, extra, gate_at_subm
             'status: READY or BLOCKED',
             'commit: the full 40-hex SHA of the slot HEAD',
             'tests: one line naming the command you ran and its result',
-            'concerns: none, or one line each']
+            'concerns: none, or one line each',
+            *([
+                'You may add criteria (by check or review) and tests that cover the goal and invariants, keeping change,',
+                'goal, scope, invariants and the existing criteria exactly. When you added any, return the whole contract JSON',
+                'after the four answer lines so the Lead can plan it before submit.',
+            ] if add_criteria else [])]
 
 
 def fix_lines(sdir, s, c):
@@ -327,12 +349,19 @@ def writer_round(a, primary, sdir, verb):
     spath = slot_path(primary, cfg, a.slot)
     with locked(sdir):
         rows = iter_ledger_unlocked(sdir)
-        expect(rows, a.change, (want,))
+        s = expect(rows, a.change, (want,))
+        cpath, c = load_contract(sdir, a.change, s)
         new_task(rows, task)
         lease = load_queue_unlocked(sdir)[1]['slots'].get(a.slot) or {}
         if lease.get('status') != 'IN_PROGRESS' or lease.get('ticket_id') != a.change or lease.get('task_id'):
             fail(f'refused: slot {a.slot} is not reserved for {a.change} by prepare')
-        brief = None if a.self else write_brief(sdir, task, writer_brief(primary, cpath, a.change, task, spath, lease, extra, gate_at_submit=gate_at_submit))
+        if verb == 'start':
+            write_json(stored(sdir, 'start_criteria', task), c['criteria'])
+        brief = None if a.self else write_brief(
+            sdir, task,
+            writer_brief(primary, cpath, a.change, task, spath, lease, extra,
+                         gate_at_submit=gate_at_submit, add_criteria=(verb == 'start')),
+        )
         append_event_unlocked(sdir, 'DISPATCH', [('ticket', a.change), ('task_id', task), ('role', 'implementation'),
                                                  ('model', model.strip()), ('slot', a.slot), ('flow', verb),
                                                  ('base_sha', lease['base_sha']), ('branch', lease['branch']),
@@ -448,10 +477,11 @@ def review_brief(primary, cpath, change, task, sha, base, prev, asked, fpath, in
             'Answer each listed id exactly once with pass, fail or uncertain; a fail or uncertain needs',
             'evidence (file:line and why). Ids that are not listed are refused; the Lead rules on each uncertain.',
             'Findings: report a defect outside the listed ids only when, on the default configuration of git and the tools,',
-            "with the Lead's input and the repository's trusted config and hooks behaving, content of the reviewed commits",
-            'gives a wrong outcome that breaks a criterion of the contract or one of its invariants (location, trigger,',
-            'consequence). Each finding blocks unless the Lead dismisses it. Unusual local configuration, misbehaving trusted',
-            'parts, more tests, wording and style are notes: notes never change the verdict.',
+            "with the Lead's input and the repository's trusted config and hooks behaving, the reviewed commits bring in",
+            'a wrong outcome that the base commit does not already give and that breaks a criterion of the contract or one',
+            'of its invariants (location, trigger, consequence). Each finding blocks unless the Lead dismisses it. A defect',
+            'the base commit already has is a note, which the Lead may plan as a new change; unusual local configuration,',
+            'misbehaving trusted parts, more tests, wording and style are also notes: notes never change the verdict.',
             *(['Invariants of this contract:', *(f'- {t}' for t in invariants)] if invariants
               else ['Invariants of this contract: none stated.']),
             'Return only this JSON object (UTF-8, at most 64 KB; findings may be empty):',
@@ -773,6 +803,18 @@ def cmd_report(a, primary, sdir):
         to = {k: '-' if v is None else f'{v}m' for k, v in m.items()}
         print(f"{n} to_ready={to['READY']} to_promoted={to['PROMOTED']} builds={s['builds']} reviews={s['reviews']} "
               f"fix_round={'yes' if s['builds'] > 1 else 'no'} state={s['state'] or 'UNPLANNED'}")
+        for task in s['verdicts']:
+            if not task:
+                continue
+            fpath = stored(sdir, 'findings', task)
+            if os.path.isfile(fpath):
+                for fid, info in read_json(fpath, None)[1].items():
+                    if info.get('dismissed'):
+                        print(f"  dismissed {fid}: {flat(info['dismissed'])}")
+            rpath = stored(sdir, 'rulings', task)
+            if os.path.isfile(rpath):
+                for cid, info in read_json(rpath, None)[1].items():
+                    print(f"  ruling {cid}={info['outcome']}: {flat(info['reason'])}")
     median = f'{statistics.median(ready):g}m' if ready else '-'
     print(f'total changes={len(names)} model_runs={runs} median_to_ready={median} approved_at_first_review={first}')
     return 0

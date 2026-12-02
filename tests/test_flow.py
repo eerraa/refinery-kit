@@ -782,10 +782,11 @@ class TestFlow(unittest.TestCase):
 
     def test_review_brief_states_blocking_standard(self):
         standard = ['Findings: report a defect outside the listed ids only when, on the default configuration of git and the tools,',
-                    "with the Lead's input and the repository's trusted config and hooks behaving, content of the reviewed commits",
-                    'gives a wrong outcome that breaks a criterion of the contract or one of its invariants (location, trigger,',
-                    'consequence). Each finding blocks unless the Lead dismisses it. Unusual local configuration, misbehaving trusted',
-                    'parts, more tests, wording and style are notes: notes never change the verdict.']
+                    "with the Lead's input and the repository's trusted config and hooks behaving, the reviewed commits bring in",
+                    'a wrong outcome that the base commit does not already give and that breaks a criterion of the contract or one',
+                    'of its invariants (location, trigger, consequence). Each finding blocks unless the Lead dismisses it. A defect',
+                    'the base commit already has is a note, which the Lead may plan as a new change; unusual local configuration,',
+                    'misbehaving trusted parts, more tests, wording and style are also notes: notes never change the verdict.']
         old = ('Report a concrete defect outside the listed ids', 'each finding blocks unless the Lead dismisses it')
         invariants = ['app.py imports nothing.', 'sub(a, b) never prints.']
 
@@ -1309,6 +1310,265 @@ class TestFlow(unittest.TestCase):
         r_fix2 = self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER)
         self.assertEqual(r_fix2.returncode, 2)
         self.assertIn('C1 is STOPPED', r_fix2.stderr)
+
+    # W1, W2
+
+    def test_writer_completes_contract_before_first_submit(self):
+        base_inv = ['app.py imports nothing.']
+        c_start = self.contract_obj('C1', invariants=base_inv)
+        self.ok(self.flow('plan', self.json_file(c_start)))
+        self.start('C1')
+
+        # Another change id that would collide under a suffix scheme (e.g. C1.start or C1-w1) stays independent.
+        self.plan('C1.start')
+        self.assertEqual([ln.split()[0] for ln in self.ok(self.flow('next')).stdout.splitlines()], ['C1', 'C1.start'])
+
+        stored = os.path.join(self.sdir, 'contracts', 'C1.json')
+
+        # In BUILDING (before first submit), adding criteria and changing tests succeeds without USER_DECISION.
+        c_added = dict(
+            c_start,
+            criteria=c_start['criteria'] + [
+                {'id': 'K2', 'by': 'check', 'text': 'Negative subtraction test passes.'},
+                {'id': 'R4', 'by': 'review', 'text': 'sub does not mutate its arguments.'},
+            ],
+            tests=['def test_sub', 'def test_sub_negative'],
+        )
+        added_path = self.json_file(c_added)
+        with open(added_path, 'rb') as f:
+            added_raw = f.read()
+        self.ok(self.flow('plan', added_path))
+        with open(stored, 'rb') as f:
+            self.assertEqual(f.read(), added_raw)
+        self.assertEqual(self.rows()[-1]['contract_sha256'], hashlib.sha256(added_raw).hexdigest())
+        self.assertEqual(self.next_fields('C1')['state'], 'BUILDING')
+
+        # A second writer completion before submit may revise/drop writer-added criteria as long as start criteria stay exact.
+        c_revised = dict(
+            c_start,
+            criteria=c_start['criteria'] + [
+                {'id': 'R4', 'by': 'review', 'text': 'sub handles negative results cleanly.'},
+            ],
+            tests=['def test_sub', 'def test_sub_negative'],
+        )
+        rev_path = self.json_file(c_revised)
+        with open(rev_path, 'rb') as f:
+            rev_raw = f.read()
+        self.ok(self.flow('plan', rev_path))
+        with open(stored, 'rb') as f:
+            self.assertEqual(f.read(), rev_raw)
+        self.assertEqual(self.next_fields('C1')['state'], 'BUILDING')
+
+        # Without USER_DECISION, changing goal, scope, invariants, or dropping/modifying any start criterion is refused.
+        def refused_plan(obj, state, label):
+            p = self.json_file(obj)
+            with open(p, 'rb') as f:
+                dig = hashlib.sha256(f.read()).hexdigest()
+            before = self.snap()
+            with open(stored, 'rb') as f:
+                before_contract = f.read()
+            r = self.flow('plan', p)
+            self.assertNotEqual(r.returncode, 0, label)
+            self.assertIn(f"refused: C1 is {state}; a contract change after start needs the owner's decision:", r.stderr, label)
+            self.assertIn(f'action=contract-change contract_sha256={dig}', r.stderr, label)
+            self.assertEqual(self.snap(), before, label)
+            with open(stored, 'rb') as f:
+                self.assertEqual(f.read(), before_contract, label)
+            return p, dig
+
+        start_crit = c_start['criteria']
+        bad_building = (
+            ('goal', dict(c_revised, goal='Add subtraction and multiplication.')),
+            ('scope', dict(c_revised, scope=['app.py', 'test_app.py', 'README.md'])),
+            ('invariants edit', dict(c_revised, invariants=['app.py imports os.'])),
+            ('invariants drop', {k: v for k, v in c_revised.items() if k != 'invariants'}),
+            ('invariants add', dict(c_revised, invariants=base_inv + ['extra invariant.'])),
+            ('drop start criterion', dict(c_revised, criteria=start_crit[1:])),
+            ('change start id', dict(c_revised, criteria=[dict(start_crit[0], id='K9')] + start_crit[1:])),
+            ('change start by', dict(c_revised, criteria=[dict(start_crit[0], by='review')] + start_crit[1:])),
+            ('change start text', dict(c_revised, criteria=[dict(start_crit[1], text='sub returns a - b')] + [start_crit[0]] + start_crit[2:])),
+        )
+        for label, obj in bad_building:
+            refused_plan(obj, 'BUILDING', label)
+
+        # submit checks the new tests and the scope from the start base.
+        sha_miss = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST})
+        r = self.flow('submit', 'C1', '--sha', sha_miss)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('FAIL tests:', r.stdout)
+        self.assertIn('def test_sub_negative', r.stdout)
+
+        git(self.w1, 'reset', '--hard', self.base)
+        sha_scope = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST + NEG_TEST, 'other.py': 'X = 1\n'})
+        r = self.flow('submit', 'C1', '--sha', sha_scope)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('FAIL scope:', r.stdout)
+        self.assertIn('other.py', r.stdout)
+
+        git(self.w1, 'reset', '--hard', self.base)
+        sha1 = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST + NEG_TEST})
+        self.ok(self.flow('submit', 'C1', '--sha', sha1))
+
+        # Once submitted, every state (SUBMITTED, REVIEWING, REWORK, FIXING) refuses even adding a criterion/test
+        # without USER_DECISION, and accepts it with the owner's contract-change decision.
+        def check_post_submit_state(state, extra_id):
+            c_more = dict(
+                c_revised,
+                criteria=c_revised['criteria'] + [{'id': extra_id, 'by': 'check', 'text': f'Extra check {extra_id}.'}],
+            )
+            p, dig = refused_plan(c_more, state, f'{state} without decision')
+            self.ok(run_py(CP_PY, self.sdir, 'event', 'USER_DECISION', f'contract_sha256={dig}',
+                           'decision=APPROVE', 'action=contract-change', f'what=owner allows {extra_id}'))
+            self.ok(self.flow('plan', p))
+            self.assertEqual(self.next_fields('C1')['state'], state)
+            c_revised['criteria'] = c_more['criteria']
+
+        check_post_submit_state('SUBMITTED', 'K3')
+
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+        # The first review asks the writer-added review criterion R4 as well.
+        self.assertEqual(self.rows()[-1]['asked'], ['R1', 'R2', 'R3', 'R4'])
+        check_post_submit_state('REVIEWING', 'K4')
+
+        self.ok(self.verdict('C1', sha1, [
+            ('R1', 'pass', ''), ('R2', 'pass', ''), ('R3', 'pass', ''), ('R4', 'fail', 'app.py:5 needs check'),
+        ]))
+        check_post_submit_state('REWORK', 'K5')
+
+        self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER))
+        check_post_submit_state('FIXING', 'K6')
+
+        sha2 = self.commit({'app.py': APP_SUB + '# verified\n'})
+        self.ok(self.flow('submit', 'C1', '--sha', sha2))
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+        self.ok(self.verdict('C1', sha2, [('R4', 'pass', '')]))
+
+        # READY, STOPPED and PROMOTED refuse plan even with a USER_DECISION.
+        c_late = dict(c_revised, tests=['def test_sub'])
+        p_late = self.json_file(c_late)
+        with open(p_late, 'rb') as f:
+            dig_late = hashlib.sha256(f.read()).hexdigest()
+        self.ok(run_py(CP_PY, self.sdir, 'event', 'USER_DECISION', f'contract_sha256={dig_late}',
+                       'decision=APPROVE', 'action=contract-change', 'what=owner'))
+        r_ready = self.flow('plan', p_late)
+        self.assertNotEqual(r_ready.returncode, 0)
+        self.assertIn('refused: C1 is READY; allowed: land', r_ready.stderr)
+
+        self.ok(self.flow('land', 'C1'))
+        r_prom = self.flow('plan', p_late)
+        self.assertNotEqual(r_prom.returncode, 0)
+        self.assertIn('refused: C1 is PROMOTED; allowed: next', r_prom.stderr)
+
+        self.ok(self.flow('stop', 'C1.start', '--reason', 'not needed'))
+        r_stop = self.flow('plan', self.json_file(self.contract_obj('C1.start')))
+        self.assertNotEqual(r_stop.returncode, 0)
+        self.assertIn('refused: C1.start is STOPPED; allowed: next', r_stop.stderr)
+
+    def test_briefs_offer_writer_criteria_and_base_defects_as_notes(self):
+        invariants = ['app.py imports nothing.']
+        self.plan('C1', invariants=invariants)
+        _, start_brief_path, _ = self.start('C1').stdout.splitlines()
+        start_text = self.read(start_brief_path)
+        start_lines = start_text.splitlines()
+        self.assertLessEqual(len(start_lines), 30)
+        cpath = os.path.join(self.sdir, 'contracts', 'C1.json')
+        env_path = os.path.join(self.repo, '.refinery', 'worker-envelope.md')
+        self.assertEqual(start_lines[:-3], [
+            '# Writer brief: change C1, task C1-w1',
+            f'Contract (goal, scope, criteria, tests): {cpath}',
+            f'Slot (edit and commit only here): {self.w1}',
+            'Branch: slot/w1',
+            f'Base commit: {self.base}',
+            f'Worker envelope (repository rules): {env_path}',
+            'Commit on this branch and leave the slot clean. The Lead then runs flow.py submit, which refuses unless',
+            'the commit is the slot HEAD on this branch and descends from the base commit, the slot and the primary',
+            'checkout are clean, every path changed since the change started',
+            'matches a scope glob, every text under tests occurs in a file of the commit, and the isolated gate passes on it.',
+            'Return exactly four lines:',
+            'status: READY or BLOCKED',
+            'commit: the full 40-hex SHA of the slot HEAD',
+            'tests: one line naming the command you ran and its result',
+            'concerns: none, or one line each',
+        ])
+        added_lines = '\n'.join(start_lines[-3:])
+        for needle in (
+            'add criteria (by check or review) and tests that cover the goal and invariants',
+            'change,',
+            'goal, scope, invariants and the existing criteria exactly',
+            'whole contract JSON',
+            'after the four answer lines',
+            'plan it before submit',
+        ):
+            self.assertIn(needle, added_lines)
+
+        sha1 = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST})
+        self.ok(self.flow('submit', 'C1', '--sha', sha1))
+
+        _, rev1_path = self.ok(self.flow('review', 'C1', '--model', REVIEWER)).stdout.splitlines()
+        rev1_lines = self.read(rev1_path).splitlines()
+        self.assertLessEqual(len(rev1_lines), 30)
+        at = rev1_lines.index('Findings: report a defect outside the listed ids only when, on the default configuration of git and the tools,')
+        self.assertEqual(rev1_lines[:at], [
+            '# Review brief: change C1, task C1-r1',
+            f'Contract (goal, scope, criteria): {cpath}',
+            f'Repository: {self.repo}',
+            f'Commit to review: {sha1}',
+            f'Base: {self.base}',
+            'Ids to answer: R1, R2, R3',
+            'Read only: do not edit, create or delete files, commit, switch branches or start other agents.',
+            f'Read the change with: git -C "{self.repo}" diff {self.base} {sha1}',
+            'Answer each listed id exactly once with pass, fail or uncertain; a fail or uncertain needs',
+            'evidence (file:line and why). Ids that are not listed are refused; the Lead rules on each uncertain.',
+        ])
+        inv_at = rev1_lines.index('Invariants of this contract:')
+        findings_block = '\n'.join(rev1_lines[at:inv_at])
+        for needle in (
+            'the reviewed commits bring in',
+            'a wrong outcome that the base commit does not already give',
+            'A defect',
+            'the base commit already has is a note, which the Lead may plan as a new change',
+        ):
+            self.assertIn(needle, findings_block)
+        self.assertEqual(rev1_lines[inv_at:], [
+            'Invariants of this contract:',
+            '- app.py imports nothing.',
+            'Return only this JSON object (UTF-8, at most 64 KB; findings may be empty):',
+            f'{{"review_sha": "{sha1}", "answers": [{{"id": "<listed id>", "answer": "pass|fail|uncertain",',
+            '  "evidence": "<text>"}], "findings": [{"location": "<file:line>", "trigger": "<input or steps>",',
+            '  "consequence": "<what goes wrong>"}], "notes": ["<text>"]}',
+        ])
+
+        self.ok(self.verdict('C1', sha1, [('R1', 'fail', 'app.py:5 wrong'), ('R2', 'pass', ''), ('R3', 'pass', '')]))
+        _, fix_brief_path, _ = self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER)).stdout.splitlines()
+        fix_text = self.read(fix_brief_path)
+        for forbidden in ('add criteria', 'whole contract JSON', 'plan it before submit'):
+            self.assertNotIn(forbidden, fix_text)
+        self.assertEqual(fix_text.splitlines(), [
+            '# Writer brief: change C1, task C1-w2',
+            f'Contract (goal, scope, criteria, tests): {cpath}',
+            f'Slot (edit and commit only here): {self.w1}',
+            'Branch: slot/w1',
+            f'Base commit: {sha1}',
+            f'Worker envelope (repository rules): {env_path}',
+            f'The base commit is the previous submission {sha1}: add commits on top of it.',
+            "Fix each failed criterion (with the reviewer's evidence) and each blocking finding:",
+            '- R1: sub(a, b) returns a - b. | evidence: app.py:5 wrong',
+            'Commit on this branch and leave the slot clean. The Lead then runs flow.py submit, which refuses unless',
+            'the commit is the slot HEAD on this branch and descends from the base commit, the slot and the primary',
+            'checkout are clean, every path changed since the change started',
+            'matches a scope glob, every text under tests occurs in a file of the commit, and the isolated gate passes on it.',
+            'Return exactly four lines:',
+            'status: READY or BLOCKED',
+            'commit: the full 40-hex SHA of the slot HEAD',
+            'tests: one line naming the command you ran and its result',
+            'concerns: none, or one line each',
+        ])
+
+        sha2 = self.commit({'app.py': APP_SUB + '# fixed\n'})
+        self.ok(self.flow('submit', 'C1', '--sha', sha2))
+        _, rev2_path = self.ok(self.flow('review', 'C1', '--model', REVIEWER)).stdout.splitlines()
+        rev2_text = self.read(rev2_path)
+        self.assertIn('the base commit already has is a note, which the Lead may plan as a new change', rev2_text)
 
 
 if __name__ == '__main__':
