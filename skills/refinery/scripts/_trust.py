@@ -47,6 +47,20 @@ def validate_protected_branches(cfg):
     return [x.strip() for x in pb]
 
 
+def gate_at_submit_enabled(cfg):
+    checks = cfg.get('checks')
+    if checks is None:
+        return True
+    if not isinstance(checks, dict):
+        fail('config.json checks must be a JSON object')
+    if 'gate_at_submit' not in checks:
+        return True
+    val = checks['gate_at_submit']
+    if not isinstance(val, bool):
+        fail(f'config.json checks.gate_at_submit must be a JSON boolean (got {val!r})')
+    return val
+
+
 def validate_hook_relpath(rel_path, label='hook'):
     norm = str(rel_path).replace('\\', '/')
     while norm.startswith('./'):

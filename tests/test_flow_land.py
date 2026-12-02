@@ -202,7 +202,8 @@ class TestFlowLand(unittest.TestCase):
     def test_land_promotes_ready_change(self):
         sha = self.ready('C1', SUB)
         r = self.ok(self.flow('land', 'C1', '--dry-run'))
-        for needle in ('[gate] PASS', f'[promote:dry-run] PASS target=main {self.base[:12]} -> {sha[:12]}',
+        self.assertNotIn('[gate]', r.stdout)
+        for needle in (f'[promote:dry-run] PASS target=main {self.base[:12]} -> {sha[:12]}',
                        f'[land] C1 dry-run PASS target=main candidate={sha}'):
             self.assertIn(needle, r.stdout)
         self.assertEqual((self.head(), self.states('C1')), (self.base, ['READY']))
@@ -214,7 +215,9 @@ class TestFlowLand(unittest.TestCase):
         self.assertIn(f'[promote] OK target=main {self.base[:12]} -> {sha[:12]}', r.stdout)
         self.assertIn(f'[land] C1 PROMOTED target=main candidate={sha}', r.stdout)
         self.assertEqual((self.head(), tf.git(self.repo, 'rev-parse', 'HEAD'), tf.git(self.repo, 'status', '--porcelain')), (sha, sha, ''))
-        with open(os.path.join(self.sdir, 'gates', f'{sha}.json'), encoding='utf-8') as f:
+        gfiles = [fn for fn in os.listdir(os.path.join(self.sdir, 'gates')) if fn.endswith('.json')]
+        self.assertEqual(len(gfiles), 1)
+        with open(os.path.join(self.sdir, 'gates', gfiles[0]), encoding='utf-8') as f:
             gate = json.load(f)
         self.assertEqual((gate['exit_code'], gate['base_sha'], gate['ticket_shas']), (0, self.base, {'C1': sha}))
         rows = self.rows()
@@ -279,7 +282,14 @@ class TestFlowLand(unittest.TestCase):
         self.assertNotIn('land', [row.get('flow') for row in self.rows()])
 
     def test_land_passes_gate_and_promote_refusals_on(self):
-        # The gate runs the tests with -v and this test fails only there: the fast check passes, the gate refuses.
+        # With gate_at_submit=false, the fast check passes at submit and the gate runs at land (where -v fails test_quiet).
+        cfg_path = os.path.join(self.repo, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+        cfg['checks']['gate_at_submit'] = False
+        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(cfg, f, indent=2)
+        tf.git(self.repo, 'commit', '-am', 'chore: gate_at_submit false for land refusal test')
         quiet = '\n    def test_quiet(self):\n        import sys\n        self.assertNotIn("-v", sys.argv)\n'
         self.ready('C1', {'app.py': tf.APP_SUB, 'test_app.py': tf.TESTS + tf.SUB_TEST + quiet})
         head = self.commit({'README.md': 'demo\n'}, wt=self.repo, msg='docs: the target moves on')
@@ -325,7 +335,7 @@ class TestFlowLand(unittest.TestCase):
         self.assertIn('[gate] PASS', r.stdout)
         cand = re.search(r'action=promote-protected candidate_sha=([0-9a-f]{40})', r.stderr).group(1)
         self.assertEqual((self.head('release'), self.states('C1', 'C2')), (release, ['READY'] * 2))
-        gate = os.path.join(self.sdir, 'gates', f'{cand}.json')
+        gate = re.search(r'\[gate\] PASS .* result=(\S+)', r.stdout).group(1)
         with open(gate, 'rb') as f:
             stored = f.read()
         self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'USER_DECISION', f'candidate_sha={cand}', 'decision=APPROVE',
@@ -478,8 +488,15 @@ class TestFlowLand(unittest.TestCase):
     # S2
 
     def test_land_refusal_names_next_steps(self):
-        # The gate runs the tests with -v and C1's test_quiet fails only there; promote refuses a checked-out target with an
-        # uncommitted tracked change. Each refusal passes through, and the last line on stderr names the next steps.
+        # With gate_at_submit=false, the gate runs at land (where -v fails C1's test_quiet); promote refuses a checked-out target
+        # with an uncommitted tracked change. Each refusal passes through, and the last line on stderr names the next steps.
+        cfg_path = os.path.join(self.repo, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+        cfg['checks']['gate_at_submit'] = False
+        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(cfg, f, indent=2)
+        tf.git(self.repo, 'commit', '-am', 'chore: gate_at_submit false for next steps test')
         quiet = '\n    def test_quiet(self):\n        import sys\n        self.assertNotIn("-v", sys.argv)\n'
         self.ready('C1', {'app.py': tf.APP_SUB, 'test_app.py': tf.TESTS + tf.SUB_TEST + quiet})
         sha2 = self.ready('C2', NOTES, slot='w2', scope=['notes.md'], tests=[])
@@ -632,6 +649,124 @@ class TestFlowLand(unittest.TestCase):
         r_ok = self.ok(self.flow('land', 'C1'))
         self.assertIn(f'[land] C1 PROMOTED target=main candidate={sha_x}', r_ok.stdout)
         self.assertEqual(self.head(), sha_x)
+
+    # G3
+
+    def test_land_reuses_submit_gate_for_same_tree(self):
+        # Count every execution of the gate command via a counter log outside the repo.
+        gate_log = os.path.join(self.tmp, 'gate_runs.log')
+        cfg_path = os.path.join(self.repo, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+        cfg['checks']['gate_cmd'] = (
+            f'python -c "import os, subprocess, unittest; '
+            f't = subprocess.check_output([\'git\', \'rev-parse\', \'HEAD^{{tree}}\'], text=True).strip(); '
+            f'open({gate_log!r}, \'a\', encoding=\'utf-8\').write(t + \'\\n\'); '
+            f'r = unittest.main(module=\'test_app\', exit=False); print(\'OK\' if r.result.wasSuccessful() else \'FAIL\'); '
+            f'raise SystemExit(0 if r.result.wasSuccessful() else 1)"'
+        )
+        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(cfg, f, indent=2)
+        tf.git(self.repo, 'commit', '-am', 'chore: counting gate_cmd')
+        self.base = self.head()
+
+        # 1) Single READY change descending from main: submit runs gate once; land reuses it (no gate command run).
+        sha1 = self.ready('C1', SUB)
+        with open(gate_log, encoding='utf-8') as f:
+            runs_after_submit = f.read().splitlines()
+        self.assertEqual(runs_after_submit, [tf.git(self.repo, 'rev-parse', f'{sha1}^{{tree}}')])
+
+        r_land = self.ok(self.flow('land', 'C1'))
+        self.assertNotIn('[gate]', r_land.stdout)
+        self.assertIn(f'[land] C1 PROMOTED target=main candidate={sha1}', r_land.stdout)
+        self.assertEqual(self.head(), sha1)
+        with open(gate_log, encoding='utf-8') as f:
+            runs_after_land = f.read().splitlines()
+        self.assertEqual(runs_after_land, runs_after_submit)
+
+        # 2) When the trusted config / gate command changes since submit (on the same tree and same target head),
+        #    land MUST rerun the gate before promoting!
+        # Commit integration_branch='dev' on main first so team governance reads refs/heads/dev, then branch dev from main.
+        cfg['integration_branch'] = 'dev'
+        cfg['protected_branches'] = []
+        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(cfg, f, indent=2)
+        tf.git(self.repo, 'commit', '-am', 'chore: use dev as integration_branch')
+        tf.git(self.repo, 'branch', 'dev', 'main')
+
+        sha2 = self.ready('C2', NOTES, slot='w2', scope=['notes.md'], tests=[])
+        tree2 = tf.git(self.repo, 'rev-parse', f'{sha2}^{{tree}}')
+        with open(gate_log, encoding='utf-8') as f:
+            before_cfg_change = f.read().splitlines()
+        self.assertEqual(before_cfg_change[-1], tree2)
+
+        # Update trusted gate_cmd on integration_branch 'dev' (main does NOT move; C2 still descends from main).
+        tf.git(self.repo, 'checkout', 'dev')
+        cfg['checks']['gate_cmd'] = (
+            f'python -c "import os, subprocess, unittest; '
+            f't = subprocess.check_output([\'git\', \'rev-parse\', \'HEAD^{{tree}}\'], text=True).strip(); '
+            f'open({gate_log!r}, \'a\', encoding=\'utf-8\').write(\'v2:\' + t + \'\\n\'); '
+            f'r = unittest.main(module=\'test_app\', exit=False); print(\'OK\' if r.result.wasSuccessful() else \'FAIL\'); '
+            f'raise SystemExit(0 if r.result.wasSuccessful() else 1)"'
+        )
+        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(cfg, f, indent=2)
+        tf.git(self.repo, 'commit', '-am', 'chore: change gate_cmd on dev')
+        tf.git(self.repo, 'checkout', 'main')
+
+        r_land2 = self.ok(self.flow('land', 'C2', '--target', 'main'))
+        self.assertIn('[gate] PASS', r_land2.stdout)
+        self.assertIn(f'[land] C2 PROMOTED target=main candidate={sha2}', r_land2.stdout)
+        self.assertEqual(self.head('main'), sha2)
+        with open(gate_log, encoding='utf-8') as f:
+            after_cfg_change = f.read().splitlines()
+        self.assertEqual(after_cfg_change, before_cfg_change + [f'v2:{tree2}'])
+
+    def test_wave_land_gates_new_tree(self):
+        gate_log = os.path.join(self.tmp, 'wave_gate_runs.log')
+        cfg_path = os.path.join(self.repo, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+        cfg['checks']['gate_cmd'] = (
+            f'python -c "import subprocess, unittest; '
+            f't = subprocess.check_output([\'git\', \'rev-parse\', \'HEAD^{{tree}}\'], text=True).strip(); '
+            f'open({gate_log!r}, \'a\', encoding=\'utf-8\').write(t + \'\\n\'); '
+            f'r = unittest.main(module=\'test_app\', exit=False); print(\'OK\' if r.result.wasSuccessful() else \'FAIL\'); '
+            f'raise SystemExit(0 if r.result.wasSuccessful() else 1)"'
+        )
+        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(cfg, f, indent=2)
+        tf.git(self.repo, 'commit', '-am', 'chore: counting gate_cmd for wave')
+
+        # 1) Multi-change wave land: submit gates C1 and C2 (2 runs); wave land builds 2 merge commits
+        #    and runs the gate ONCE on the final merged tree (3 runs total).
+        sha1 = self.ready('C1', SUB)
+        sha2 = self.ready('C2', NOTES, slot='w2', scope=['notes.md'], tests=[])
+        tree1 = tf.git(self.repo, 'rev-parse', f'{sha1}^{{tree}}')
+        tree2 = tf.git(self.repo, 'rev-parse', f'{sha2}^{{tree}}')
+        with open(gate_log, encoding='utf-8') as f:
+            self.assertEqual(f.read().splitlines(), [tree1, tree2])
+
+        r_wave = self.ok(self.flow('land', 'C1', 'C2'))
+        self.assertIn('[gate] PASS', r_wave.stdout)
+        cand_wave = re.search(r'\[land\] C1,C2 PROMOTED target=main candidate=([0-9a-f]{40})', r_wave.stdout).group(1)
+        tree_wave = tf.git(self.repo, 'rev-parse', f'{cand_wave}^{{tree}}')
+        self.assertNotIn(tree_wave, (tree1, tree2))
+        with open(gate_log, encoding='utf-8') as f:
+            self.assertEqual(f.read().splitlines(), [tree1, tree2, tree_wave])
+
+        # 2) Single change when target moved since change started: submit gates C3; target moves;
+        #    land merges and runs the gate ONCE on the new merged tree.
+        sha3 = self.ready('C3', {'extra.txt': 'hello\n'}, slot='w1', scope=['extra.txt'], tests=[])
+        tree3 = tf.git(self.repo, 'rev-parse', f'{sha3}^{{tree}}')
+        self.commit({'README.md': 'target moved\n'}, wt=self.repo, msg='docs: move target')
+        r_single_merge = self.ok(self.flow('land', 'C3'))
+        self.assertIn('[gate] PASS', r_single_merge.stdout)
+        cand_m = re.search(r'\[land\] C3 PROMOTED target=main candidate=([0-9a-f]{40})', r_single_merge.stdout).group(1)
+        tree_m = tf.git(self.repo, 'rev-parse', f'{cand_m}^{{tree}}')
+        self.assertNotEqual(tree_m, tree3)
+        with open(gate_log, encoding='utf-8') as f:
+            self.assertEqual(f.read().splitlines(), [tree1, tree2, tree_wave, tree3, tree_m])
 
 
 if __name__ == '__main__':

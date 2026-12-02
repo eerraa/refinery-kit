@@ -47,21 +47,21 @@ The first matching row wins; never fall back. Read only the matched adapter.
 3. Record the run's charter (goal, limits, priorities; at most 16 KB): `flow.py charter FILE`.
 
 ## 4. The loop
-`flow.py --repo "<repo>" next` prints the charter's first lines, recent rulings and each change's state with the one verb it allows; run that verb. Read [references/flow.md](references/flow.md) first.
+`flow.py --repo "<repo>" next` prints the charter, recent rulings and each change's allowed verb; run it. Read [references/flow.md](references/flow.md) first.
 - `plan FILE`: store a contract.
-- `start C --slot S --base REF (--model M | --self)`: reserve a slot and write the writer brief (none with `--self`); dispatch it.
-- `submit C --sha SHA`: check the writer's commit (slot, scope, tests, `checks.fast_cmd`).
-- `review C --model M`: write the review brief; dispatch it to a fresh reviewer.
+- `start C --slot S --base REF (--model M | --self)`: reserve slot, write brief (none for `--self`), dispatch.
+- `submit C --sha SHA`: check slot, scope, tests and run the gate (tree-keyed receipt; `checks.fast_cmd` if `checks.gate_at_submit` is `false`).
+- `review C --model M`: write review brief; dispatch fresh reviewer.
 - `verdict C --file F [--rule ID=pass|fail:REASON]... [--dismiss Fn:REASON]...`: record the reviewer's JSON.
-- `fix C --slot S (--model M | --self)`: the one fix round, in the start's slot and mode.
-- `land C...`: merge, gate and promote READY changes.
+- `fix C --slot S (--model M | --self)`: one fix round in start's slot and mode.
+- `land C...`: promote READY changes (reuses a matching tree receipt; merges and gates a new tree).
 - `stop C --reason TEXT`: stop a live change and free its slot.
 - `charter FILE`: record the run's direction.
 - `rule TEXT [--change C]`: record a one-line ruling.
 - `next [C] [--all]`: print states.
 - `report`: print times, builds and reviews.
 
-A finding blocks only when, on the default configuration with trusted parts behaving, content of the reviewed commits breaks a criterion or an invariant of the contract; anything else is a note ([references/review.md](references/review.md)).
+A finding blocks only when, on default configuration with trusted parts behaving, reviewed commits break a contract criterion or invariant; else a note ([references/review.md](references/review.md)).
 
 When `land` refuses a conflict or a `generated_globs` path, use the hand-driven wave path in [references/escalation.md](references/escalation.md); it also covers stopped changes, runs that fail to start, owner decisions and restarts.
 

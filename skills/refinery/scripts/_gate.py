@@ -39,6 +39,51 @@ def gate_lock(state_dir, timeout=60.0):
     return file_lock(os.path.join(state_dir, '.gate.lock'), timeout=timeout)
 
 
+def gate_receipt_key(tree_sha, config_sha, cmd_sha):
+    payload = json.dumps({
+        'tree_sha': tree_sha,
+        'config_sha': config_sha,
+        'cmd_sha': cmd_sha,
+    }, sort_keys=True).encode('utf-8')
+    return sha256_bytes(payload)
+
+
+def gate_receipt_path(state_dir, tree_sha, config_sha, cmd_sha):
+    return os.path.join(state_dir, 'gates', f'{gate_receipt_key(tree_sha, config_sha, cmd_sha)}.json')
+
+
+def check_gate_receipt(state_dir, tree_sha, config_sha, cmd_sha):
+    """Return (gate_path, None) if a passing Lead-owned gate receipt matches (tree_sha, config_sha, cmd_sha), else (gate_path, err)."""
+    gate_path = gate_receipt_path(state_dir, tree_sha, config_sha, cmd_sha)
+    if not os.path.isfile(gate_path):
+        return gate_path, f'missing Lead-owned gate result {gate_path}; run slots.py gate first'
+    try:
+        with open(gate_path, encoding='utf-8') as f:
+            gate = json.load(f)
+    except (OSError, ValueError):
+        return gate_path, f'unreadable gate result {gate_path}'
+    if not isinstance(gate, dict):
+        return gate_path, f'invalid gate result {gate_path}'
+    if (
+        type(gate.get('schema_version')) is not int
+        or gate.get('schema_version') != 1
+        or gate.get('tree_sha') != tree_sha
+        or gate.get('config_sha') != config_sha
+        or gate.get('cmd_sha') != cmd_sha
+        or type(gate.get('exit_code')) is not int
+        or gate.get('exit_code') != 0
+        or gate.get('timed_out') is not False
+        or gate.get('state_tampered') is not False
+        or gate.get('setup_error') is not None
+        or gate.get('regex_matched') is not True
+        or gate.get('clean_before') is not True
+        or gate.get('tracked_clean_after') is not True
+        or gate.get('cleanup_error') is not None
+    ):
+        return gate_path, f'gate result {gate_path} does not match tree/config/cmd or did not pass cleanly'
+    return gate_path, None
+
+
 def parse_ticket_map(single_ticket, tickets_arg, primary, candidate_sha):
     if single_ticket and tickets_arg:
         fail('pass either --ticket or --tickets, not both')
@@ -147,8 +192,8 @@ def _diff_integrity(pre, post, state_dir):
     return changed
 
 
-def run_gate(args):
-    ctx = resolve_repo_context(args.repo, args.primary)
+def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
+    ctx = resolve_repo_context(repo, primary_arg)
     primary, common_dir = ctx['primary'], ctx['common_dir']
     sdir = state_dir_of(primary)
 
@@ -160,27 +205,8 @@ def run_gate(args):
             if os.path.exists(os.path.join(sdir, JOURNAL_FILENAME)):
                 fail(f'pending promotion journal found in {sdir}; run check.py --reconcile first')
 
-        cand_sha = run_git(primary, 'rev-parse', '--verify', f'{args.candidate}^{{commit}}').stdout.strip()
-
-        # Write a provisional failing receipt IMMEDIATELY after resolving candidate_sha
-        # (BEFORE base/ticket parsing, hook reads, or trust checks) so NO earlier PASS survives any rerun failure.
-        gates_dir = os.path.join(sdir, 'gates')
-        os.makedirs(gates_dir, exist_ok=True)
-        result_path = os.path.join(gates_dir, f'{cand_sha}.json')
-        write_json(result_path, {
-            'schema_version': 1, 'candidate_sha': cand_sha, 'base_sha': None,
-            'tree_sha': None, 'config_sha': cfg_sha, 'cmd_sha': None,
-            'governance_ref': gov_ref, 'ticket_shas': {},
-            'exit_code': 1, 'timed_out': False, 'regex_matched': False,
-            'clean_before': False, 'tracked_clean_after': False,
-            'setup_error': 'gate in progress or aborted', 'state_tampered': False,
-            'tampered_reasons': [], 'cleanup_error': None, 'duration_s': 0.0,
-            'recorded_at': now(), 'output_tail': [],
-        })
-
-        base_sha = run_git(primary, 'rev-parse', '--verify', f'{args.base}^{{commit}}').stdout.strip()
+        cand_sha = run_git(primary, 'rev-parse', '--verify', f'{candidate}^{{commit}}').stdout.strip()
         tree_sha = run_git(primary, 'rev-parse', '--verify', f'{cand_sha}^{{tree}}').stdout.strip()
-        ticket_shas = parse_ticket_map(args.ticket, args.tickets, primary, cand_sha)
 
         checks = cfg.get('checks') or {}
         gate_cmd = checks.get('gate_cmd')
@@ -189,6 +215,27 @@ def run_gate(args):
             fail('trusted .refinery/config.json requires checks.gate_cmd or checks.gate_script')
         verify_private_trust_anchor(sdir, gov_ref, cfg_sha, pp_sha, gs_sha)
         cmd_sha = compute_gate_cmd_sha(cfg, pp_sha, gs_sha)
+
+        # Write a provisional failing receipt IMMEDIATELY after resolving (tree_sha, cfg_sha, cmd_sha)
+        # (BEFORE base/ticket parsing, worktree setup, or command execution) so NO earlier PASS for
+        # the same tree, config and command survives any rerun failure.
+        gates_dir = os.path.join(sdir, 'gates')
+        os.makedirs(gates_dir, exist_ok=True)
+        result_path = gate_receipt_path(sdir, tree_sha, cfg_sha, cmd_sha)
+        write_json(result_path, {
+            'schema_version': 1, 'candidate_sha': cand_sha, 'base_sha': None,
+            'tree_sha': tree_sha, 'config_sha': cfg_sha, 'cmd_sha': cmd_sha,
+            'governance_ref': gov_ref, 'ticket_shas': {},
+            'exit_code': 1, 'timed_out': False, 'regex_matched': False,
+            'clean_before': False, 'tracked_clean_after': False,
+            'setup_error': 'gate in progress or aborted', 'state_tampered': False,
+            'tampered_reasons': [], 'cleanup_error': None, 'duration_s': 0.0,
+            'recorded_at': now(), 'output_tail': [],
+        })
+
+        base_sha = run_git(primary, 'rev-parse', '--verify', f'{base}^{{commit}}').stdout.strip()
+        ticket_shas = parse_ticket_map(ticket, tickets, primary, cand_sha)
+
         gate_regex = checks.get('gate_success_regex')
         gate_timeout = int(checks.get('gate_timeout_seconds') or 900)
         heavy_lock_name = cfg.get('heavy_lock')
@@ -286,8 +333,8 @@ def run_gate(args):
         setup_err is None and rc == 0 and not timed_out and regex_matched
         and clean_before and tracked_clean_after and not state_tampered and cleanup_err is None
     )
+    reasons = []
     if not passed:
-        reasons = []
         if setup_err:
             reasons.append(setup_err)
         if timed_out:
@@ -302,7 +349,25 @@ def run_gate(args):
             reasons.append(f'mutated control-plane state ({", ".join(tampered)})')
         if cleanup_err:
             reasons.append(f'cleanup_error={cleanup_err}')
-        fail(f"gate FAILED for {cand_sha[:12]} ({'; '.join(reasons)}); recorded at {result_path}")
+    return {
+        'passed': passed,
+        'reasons': reasons,
+        'record': record,
+        'result_path': result_path,
+        'cand_sha': cand_sha,
+        'base_sha': base_sha,
+        'ticket_shas': ticket_shas,
+        'duration_s': duration_s,
+    }
 
-    print(f'[gate] PASS candidate={cand_sha[:12]} base={base_sha[:12]} tickets={len(ticket_shas)} duration={duration_s}s result={result_path}')
+
+def run_gate(args):
+    res = execute_gate(args.repo, args.primary, args.candidate, args.base, ticket=args.ticket, tickets=args.tickets)
+    if not res['passed']:
+        fail(f"gate FAILED for {res['cand_sha'][:12]} ({'; '.join(res['reasons'])}); recorded at {res['result_path']}")
+
+    print(
+        f"[gate] PASS candidate={res['cand_sha'][:12]} base={res['base_sha'][:12]} "
+        f"tickets={len(res['ticket_shas'])} duration={res['duration_s']}s result={res['result_path']}"
+    )
     return 0
