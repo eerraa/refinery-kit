@@ -103,7 +103,6 @@ def _normalize_answers(answers, primary, existing_cfg=None):
         'gate_definition_globs': list(answers.get('gate_definition_globs') if 'gate_definition_globs' in answers else ex.get('gate_definition_globs', ['package.json', 'pyproject.toml', 'Makefile'])),
         'generated_globs': list(answers.get('generated_globs') if 'generated_globs' in answers else ex.get('generated_globs', [])),
         'post_prepare': post_prepare,
-        'scanner_excludes_verified': bool(answers.get('scanner_excludes_verified', ex.get('scanner_excludes_verified', False))),
         'extra_never': str(answers.get('extra_never') or '').strip(),
         'guidance_files': list(answers.get('guidance_files') or []),
         'stacks': list(answers.get('stacks') or ['generic']),
@@ -174,7 +173,6 @@ def _render_files(cfg, primary):
         'gate_definition_globs_json': json.dumps(cfg['gate_definition_globs']),
         'generated_globs_json': json.dumps(cfg['generated_globs']),
         'post_prepare_json': json.dumps(cfg['post_prepare']),
-        'scanner_excludes_verified_json': json.dumps(cfg['scanner_excludes_verified']),
     }
 
     rendered = {

@@ -3,7 +3,6 @@
 
   check.py [--repo PATH] [--primary PATH] --bootstrap [--json]
   check.py [--repo PATH] [--primary PATH] [--strict] [--json]
-  check.py [--repo PATH] [--primary PATH] --probe-git-write [--dir PATH]
   check.py [--repo PATH] [--primary PATH] --reconcile
 """
 import argparse
@@ -11,7 +10,6 @@ import json
 import os
 import re
 import sys
-import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _git import (  # noqa: E402
@@ -65,58 +63,6 @@ def _is_inside(parent, child):
         return os.path.commonpath([os.path.realpath(parent), os.path.realpath(child)]) == os.path.realpath(parent)
     except ValueError:
         return False
-
-
-def detect_scanner_collisions(primary, wt_root):
-    if not _is_inside(primary, wt_root):
-        return []
-    findings = []
-    if os.path.isdir(os.path.join(primary, 'node_modules')):
-        findings.append(('node_modules', 'error', 'nested worktrees inherit <primary>/node_modules upward; use sibling worktrees_dir'))
-    pkg_text = _read_text(os.path.join(primary, 'package.json')) if os.path.isfile(os.path.join(primary, 'package.json')) else ''
-
-    specs = (
-        ('jest', ('jest.config.js', 'jest.config.cjs', 'jest.config.mjs', 'jest.config.ts', 'jest.config.json'), '"jest"', 'error', 'Jest detected without .refinery in testPathIgnorePatterns'),
-        ('vitest', ('vitest.config.ts', 'vitest.config.js', 'vitest.config.mts', 'vitest.config.mjs', 'vite.config.ts'), '"vitest"', 'error', 'Vitest detected without explicit .refinery exclude'),
-        ('eslint-flat', ('eslint.config.js', 'eslint.config.mjs', 'eslint.config.cjs', 'eslint.config.ts'), None, 'error', 'Flat ESLint config lacks global .refinery/** ignore'),
-        ('tsconfig', ('tsconfig.json',), None, 'warn', 'tsconfig.json does not explicitly exclude .refinery'),
-    )
-    for tool, files, pkg_marker, sev, detail in specs:
-        found = [fn for fn in files if os.path.isfile(os.path.join(primary, fn))]
-        if found or (pkg_marker and pkg_marker in pkg_text):
-            texts = [_read_text(os.path.join(primary, fn)) for fn in found] + ([pkg_text] if pkg_marker else [])
-            if not any('.refinery' in t for t in texts):
-                findings.append((tool, sev, detail))
-
-    for py_cfg in ('pyproject.toml', 'pytest.ini', 'setup.cfg'):
-        p = os.path.join(primary, py_cfg)
-        if os.path.isfile(p):
-            t = _read_text(p)
-            if 'norecursedirs' in t and '.refinery' not in t and '.*' not in t:
-                findings.append(('pytest', 'error', f'{py_cfg} sets custom norecursedirs without .* or .refinery'))
-
-    if os.path.isfile(os.path.join(primary, 'Dockerfile')):
-        dign = os.path.join(primary, '.dockerignore')
-        if not os.path.isfile(dign) or '.refinery' not in _read_text(dign):
-            findings.append(('docker', 'error', 'Dockerfile present without .refinery in .dockerignore'))
-
-    return [{'tool': t, 'severity': s, 'detail': d} for t, s, d in findings]
-
-
-def probe_git_write(target_dir):
-    real_dir = os.path.realpath(target_dir)
-    p = run_git(real_dir, 'rev-parse', '--absolute-git-dir', check=False)
-    if p.returncode != 0:
-        return False, f'not a git directory: {real_dir}'
-    git_dir = p.stdout.strip()
-    probe = os.path.join(git_dir, f'.refinery-write-probe-{uuid.uuid4().hex[:8]}')
-    try:
-        with open(probe, 'w', encoding='utf-8') as f:
-            f.write('ok\n')
-        os.remove(probe)
-        return True, f'writable git dir: {git_dir}'
-    except OSError as e:
-        return False, f'git dir is NOT writable ({git_dir}): {e}'
 
 
 def reconcile_journal(primary):
@@ -228,12 +174,6 @@ def run_checks(repo, explicit_primary, bootstrap=False):
         if run_git(primary, 'check-ignore', '-q', '.refinery/config.json', check=False).returncode != 0:
             errors.append('private mode .refinery/config.json is NOT excluded via info/exclude')
 
-    for col in detect_scanner_collisions(primary, wt_root):
-        if col['severity'] == 'error' and not bool(cfg.get('scanner_excludes_verified')):
-            errors.append(f"scanner collision ({col['tool']}): {col['detail']}")
-        else:
-            warnings.append(f"scanner notice ({col['tool']}): {col['detail']}")
-
     for label, rel_val in (('post_prepare hook', (cfg.get('hooks') or {}).get('post_prepare')), ('gate_script', checks_cfg.get('gate_script'))):
         if rel_val:
             norm = str(rel_val).replace('\\', '/')
@@ -302,16 +242,10 @@ def main(argv=None):
     p.add_argument('--primary', default=None)
     p.add_argument('--bootstrap', action='store_true')
     p.add_argument('--strict', action='store_true')
-    p.add_argument('--probe-git-write', action='store_true')
-    p.add_argument('--dir', default=None)
     p.add_argument('--reconcile', action='store_true')
     p.add_argument('--json', action='store_true')
     args = p.parse_args(argv)
 
-    if args.probe_git_write:
-        ok, msg = probe_git_write(args.dir or args.repo)
-        print(json.dumps({'ok': ok, 'detail': msg}) if args.json else f"[probe-git-write] {'PASS' if ok else 'FAIL'} {msg}")
-        return 0 if ok else 2
     if args.reconcile:
         return reconcile_journal(resolve_repo_context(args.repo, args.primary)['primary'])
     res = run_checks(args.repo, args.primary, bootstrap=args.bootstrap)

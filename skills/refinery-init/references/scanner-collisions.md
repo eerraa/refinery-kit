@@ -26,5 +26,5 @@ When `worktrees_dir` is a sibling directory (e.g., `../<repo>-refinery-worktrees
 - **T3 Code**: Pass the exact absolute path of the sibling worktree in the `delegate_task` prompt (`isolation: "shared"`).
 - **Paseo**: Register the sibling worktree directory as a workspace (or configure workspace `cwd` access) and pass its `workspaceId` to `create_agent`.
 - **Claude Code**: Launch with `--add-dir ../<repo>-refinery-worktrees` (or add it to `permissions.additionalDirectories` in `.claude/settings.local.json`).
-- **Codex CLI**: Launch with `--add-dir ../<repo>-refinery-worktrees` and verify `.git` write access in PREFLIGHT (`check.py --probe-git-write`).
+- **Codex CLI**: Launch with `--add-dir ../<repo>-refinery-worktrees` and verify `.git` write access in PREFLIGHT (create and remove a temporary file in `git rev-parse --git-dir`).
 - **Antigravity**: Include the sibling directory in active workspace roots or verify filesystem access before dispatching `invoke_subagent`.
