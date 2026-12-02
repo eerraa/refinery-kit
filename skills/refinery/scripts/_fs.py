@@ -144,75 +144,44 @@ def _unlink_reparse_only(path):
         os.unlink(path)
 
 
-def _strip_reparse_points(root_dir):
-    if not os.path.exists(root_dir) and not is_reparse_or_link(root_dir):
-        return
+def _remove_tree_no_follow(root_dir):
+    """Remove a directory tree in one walk without descending into any link or reparse point."""
     if is_reparse_or_link(root_dir):
-        _unlink_reparse_only(root_dir)
-        return
-    stack = [root_dir]
+        raise RuntimeError(f'refusing tree delete on reparse root: {root_dir}')
+    stack = [(root_dir, False)]
     while stack:
-        cur = stack.pop()
-        try:
-            with os.scandir(cur) as it:
-                entries = list(it)
-        except OSError:
+        cur, visited = stack.pop()
+        if is_reparse_or_link(cur):
+            _unlink_reparse_only(cur)
             continue
+        if visited:
+            try:
+                os.chmod(cur, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+            except OSError:
+                pass
+            os.rmdir(cur)
+            continue
+        try:
+            os.chmod(cur, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+        except OSError:
+            pass
+        stack.append((cur, True))
+        with os.scandir(cur) as it:
+            entries = list(it)
         for entry in entries:
             p = entry.path
             if is_reparse_or_link(p):
                 _unlink_reparse_only(p)
             elif entry.is_dir(follow_symlinks=False):
-                stack.append(p)
-
-
-def _has_any_reparse(root_dir):
-    if is_reparse_or_link(root_dir):
-        return True
-    stack = [root_dir]
-    while stack:
-        cur = stack.pop()
-        try:
-            with os.scandir(cur) as it:
-                entries = list(it)
-        except OSError:
-            continue
-        for entry in entries:
-            if is_reparse_or_link(entry.path):
-                return True
-            if entry.is_dir(follow_symlinks=False):
-                stack.append(entry.path)
-    return False
-
-
-def _remove_plain_tree(root_dir):
-    """Delete a verified reparse-free tree bottom-up (never calls git worktree remove or shutil.rmtree)."""
-    if is_reparse_or_link(root_dir):
-        raise RuntimeError(f'refusing tree delete on reparse root: {root_dir}')
-    for dirpath, dirnames, filenames in os.walk(root_dir, topdown=False, followlinks=False):
-        if is_reparse_or_link(dirpath):
-            raise RuntimeError(f'refusing delete inside reparse dir: {dirpath}')
-        for fn in filenames:
-            fp = os.path.join(dirpath, fn)
-            if is_reparse_or_link(fp):
-                _unlink_reparse_only(fp)
+                stack.append((p, False))
             else:
                 try:
-                    os.chmod(fp, stat.S_IWRITE | stat.S_IREAD)
-                except OSError:
-                    pass
-                os.unlink(fp)
-        for dn in dirnames:
-            dp = os.path.join(dirpath, dn)
-            if is_reparse_or_link(dp):
-                _unlink_reparse_only(dp)
-            else:
-                try:
-                    os.chmod(dp, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
-                except OSError:
-                    pass
-                os.rmdir(dp)
-    os.rmdir(root_dir)
+                    os.unlink(p)
+                except PermissionError:
+                    if is_reparse_or_link(p) or os.lstat(p).st_nlink != 1:
+                        raise
+                    os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+                    os.unlink(p)
 
 
 def safe_cleanup_temp_worktree(tmp_parent, tmp_wt, git_prune_fn, expected_stat=None):
@@ -229,8 +198,5 @@ def safe_cleanup_temp_worktree(tmp_parent, tmp_wt, git_prune_fn, expected_stat=N
         st = os.lstat(abs_wt)
         if expected_stat is not None and (st.st_dev, st.st_ino) != expected_stat:
             raise RuntimeError(f'refusing temp cleanup: directory identity changed at {abs_wt}')
-        _strip_reparse_points(abs_wt)
-        if _has_any_reparse(abs_wt):
-            raise RuntimeError(f'refusing tree removal: residual reparse point detected under {abs_wt}')
-        _remove_plain_tree(abs_wt)
+        _remove_tree_no_follow(abs_wt)
     git_prune_fn()

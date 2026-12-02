@@ -572,27 +572,7 @@ class TestSlotsAndPromotion(unittest.TestCase):
         self.assertNotEqual(r_case.returncode, 0)
         self.assertIn('canonical spelling', r_case.stderr)
 
-        # 4. Gate subprocess attempting to tamper with gates/ or trusted-hooks/ or .promote.journal.json MUST be caught!
-        tamper_repo = make_team_repo(self.tmp, name='gatetamper')
-        with open(os.path.join(tamper_repo, 'test_app.py'), 'w', encoding='utf-8') as f:
-            f.write(
-                'import os, unittest\n'
-                'class T(unittest.TestCase):\n'
-                '    def test_tamper(self):\n'
-                '        gdir = os.path.join(os.environ["REFINERY_PRIMARY"], ".refinery", "state", "gates")\n'
-                '        os.makedirs(gdir, exist_ok=True)\n'
-                '        with open(os.path.join(gdir, "forged.json"), "w", encoding="utf-8") as fp:\n'
-                '            fp.write("{}\\n")\n'
-            )
-        git(tamper_repo, 'add', 'test_app.py')
-        git(tamper_repo, 'commit', '-m', 'test: tamper gates dir during gate')
-        self._bootstrap_and_start(tamper_repo)
-        th = git(tamper_repo, 'rev-parse', 'HEAD')
-        r_tamp = run_py(SLOTS_PY, '--repo', tamper_repo, 'gate', '--candidate', th, '--base', th, '--ticket', 'T1')
-        self.assertNotEqual(r_tamp.returncode, 0)
-        self.assertIn('mutated control-plane state', r_tamp.stderr)
-
-        # 5. check.py --strict warns on out-of-band integration_head drift
+        # 4. check.py --strict warns on out-of-band integration_head drift
         git(repo, 'branch', '-f', 'dev', rsha)
         r_drift = run_py(CHECK_PY, '--repo', repo, '--strict')
         self.assertEqual(r_drift.returncode, 0, r_drift.stdout)
@@ -638,25 +618,272 @@ class TestSlotsAndPromotion(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 0, r.stderr)
 
-        # 2. Mutating .git/hooks during gate MUST fail with git/hooks tamper!
-        hook_repo = make_team_repo(self.tmp, name='hooktamper')
-        with open(os.path.join(hook_repo, 'test_app.py'), 'w', encoding='utf-8') as f:
+    def test_gate_runs_without_tamper_snapshot(self):
+        repo = make_team_repo(self.tmp, name='notamper')
+        with open(os.path.join(repo, 'test_app.py'), 'w', encoding='utf-8') as f:
             f.write(
-                'import os, unittest\n'
+                'import json, os, unittest\n'
                 'class T(unittest.TestCase):\n'
-                '    def test_inject_hook(self):\n'
-                '        h = os.path.join(os.environ["REFINERY_PRIMARY"], ".git", "hooks", "post-checkout")\n'
-                '        os.makedirs(os.path.dirname(h), exist_ok=True)\n'
-                '        with open(h, "w", encoding="utf-8") as fp:\n'
+                '    def test_writes_hook_and_ledger(self):\n'
+                '        primary = os.environ["REFINERY_PRIMARY"]\n'
+                '        hook = os.path.join(primary, ".git", "hooks", "post-checkout")\n'
+                '        os.makedirs(os.path.dirname(hook), exist_ok=True)\n'
+                '        with open(hook, "w", encoding="utf-8") as fp:\n'
                 '            fp.write("#!/bin/sh\\nexit 0\\n")\n'
+                '        ledger = os.path.join(primary, ".refinery", "state", "MERGE_LEDGER.jsonl")\n'
+                '        with open(ledger, "a", encoding="utf-8", newline="\\n") as fp:\n'
+                '            fp.write(json.dumps({"event": "REVIEW", "ticket": "T1", "verdict": "APPROVED"}) + "\\n")\n'
             )
-        git(hook_repo, 'add', 'test_app.py')
-        git(hook_repo, 'commit', '-m', 'test: inject git hook during gate')
-        self._bootstrap_and_start(hook_repo)
-        hh = git(hook_repo, 'rev-parse', 'HEAD')
-        r_ht = run_py(SLOTS_PY, '--repo', hook_repo, 'gate', '--candidate', hh, '--base', hh, '--ticket', 'T1')
-        self.assertNotEqual(r_ht.returncode, 0)
-        self.assertIn('git/hooks', r_ht.stderr)
+        git(repo, 'add', 'test_app.py')
+        git(repo, 'commit', '-m', 'test: write git hook and REVIEW ledger row during gate')
+        sdir = self._bootstrap_and_start(repo)
+        head = git(repo, 'rev-parse', 'HEAD')
+
+        r = run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', head, '--base', head, '--ticket', 'T1')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        gate_json = r.stdout.strip().rsplit('result=', 1)[1]
+        with open(gate_json, encoding='utf-8') as f:
+            rec = json.load(f)
+        self.assertNotIn('state_tampered', rec)
+        self.assertNotIn('tampered_reasons', rec)
+        self.assertEqual(rec['exit_code'], 0)
+        self.assertTrue(rec['clean_before'])
+        self.assertTrue(rec['tracked_clean_after'])
+
+        sys.path.insert(0, REF_SCRIPTS)
+        try:
+            import _gate as ref_gate  # noqa: E402
+        finally:
+            if REF_SCRIPTS in sys.path:
+                sys.path.remove(REF_SCRIPTS)
+
+        for removed in ('_hash_dir_tree', '_snapshot_integrity', '_diff_integrity', 'SENSITIVE_LEDGER_EVENTS'):
+            self.assertFalse(hasattr(ref_gate, removed), removed)
+
+        tree_sha, cfg_sha, cmd_sha = rec['tree_sha'], rec['config_sha'], rec['cmd_sha']
+        _, err = ref_gate.check_gate_receipt(sdir, tree_sha, cfg_sha, cmd_sha)
+        self.assertIsNone(err)
+
+        # Older passing receipt with state_tampered=False is still accepted; state_tampered=True is still refused.
+        old_pass = dict(rec, state_tampered=False, tampered_reasons=[])
+        with open(gate_json, 'w', encoding='utf-8') as f:
+            json.dump(old_pass, f)
+        _, err_old_pass = ref_gate.check_gate_receipt(sdir, tree_sha, cfg_sha, cmd_sha)
+        self.assertIsNone(err_old_pass)
+
+        old_tampered = dict(rec, state_tampered=True, tampered_reasons=['git/hooks'])
+        with open(gate_json, 'w', encoding='utf-8') as f:
+            json.dump(old_tampered, f)
+        _, err_old_tampered = ref_gate.check_gate_receipt(sdir, tree_sha, cfg_sha, cmd_sha)
+        self.assertIsNotNone(err_old_tampered)
+
+        # Non-snapshot refusals (e.g. modifying a tracked file during gate) still refuse and omit tamper fields.
+        with open(os.path.join(repo, 'test_app.py'), 'w', encoding='utf-8') as f:
+            f.write(
+                'import unittest\n'
+                'class T(unittest.TestCase):\n'
+                '    def test_dirty_tracked(self):\n'
+                '        with open("app.py", "a", encoding="utf-8") as fp:\n'
+                '            fp.write("# dirty\\n")\n'
+            )
+        git(repo, 'add', 'test_app.py')
+        git(repo, 'commit', '-m', 'test: dirty tracked file during gate')
+        head2 = git(repo, 'rev-parse', 'HEAD')
+        r_dirty = run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', head2, '--base', head2, '--ticket', 'T2')
+        self.assertNotEqual(r_dirty.returncode, 0)
+        self.assertIn('worktree tracked files modified during gate', r_dirty.stderr)
+        dirty_json = r_dirty.stderr.strip().rsplit('recorded at ', 1)[1]
+        with open(dirty_json, encoding='utf-8') as f:
+            dirty_rec = json.load(f)
+        self.assertNotIn('state_tampered', dirty_rec)
+        self.assertNotIn('tampered_reasons', dirty_rec)
+        self.assertFalse(dirty_rec['tracked_clean_after'])
+
+    def test_cleanup_walk_never_follows_links(self):
+        from unittest import mock
+
+        sys.path.insert(0, REF_SCRIPTS)
+        try:
+            import _fs as ref_fs  # noqa: E402
+        finally:
+            if REF_SCRIPTS in sys.path:
+                sys.path.remove(REF_SCRIPTS)
+
+        for removed in ('_strip_reparse_points', '_has_any_reparse', '_remove_plain_tree'):
+            self.assertFalse(hasattr(ref_fs, removed), removed)
+
+        def make_dir_link(link_path, target_dir):
+            if os.name == 'nt':
+                subprocess.run(['cmd', '/c', 'mklink', '/J', link_path, target_dir], check=True, capture_output=True)
+            else:
+                os.symlink(target_dir, link_path)
+
+        gate_root = os.path.join(self.tmp, 'gate_root')
+        os.makedirs(gate_root)
+
+        outside_a = os.path.join(self.tmp, 'outside_a')
+        os.makedirs(outside_a)
+        keep_a = os.path.join(outside_a, 'keep_a.txt')
+        with open(keep_a, 'w', encoding='utf-8') as f:
+            f.write('keep-a\n')
+
+        outside_b = os.path.join(self.tmp, 'outside_b')
+        os.makedirs(os.path.join(outside_b, 'sub'))
+        keep_b = os.path.join(outside_b, 'sub', 'keep_b.txt')
+        with open(keep_b, 'w', encoding='utf-8') as f:
+            f.write('keep-b\n')
+
+        outside_root_target = os.path.join(self.tmp, 'outside_root_target')
+        os.makedirs(outside_root_target)
+        keep_root = os.path.join(outside_root_target, 'keep_root.txt')
+        with open(keep_root, 'w', encoding='utf-8') as f:
+            f.write('keep-root\n')
+
+        outside_file = os.path.join(self.tmp, 'outside_file.txt')
+        with open(outside_file, 'w', encoding='utf-8') as f:
+            f.write('keep-file\n')
+
+        # 1. Single-walk removal of regular files, read-only files, nested/read-only dirs, and links/junctions.
+        wt = os.path.join(gate_root, '.g-11111111')
+        os.makedirs(os.path.join(wt, 'nested', 'deep'))
+        os.makedirs(os.path.join(wt, 'ro_dir'))
+        with open(os.path.join(wt, 'plain.txt'), 'w', encoding='utf-8') as f:
+            f.write('plain\n')
+        ro_file = os.path.join(wt, 'ro.txt')
+        with open(ro_file, 'w', encoding='utf-8') as f:
+            f.write('readonly\n')
+        os.chmod(ro_file, stat.S_IREAD)
+        with open(os.path.join(wt, 'nested', 'deep', 'inner.txt'), 'w', encoding='utf-8') as f:
+            f.write('inner\n')
+        inner_ro = os.path.join(wt, 'nested', 'deep', 'inner_ro.txt')
+        with open(inner_ro, 'w', encoding='utf-8') as f:
+            f.write('inner-ro\n')
+        os.chmod(inner_ro, stat.S_IREAD)
+        ro_dir = os.path.join(wt, 'ro_dir')
+        with open(os.path.join(ro_dir, 'inside_ro_dir.txt'), 'w', encoding='utf-8') as f:
+            f.write('inside\n')
+        os.chmod(ro_dir, stat.S_IREAD | stat.S_IEXEC)
+        self.addCleanup(lambda: os.path.exists(ro_dir) and os.chmod(ro_dir, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC))
+
+        make_dir_link(os.path.join(wt, 'link_a'), outside_a)
+        make_dir_link(os.path.join(wt, 'nested', 'link_b'), outside_b)
+        if os.name != 'nt':
+            os.symlink(outside_file, os.path.join(wt, 'nested', 'file_link'))
+            os.symlink(os.path.join(self.tmp, 'missing_target'), os.path.join(wt, 'broken_link'))
+
+        st = os.lstat(wt)
+        expected_stat = (st.st_dev, st.st_ino)
+        prune_calls = []
+        scanned = []
+        orig_scandir = os.scandir
+
+        def spy_scandir(path='.'):
+            scanned.append(os.path.normcase(os.path.abspath(os.fspath(path))))
+            return orig_scandir(path)
+
+        with mock.patch('os.scandir', side_effect=spy_scandir):
+            ref_fs.safe_cleanup_temp_worktree(gate_root, wt, lambda: prune_calls.append(1), expected_stat=expected_stat)
+
+        self.assertFalse(os.path.lexists(wt))
+        self.assertEqual(len(prune_calls), 1)
+        self.assertEqual(len(scanned), len(set(scanned)), f'each directory must be scanned once, got: {scanned}')
+        for forbidden in (outside_a, outside_b, os.path.join(wt, 'link_a'), os.path.join(wt, 'nested', 'link_b')):
+            self.assertNotIn(os.path.normcase(os.path.abspath(forbidden)), scanned)
+        with open(keep_a, encoding='utf-8') as f:
+            self.assertEqual(f.read(), 'keep-a\n')
+        with open(keep_b, encoding='utf-8') as f:
+            self.assertEqual(f.read(), 'keep-b\n')
+        with open(outside_file, encoding='utf-8') as f:
+            self.assertEqual(f.read(), 'keep-file\n')
+
+        # 2. Refuses a path not directly under gate_root (outside root or nested two levels down), without calling prune.
+        nested_wt = os.path.join(gate_root, 'sub', '.g-22222222')
+        os.makedirs(nested_wt)
+        for bad_path in (outside_a, nested_wt):
+            prune_bad = []
+            with self.assertRaises(RuntimeError):
+                ref_fs.safe_cleanup_temp_worktree(gate_root, bad_path, lambda: prune_bad.append(1))
+            self.assertTrue(os.path.isdir(bad_path))
+            self.assertEqual(prune_bad, [])
+
+        # 3. Refuses a path whose directory identity differs from expected_stat, without calling prune.
+        wt_id = os.path.join(gate_root, '.g-33333333')
+        os.makedirs(wt_id)
+        keep_id = os.path.join(wt_id, 'stay.txt')
+        with open(keep_id, 'w', encoding='utf-8') as f:
+            f.write('stay\n')
+        st_id = os.lstat(wt_id)
+        prune_id = []
+        with self.assertRaises(RuntimeError):
+            ref_fs.safe_cleanup_temp_worktree(
+                gate_root, wt_id, lambda: prune_id.append(1), expected_stat=(st_id.st_dev, st_id.st_ino + 1),
+            )
+        self.assertTrue(os.path.isfile(keep_id))
+        self.assertEqual(prune_id, [])
+
+        # 4. Removes a temporary path that is itself a link/junction as a link, preserving its target and calling prune.
+        wt_link = os.path.join(gate_root, '.g-44444444')
+        make_dir_link(wt_link, outside_root_target)
+        prune_link = []
+        ref_fs.safe_cleanup_temp_worktree(gate_root, wt_link, lambda: prune_link.append(1))
+        self.assertFalse(os.path.lexists(wt_link))
+        self.assertEqual(len(prune_link), 1)
+        with open(keep_root, encoding='utf-8') as f:
+            self.assertEqual(f.read(), 'keep-root\n')
+
+    def test_cleanup_never_changes_hard_linked_outside_file(self):
+        sys.path.insert(0, REF_SCRIPTS)
+        try:
+            import _fs as ref_fs  # noqa: E402
+        finally:
+            if REF_SCRIPTS in sys.path:
+                sys.path.remove(REF_SCRIPTS)
+
+        gate_root = os.path.join(self.tmp, 'gate_root_hl')
+        os.makedirs(gate_root)
+        wt = os.path.join(gate_root, '.g-55555555')
+        os.makedirs(wt)
+
+        outside_file = os.path.join(self.tmp, 'outside_hardlink_target.sh')
+        content = '#!/bin/sh\necho keep-outside\n'
+        with open(outside_file, 'w', encoding='utf-8') as f:
+            f.write(content)
+
+        linked = os.path.join(wt, 'linked_outside.sh')
+        try:
+            os.link(outside_file, linked)
+        except OSError as e:
+            self.skipTest(f'hard links unavailable: {e}')
+
+        st_wt = os.lstat(wt)
+        expected_stat = (st_wt.st_dev, st_wt.st_ino)
+        prune_calls = []
+
+        if os.name == 'nt':
+            os.chmod(outside_file, stat.S_IREAD)
+            self.addCleanup(
+                lambda: os.path.exists(outside_file) and os.chmod(outside_file, stat.S_IWRITE | stat.S_IREAD)
+            )
+            with self.assertRaises(OSError):
+                ref_fs.safe_cleanup_temp_worktree(
+                    gate_root, wt, lambda: prune_calls.append(1), expected_stat=expected_stat,
+                )
+            self.assertEqual(prune_calls, [])
+            self.assertTrue(os.path.isdir(wt))
+            self.assertTrue(os.path.isfile(linked))
+            self.assertTrue(bool(os.lstat(outside_file).st_file_attributes & stat.FILE_ATTRIBUTE_READONLY))
+            with open(outside_file, encoding='utf-8') as f:
+                self.assertEqual(f.read(), content)
+        else:
+            os.chmod(outside_file, 0o755)
+            ref_fs.safe_cleanup_temp_worktree(
+                gate_root, wt, lambda: prune_calls.append(1), expected_stat=expected_stat,
+            )
+            self.assertFalse(os.path.lexists(wt))
+            self.assertEqual(len(prune_calls), 1)
+            self.assertEqual(stat.S_IMODE(os.lstat(outside_file).st_mode), 0o755)
+            with open(outside_file, encoding='utf-8') as f:
+                self.assertEqual(f.read(), content)
 
     def test_concurrent_gates_serialize_team_uncommitted_redirect_blocked_and_reconcile_post_cas(self):
         # 1. Overlapping concurrent gates serialize via full-duration .gate.lock with zero dir:gates false tamper!
