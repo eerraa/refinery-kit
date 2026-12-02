@@ -1363,6 +1363,66 @@ class TestSlotsAndPromotion(unittest.TestCase):
         with open(l_path, 'rb') as f:
             self.assertEqual(f.read(), l_before)
 
+    def test_status_config_cannot_hide_untracked_files(self):
+        # 1) A post_prepare hook that writes an untracked file in the isolated gate worktree
+        #    causes slots.py gate to refuse as not clean, even with status.showUntrackedFiles=no.
+        repo = make_team_repo(self.tmp, name='untracked_gate', post_prepare='.refinery/hooks/post_prepare.py')
+        hook_path = os.path.join(repo, '.refinery', 'hooks', 'post_prepare.py')
+        with open(hook_path, 'w', encoding='utf-8', newline='\n') as f:
+            f.write('import os\nwith open(os.path.join(os.getcwd(), "hook_leftover.tmp"), "w", encoding="utf-8") as f:\n    f.write("dirty\\n")\n')
+        git(repo, 'add', '.refinery/hooks/post_prepare.py')
+        git(repo, 'commit', '-m', 'test: post_prepare writes untracked file')
+        sdir = self._bootstrap_and_start(repo)
+        base = git(repo, 'rev-parse', 'HEAD')
+
+        r_default = run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', base, '--base', base, '--ticket', 'T1')
+        self.assertNotEqual(r_default.returncode, 0, r_default.stdout + r_default.stderr)
+        self.assertIn('not clean', r_default.stderr)
+        gate_json = os.path.join(sdir, 'gates', f'{base}.json')
+        with open(gate_json, encoding='utf-8') as f:
+            self.assertFalse(json.load(f)['clean_before'])
+
+        git(repo, 'config', 'status.showUntrackedFiles', 'no')
+        r_hidden = run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', base, '--base', base, '--ticket', 'T1')
+        self.assertNotEqual(r_hidden.returncode, 0, f'gate must refuse untracked file under status.showUntrackedFiles=no: {r_hidden.stdout}{r_hidden.stderr}')
+        self.assertIn('not clean', r_hidden.stderr)
+        with open(gate_json, encoding='utf-8') as f:
+            self.assertFalse(json.load(f)['clean_before'])
+
+        # 2) Calls passing --untracked-files=no keep that explicit option: an untracked file
+        #    created by gate_cmd itself still passes the post-run tracked-only cleanliness check.
+        repo2 = make_team_repo(
+            self.tmp,
+            name='untracked_post',
+            gate_cmd='python -c "open(\'gate_artifact.tmp\', \'w\').write(\'ok\'); print(\'OK\')"',
+            gate_regex=r'\bOK\b',
+        )
+        sdir2 = self._bootstrap_and_start(repo2)
+        base2 = git(repo2, 'rev-parse', 'HEAD')
+        git(repo2, 'config', 'status.showUntrackedFiles', 'no')
+        r_ok = run_py(SLOTS_PY, '--repo', repo2, 'gate', '--candidate', base2, '--base', base2, '--ticket', 'T2')
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        with open(os.path.join(sdir2, 'gates', f'{base2}.json'), encoding='utf-8') as f:
+            rec2 = json.load(f)
+        self.assertTrue(rec2['clean_before'])
+        self.assertTrue(rec2['tracked_clean_after'])
+
+        # 3) _git._git_cmd passes -c status.showUntrackedFiles=all on every call.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('_refinery_git_i2', os.path.join(REF_SCRIPTS, '_git.py'))
+        git_mod = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, REF_SCRIPTS)
+        try:
+            spec.loader.exec_module(git_mod)
+        finally:
+            if REF_SCRIPTS in sys.path:
+                sys.path.remove(REF_SCRIPTS)
+        cmd = git_mod._git_cmd(repo, ('status', '--porcelain'))
+        self.assertIn('status.showUntrackedFiles=all', cmd)
+        idx = cmd.index('status.showUntrackedFiles=all')
+        self.assertGreater(idx, 0)
+        self.assertEqual(cmd[idx - 1], '-c')
+
 
 if __name__ == '__main__':
     unittest.main()

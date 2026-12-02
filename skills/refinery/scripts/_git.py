@@ -10,7 +10,7 @@ MIN_GIT_VERSION = (2, 38, 0)
 
 
 def _git_cmd(cwd, args):
-    return ['git', '--no-replace-objects', '-c', 'core.fsmonitor=false', '-C', cwd, *args]
+    return ['git', '--no-replace-objects', '-c', 'core.fsmonitor=false', '-c', 'status.showUntrackedFiles=all', '-C', cwd, *args]
 
 
 def run_git(cwd, *args, check=True, env=None):

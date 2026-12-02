@@ -20,7 +20,7 @@ A finding blocks only when, on the default configuration of git and the tools, w
 - Every review is a fresh read-only dispatch; never reuse or message an earlier reviewer.
 
 ## 4. Independence
-- Full hosts (`t3-code`, `paseo`): the reviewer's family must be known and differ from every writer's, the Lead's too after `--self`. `flow.py review` refuses any other reviewer, and `slots.py promote` refuses an approval without `family_independent=true`.
+- Full hosts (`t3-code`, `paseo`): the reviewer's family must be known and differ from every writer family of the change, in every round (the Lead's too after `--self`). `flow.py review` refuses any other reviewer, and `cp.py` and `slots.py promote` refuse an approval without `family_independent=true`.
 - Degraded hosts (`claude-code`, `codex-cli`, `antigravity`): reviews record `family_independent=false`; the reviewer is a fresh read-only subagent, never the Lead or the writer.
 
 ## 5. Wave commits
