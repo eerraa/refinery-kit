@@ -853,6 +853,60 @@ class TestSlotsAndPromotion(unittest.TestCase):
         with open(keep_root, encoding='utf-8') as f:
             self.assertEqual(f.read(), 'keep-root\n')
 
+    def test_cleanup_never_changes_hard_linked_outside_file(self):
+        sys.path.insert(0, REF_SCRIPTS)
+        try:
+            import _fs as ref_fs  # noqa: E402
+        finally:
+            if REF_SCRIPTS in sys.path:
+                sys.path.remove(REF_SCRIPTS)
+
+        gate_root = os.path.join(self.tmp, 'gate_root_hl')
+        os.makedirs(gate_root)
+        wt = os.path.join(gate_root, '.g-55555555')
+        os.makedirs(wt)
+
+        outside_file = os.path.join(self.tmp, 'outside_hardlink_target.sh')
+        content = '#!/bin/sh\necho keep-outside\n'
+        with open(outside_file, 'w', encoding='utf-8') as f:
+            f.write(content)
+
+        linked = os.path.join(wt, 'linked_outside.sh')
+        try:
+            os.link(outside_file, linked)
+        except OSError as e:
+            self.skipTest(f'hard links unavailable: {e}')
+
+        st_wt = os.lstat(wt)
+        expected_stat = (st_wt.st_dev, st_wt.st_ino)
+        prune_calls = []
+
+        if os.name == 'nt':
+            os.chmod(outside_file, stat.S_IREAD)
+            self.addCleanup(
+                lambda: os.path.exists(outside_file) and os.chmod(outside_file, stat.S_IWRITE | stat.S_IREAD)
+            )
+            with self.assertRaises(OSError):
+                ref_fs.safe_cleanup_temp_worktree(
+                    gate_root, wt, lambda: prune_calls.append(1), expected_stat=expected_stat,
+                )
+            self.assertEqual(prune_calls, [])
+            self.assertTrue(os.path.isdir(wt))
+            self.assertTrue(os.path.isfile(linked))
+            self.assertTrue(bool(os.lstat(outside_file).st_file_attributes & stat.FILE_ATTRIBUTE_READONLY))
+            with open(outside_file, encoding='utf-8') as f:
+                self.assertEqual(f.read(), content)
+        else:
+            os.chmod(outside_file, 0o755)
+            ref_fs.safe_cleanup_temp_worktree(
+                gate_root, wt, lambda: prune_calls.append(1), expected_stat=expected_stat,
+            )
+            self.assertFalse(os.path.lexists(wt))
+            self.assertEqual(len(prune_calls), 1)
+            self.assertEqual(stat.S_IMODE(os.lstat(outside_file).st_mode), 0o755)
+            with open(outside_file, encoding='utf-8') as f:
+                self.assertEqual(f.read(), content)
+
     def test_concurrent_gates_serialize_team_uncommitted_redirect_blocked_and_reconcile_post_cas(self):
         # 1. Overlapping concurrent gates serialize via full-duration .gate.lock with zero dir:gates false tamper!
         repo = make_team_repo(

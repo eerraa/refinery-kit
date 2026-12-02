@@ -176,10 +176,12 @@ def _remove_tree_no_follow(root_dir):
                 stack.append((p, False))
             else:
                 try:
+                    os.unlink(p)
+                except PermissionError:
+                    if is_reparse_or_link(p) or os.lstat(p).st_nlink != 1:
+                        raise
                     os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
-                except OSError:
-                    pass
-                os.unlink(p)
+                    os.unlink(p)
 
 
 def safe_cleanup_temp_worktree(tmp_parent, tmp_wt, git_prune_fn, expected_stat=None):
