@@ -270,7 +270,7 @@ class TestPackagingAndTriggers(unittest.TestCase):
         # Built from pieces so that this file, which is checked too, never holds the names themselves.
         removed = ['run_' + 'metrics', 'slots.py ' + 'status', 'lead_fast' + '_path', 'no_fast' + '_path_globs', 'zero' + '-edit',
                    'fast' + ' path', 'fast' + '-path', 'cp.py <state> ' + 'add', 'cp.py <state> ' + 'archive',
-                   'cp.py <state> ' + 'detail']
+                   'cp.py <state> ' + 'detail', 'cp.py ' + 'set', 'cp.py <state> ' + 'set', 'cp.py "<state>" ' + 'set']
         refs = os.path.join(SKILLS_DIR, 'refinery', 'references')
         paths = [os.path.join(SKILLS_DIR, 'refinery', 'SKILL.md'), os.path.join(SKILLS_DIR, 'refinery', 'agents', 'openai.yaml'),
                  os.path.join(SKILLS_DIR, 'refinery-council', 'SKILL.md'), os.path.join(REPO_ROOT, 'README.md'),

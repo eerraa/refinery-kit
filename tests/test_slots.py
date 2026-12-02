@@ -126,7 +126,7 @@ class TestSlotsAndPromotion(unittest.TestCase):
         self.assertIn('IN_PROGRESS', r.stderr)
 
         # Release to IDLE, make dirty file + unpromoted commit -> refused without flags
-        self.assertEqual(run_py(CP_PY, sdir, 'set', 'slot:w1', 'status=IDLE').returncode, 0)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'release', 'w1', '--reason', 'manual release').returncode, 0)
         w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
         with open(os.path.join(w1, 'temp.txt'), 'w', encoding='utf-8') as f:
             f.write('unpromoted\n')
@@ -172,7 +172,6 @@ class TestSlotsAndPromotion(unittest.TestCase):
 
         # Ticket T1 in w1
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'T1', '--reserve').returncode, 0)
-        self.assertEqual(run_py(CP_PY, sdir, 'set', 'slot:w1', 'status=IN_PROGRESS', 'ticket_id=T1', 'task_id=tw1').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T1', 'task_id=tw1', 'role=implementation', 'model=gemini-pro', 'slot=w1').returncode, 0)
         w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
         with open(os.path.join(w1, 'mod1.py'), 'w', encoding='utf-8') as f:
@@ -184,7 +183,6 @@ class TestSlotsAndPromotion(unittest.TestCase):
 
         # Ticket T2 in w2
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w2', '--base', base, '--ticket', 'T2', '--reserve').returncode, 0)
-        self.assertEqual(run_py(CP_PY, sdir, 'set', 'slot:w2', 'status=IN_PROGRESS', 'ticket_id=T2', 'task_id=tw2').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T2', 'task_id=tw2', 'role=implementation', 'model=gemini-pro', 'slot=w2').returncode, 0)
         w2 = os.path.join(repo, '.refinery', 'worktrees', 'w2')
         with open(os.path.join(w2, 'mod2.py'), 'w', encoding='utf-8') as f:
@@ -213,7 +211,7 @@ class TestSlotsAndPromotion(unittest.TestCase):
         git(stg, 'merge', '--no-ff', sha1, '-m', 'merge T1')
         git(stg, 'merge', '--no-ff', sha2, '-m', 'merge T2')
         wave_sha = git(stg, 'rev-parse', 'HEAD')
-        self.assertEqual(run_py(CP_PY, sdir, 'set', 'slot:staging', 'status=IDLE').returncode, 0)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'release', 'staging', '--reason', 'wave built').returncode, 0)
 
         # Gate wave with exact T1=sha1,T2=sha2 map
         r = run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', wave_sha, '--base', base, '--tickets', f'T1={sha1},T2={sha2}')
@@ -264,7 +262,6 @@ class TestSlotsAndPromotion(unittest.TestCase):
         base = git(repo, 'rev-parse', 'HEAD')
 
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'TGOV', '--reserve').returncode, 0)
-        self.assertEqual(run_py(CP_PY, sdir, 'set', 'slot:w1', 'status=IN_PROGRESS', 'ticket_id=TGOV', 'task_id=twg').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=TGOV', 'task_id=twg', 'role=implementation', 'model=gemini-pro', 'slot=w1').returncode, 0)
         w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
         with open(os.path.join(w1, '.refinery', 'profile.md'), 'a', encoding='utf-8') as f:
@@ -357,7 +354,6 @@ class TestSlotsAndPromotion(unittest.TestCase):
 
         # T1 edits test_app.py (in gate_definition_globs)
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'T1', '--reserve').returncode, 0)
-        self.assertEqual(run_py(CP_PY, sdir, 'set', 'slot:w1', 'status=IN_PROGRESS', 'ticket_id=T1', 'task_id=tw1').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T1', 'task_id=tw1', 'role=implementation', 'model=gemini-pro', 'slot=w1').returncode, 0)
         w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
         with open(os.path.join(w1, 'test_app.py'), 'a', encoding='utf-8') as f:
@@ -387,7 +383,6 @@ class TestSlotsAndPromotion(unittest.TestCase):
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'REVIEW', 'ticket=T1', 'task_id=r1c', f'candidate_sha={sha1}', 'verdict=APPROVED').returncode, 0)
 
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'staging', '--base', base, '--ticket', 'WAVE', '--reserve').returncode, 0)
-        self.assertEqual(run_py(CP_PY, sdir, 'set', 'slot:staging', 'status=IN_PROGRESS', 'ticket_id=WAVE', 'task_id=twave').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=WAVE', 'task_id=twave', 'role=integrator', 'model=gemini-pro', 'slot=staging').returncode, 0)
         stg = os.path.join(repo, '.refinery', 'worktrees', 'staging')
         git(stg, 'merge', '--no-ff', sha1, '-m', 'merge T1')
@@ -553,7 +548,6 @@ class TestSlotsAndPromotion(unittest.TestCase):
 
         # 2. Rename out of .refinery/ MUST be caught by --no-renames -z governance check
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'TREN', '--reserve', '--branch', 'ticket/TREN').returncode, 0)
-        self.assertEqual(run_py(CP_PY, sdir, 'set', 'slot:w1', 'status=IN_PROGRESS', 'ticket_id=TREN', 'task_id=twr').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=TREN', 'task_id=twr', 'role=implementation', 'model=gemini-pro', 'slot=w1').returncode, 0)
         w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
         git(w1, 'mv', '.refinery/review-checklist.md', 'moved-checklist.md')
@@ -1190,7 +1184,7 @@ class TestSlotsAndPromotion(unittest.TestCase):
         assert_refused('w1', w1, 'tw1', sha1, 'FAIL dispatch:', expect_absent=('ok head', 'FAIL head:'))
 
         # 12. DISPATCH whose role is evidence (stops at check 2)
-        self.assertEqual(run_py(CP_PY, sdir, 'set', 'slot:w2', 'status=IDLE').returncode, 0)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'release', 'w2', '--reason', 'release for T3').returncode, 0)
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w2', '--base', base, '--ticket', 'T3', '--reserve').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T3', 'task_id=ev1', 'role=evidence', 'model=openai/gpt-pro', 'slot=w2').returncode, 0)
         with open(os.path.join(w2, 'ev.txt'), 'w', encoding='utf-8') as f:
@@ -1217,7 +1211,10 @@ class TestSlotsAndPromotion(unittest.TestCase):
         # Worker commit on w1 with a PINNED lease after DISPATCH -> accepted and stays PINNED
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'T1', '--reserve').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T1', 'task_id=tw-pin', 'role=implementation', 'model=openai/gpt-pro', 'slot=w1').returncode, 0)
-        self.assertEqual(run_py(CP_PY, sdir, 'set', 'slot:w1', 'status=PINNED', 'reason=probe', 'release_on=owner verdict').returncode, 0)
+        q_pin = self._read_queue(sdir)
+        q_pin['slots']['w1'].update({'status': 'PINNED', 'reason': 'probe', 'release_on': 'owner verdict'})
+        with open(os.path.join(sdir, 'QUEUE.json'), 'w', encoding='utf-8') as f:
+            json.dump(q_pin, f, indent=2)
         w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
         with open(os.path.join(w1, 'mod.py'), 'w', encoding='utf-8') as f:
             f.write('M = 1\n')
@@ -1264,18 +1261,8 @@ class TestSlotsAndPromotion(unittest.TestCase):
         self.assertEqual(lease.get('base_sha'), base)
         self.assertEqual(lease.get('branch'), 'ticket/T1')
 
-        # cp.py set slot:w1 refuses base_sha and branch and changes nothing
-        with open(q_path, 'rb') as f:
-            q_before = f.read()
-        for field in (f'base_sha={base}', 'branch=slot/w1'):
-            r_bad = run_py(CP_PY, sdir, 'set', 'slot:w1', field)
-            self.assertNotEqual(r_bad.returncode, 0)
-            self.assertIn('prepare', r_bad.stderr)
-            with open(q_path, 'rb') as f:
-                self.assertEqual(f.read(), q_before)
-
-        # cp.py set slot:w1 status=IDLE removes base_sha and branch
-        self.assertEqual(run_py(CP_PY, sdir, 'set', 'slot:w1', 'status=IDLE').returncode, 0)
+        # slots.py release removes base_sha and branch
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'release', 'w1', '--reason', 'release w1').returncode, 0)
         lease_idle = self._read_queue(sdir)['slots']['w1']
         self.assertEqual(lease_idle['status'], 'IDLE')
         self.assertNotIn('base_sha', lease_idle)
@@ -1525,6 +1512,221 @@ class TestSlotsAndPromotion(unittest.TestCase):
         r_p4 = run_py(SLOTS_PY, '--repo', repo, 'promote', '--candidate', sha4, '--expected-head', sha2, '--ticket', 'T4')
         self.assertEqual(r_p4.returncode, 0, r_p4.stdout + r_p4.stderr)
         self.assertEqual(git(repo, 'rev-parse', 'refs/heads/main'), sha4)
+
+    def test_slot_release_replaces_cp_set(self):
+        repo = make_team_repo(self.tmp, name='reldemo')
+        base = git(repo, 'rev-parse', 'HEAD')
+        sdir = os.path.join(repo, '.refinery', 'state')
+        q_path = os.path.join(sdir, 'QUEUE.json')
+        l_path = os.path.join(sdir, 'MERGE_LEDGER.jsonl')
+
+        # Pre-existing worktree on a different branch at w1 so slots.py init pins it naming slots.py release.
+        wt_root = os.path.join(repo, '.refinery', 'worktrees')
+        os.makedirs(wt_root, exist_ok=True)
+        w1 = os.path.join(wt_root, 'w1')
+        git(repo, 'worktree', 'add', '-b', 'preexisting/w1', w1, base)
+        r_init = run_py(SLOTS_PY, '--repo', repo, 'init')
+        self.assertEqual(r_init.returncode, 0, r_init.stdout + r_init.stderr)
+        pinned = self._read_queue(sdir)['slots']['w1']
+        self.assertEqual(pinned['status'], 'PINNED')
+        self.assertIn('slots.py release', pinned.get('reason', ''))
+
+        # cp.py DIR set ... fails as unknown command and leaves QUEUE.json unchanged; usage does not mention set.
+        with open(q_path, 'rb') as f:
+            q_before = f.read()
+        for bad_args in (('set', 'slot:w1', 'status=IDLE'), ('set', 'queue', 'note=x')):
+            r_set = run_py(CP_PY, sdir, *bad_args)
+            self.assertEqual(r_set.returncode, 2, bad_args)
+            self.assertIn("unknown command 'set'", r_set.stderr)
+            with open(q_path, 'rb') as f:
+                self.assertEqual(f.read(), q_before)
+        r_usage = run_py(CP_PY, sdir)
+        self.assertEqual(r_usage.returncode, 2)
+        self.assertNotIn('set', r_usage.stderr)
+
+        # update_queue_unlocked and set-only constants are removed from _state.py.
+        sys.path.insert(0, REF_SCRIPTS)
+        import _state as ref_state  # noqa: E402
+        for removed_name in ('update_queue_unlocked', 'RESERVED_QUEUE_KEYS', '_RELEASE_ON_HINT'):
+            self.assertFalse(hasattr(ref_state, removed_name), removed_name)
+
+        # prepare refuses PINNED lease naming slots.py release.
+        r_prep_pin = run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'T1', '--reserve')
+        self.assertNotEqual(r_prep_pin.returncode, 0)
+        self.assertIn('slots.py release', r_prep_pin.stderr)
+
+        # release refuses unconfigured slot (including case mismatch) and empty/blank reason without changing QUEUE.json.
+        with open(q_path, 'rb') as f:
+            q_before = f.read()
+        for bad_rel in (
+            ('release', 'no_such_slot', '--reason', 'cleanup'),
+            ('release', 'W1', '--reason', 'cleanup'),
+            ('release', 'w1', '--reason', ''),
+            ('release', 'w1', '--reason', '   \t\n '),
+        ):
+            r_bad = run_py(SLOTS_PY, '--repo', repo, *bad_rel)
+            self.assertNotEqual(r_bad.returncode, 0, bad_rel)
+            with open(q_path, 'rb') as f:
+                self.assertEqual(f.read(), q_before, bad_rel)
+
+        # Seed all 8 lease fields on PINNED w1, make a tracked change in w1 to prove release touches no worktree/branch/ledger.
+        q = self._read_queue(sdir)
+        q['slots']['w1'].update({
+            'ticket_id': 'T1', 'task_id': 't-pin', 'dispatch_state': 'DISPATCHED',
+            'reservation_id': 'res-1', 'release_on': 'owner verdict', 'pinned_at': '2026-12-01T00:00:00+00:00',
+            'base_sha': base, 'branch': 'preexisting/w1',
+        })
+        with open(q_path, 'w', encoding='utf-8') as f:
+            json.dump(q, f, indent=2)
+        with open(os.path.join(w1, 'note.txt'), 'w', encoding='utf-8') as f:
+            f.write('keep\n')
+        with open(l_path, 'rb') as f:
+            ledger_before = f.read()
+        branch_before = git(w1, 'rev-parse', '--abbrev-ref', 'HEAD')
+        head_before = git(w1, 'rev-parse', 'HEAD')
+
+        r_rel_pin = run_py(SLOTS_PY, '--repo', repo, 'release', 'w1', '--reason', '  owner approved handoff  ')
+        self.assertEqual(r_rel_pin.returncode, 0, r_rel_pin.stdout + r_rel_pin.stderr)
+        lease_w1 = self._read_queue(sdir)['slots']['w1']
+        self.assertEqual(lease_w1['status'], 'IDLE')
+        self.assertEqual(lease_w1['reason'], 'owner approved handoff')
+        for k in ('ticket_id', 'task_id', 'dispatch_state', 'reservation_id', 'release_on', 'pinned_at', 'base_sha', 'branch'):
+            self.assertNotIn(k, lease_w1)
+        self.assertEqual(git(w1, 'rev-parse', '--abbrev-ref', 'HEAD'), branch_before)
+        self.assertEqual(git(w1, 'rev-parse', 'HEAD'), head_before)
+        self.assertTrue(os.path.isfile(os.path.join(w1, 'note.txt')))
+        with open(l_path, 'rb') as f:
+            self.assertEqual(f.read(), ledger_before)
+
+        # Releasing an already IDLE lease leaves QUEUE.json unchanged and says so.
+        with open(q_path, 'rb') as f:
+            q_idle_bytes = f.read()
+        r_idle = run_py(SLOTS_PY, '--repo', repo, 'release', 'w1', '--reason', 'second release')
+        self.assertEqual(r_idle.returncode, 0, r_idle.stdout + r_idle.stderr)
+        self.assertIn('IDLE', r_idle.stdout)
+        with open(q_path, 'rb') as f:
+            self.assertEqual(f.read(), q_idle_bytes)
+
+        # IN_PROGRESS lease on w2: prepare refuses naming slots.py release; release returns it to IDLE cleanly.
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w2', '--base', base, '--ticket', 'T2', '--reserve').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T2', 'task_id=t2-w1', 'role=implementation', 'model=gemini-pro', 'slot=w2').returncode, 0)
+        r_prep_inp = run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w2', '--base', base, '--ticket', 'T3', '--reserve')
+        self.assertNotEqual(r_prep_inp.returncode, 0)
+        self.assertIn('slots.py release', r_prep_inp.stderr)
+        with open(l_path, 'rb') as f:
+            ledger_before_w2 = f.read()
+        w2 = os.path.join(wt_root, 'w2')
+        w2_branch = git(w2, 'rev-parse', '--abbrev-ref', 'HEAD')
+        r_rel_inp = run_py(SLOTS_PY, '--repo', repo, 'release', 'w2', '--reason', 'abandoned run')
+        self.assertEqual(r_rel_inp.returncode, 0, r_rel_inp.stdout + r_rel_inp.stderr)
+        lease_w2 = self._read_queue(sdir)['slots']['w2']
+        self.assertEqual(lease_w2['status'], 'IDLE')
+        self.assertEqual(lease_w2['reason'], 'abandoned run')
+        for k in ('ticket_id', 'task_id', 'dispatch_state', 'reservation_id', 'release_on', 'pinned_at', 'base_sha', 'branch'):
+            self.assertNotIn(k, lease_w2)
+        self.assertEqual(git(w2, 'rev-parse', '--abbrev-ref', 'HEAD'), w2_branch)
+        with open(l_path, 'rb') as f:
+            self.assertEqual(f.read(), ledger_before_w2)
+
+    def test_prepare_accepts_promoted_commit_after_squash(self):
+        repo = make_team_repo(self.tmp, name='squashdemo')
+        sdir = self._bootstrap_and_start(repo, harness='t3-code', lead_model='claude-opus')
+        base = git(repo, 'rev-parse', 'HEAD')
+        w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
+        w2 = os.path.join(repo, '.refinery', 'worktrees', 'w2')
+        stg = os.path.join(repo, '.refinery', 'worktrees', 'staging')
+        l_path = os.path.join(sdir, 'MERGE_LEDGER.jsonl')
+
+        # 1) Promote T1 (candidate_sha == sha1) on main.
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--ticket', 'T1', '--reserve').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T1', 'task_id=tw1', 'role=implementation', 'model=gemini-pro', 'slot=w1').returncode, 0)
+        with open(os.path.join(w1, 'a.py'), 'w', encoding='utf-8') as f:
+            f.write('A = 1\n')
+        git(w1, 'add', 'a.py')
+        git(w1, 'commit', '-m', 'feat: a')
+        sha1 = git(w1, 'rev-parse', 'HEAD')
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'receipt', 'w1', '--task-id', 'tw1', '--worker-sha', sha1).returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T1', 'task_id=r1', 'role=review', 'model=openai/gpt-pro', 'slot=w1-readonly', f'review_sha={sha1}').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=T1', 'task_id=r1', 'status=APPROVED').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'REVIEW', 'ticket=T1', 'task_id=r1', f'candidate_sha={sha1}', 'verdict=APPROVED').returncode, 0)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', sha1, '--base', base, '--ticket', 'T1').returncode, 0)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'promote', '--candidate', sha1, '--expected-head', base, '--ticket', 'T1').returncode, 0)
+
+        # 2) Build T2 with two commits (sha2_anc -> sha2) and promote via wave merge (candidate_sha=wave_sha, tickets={T2: sha2}).
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w2', '--base', base, '--ticket', 'T2', '--reserve').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T2', 'task_id=tw2', 'role=implementation', 'model=gemini-pro', 'slot=w2').returncode, 0)
+        with open(os.path.join(w2, 'b1.py'), 'w', encoding='utf-8') as f:
+            f.write('B1 = 1\n')
+        git(w2, 'add', 'b1.py')
+        git(w2, 'commit', '-m', 'feat: b1')
+        sha2_anc = git(w2, 'rev-parse', 'HEAD')
+        with open(os.path.join(w2, 'b2.py'), 'w', encoding='utf-8') as f:
+            f.write('B2 = 2\n')
+        git(w2, 'add', 'b2.py')
+        git(w2, 'commit', '-m', 'feat: b2')
+        sha2 = git(w2, 'rev-parse', 'HEAD')
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'receipt', 'w2', '--task-id', 'tw2', '--worker-sha', sha2).returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T2', 'task_id=r2', 'role=review', 'model=openai/gpt-pro', 'slot=w2-readonly', f'review_sha={sha2}').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=T2', 'task_id=r2', 'status=APPROVED').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'REVIEW', 'ticket=T2', 'task_id=r2', f'candidate_sha={sha2}', 'verdict=APPROVED').returncode, 0)
+
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'staging', '--base', sha1, '--ticket', 'WAVE', '--reserve').returncode, 0)
+        git(stg, 'merge', '--no-ff', sha2, '-m', 'merge T2')
+        wave_sha = git(stg, 'rev-parse', 'HEAD')
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'release', 'staging', '--reason', 'wave merged').returncode, 0)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', wave_sha, '--base', sha1, '--tickets', f'T2={sha2}').returncode, 0)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'promote', '--candidate', wave_sha, '--expected-head', sha1, '--tickets', f'T2={sha2}').returncode, 0)
+
+        # Leave w2 pointing at sha2_anc (an ancestor of ticket commit sha2) and staging at base so no other branch holds sha2/wave_sha.
+        git(w2, 'reset', '--hard', sha2_anc)
+        git(stg, 'reset', '--hard', base)
+
+        # 3) Replace main with a single squash commit on top of base: none of sha1, sha2_anc, sha2, wave_sha is reachable from main!
+        wave_tree = git(repo, 'rev-parse', f'{wave_sha}^{{tree}}')
+        squash_sha = git(repo, 'commit-tree', wave_tree, '-p', base, '-m', 'squash merge T1 and T2')
+        git(repo, 'reset', '--hard', squash_sha)
+        self.assertNotEqual(subprocess.run(['git', '-C', repo, 'merge-base', '--is-ancestor', sha1, squash_sha]).returncode, 0)
+        self.assertNotEqual(subprocess.run(['git', '-C', repo, 'merge-base', '--is-ancestor', sha2_anc, squash_sha]).returncode, 0)
+
+        # 4) Without --force-reset-unpromoted, prepare resets w1 (holds promoted candidate_sha sha1) and w2 (holds ancestor sha2_anc of promoted ticket sha2).
+        r_w1 = run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', squash_sha)
+        self.assertEqual(r_w1.returncode, 0, r_w1.stdout + r_w1.stderr)
+        self.assertEqual(git(w1, 'rev-parse', 'HEAD'), squash_sha)
+
+        r_w2 = run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w2', '--base', squash_sha)
+        self.assertEqual(r_w2.returncode, 0, r_w2.stdout + r_w2.stderr)
+        self.assertEqual(git(w2, 'rev-parse', 'HEAD'), squash_sha)
+
+        # 5) An unpromoted commit on w1 is still refused; malformed PROMOTE rows naming it are ignored.
+        with open(os.path.join(w1, 'unp.py'), 'w', encoding='utf-8') as f:
+            f.write('U = 1\n')
+        git(w1, 'add', 'unp.py')
+        git(w1, 'commit', '-m', 'unpromoted work')
+        unp_sha = git(w1, 'rev-parse', 'HEAD')
+        with open(l_path, 'a', encoding='utf-8', newline='\n') as f:
+            for bad_row in (
+                {'event': 'PROMOTE', 'candidate_sha': 123, 'tickets': {'TU': unp_sha}},
+                {'event': 'PROMOTE', 'candidate_sha': unp_sha, 'tickets': ['not-a-dict']},
+                {'event': 'PROMOTE', 'candidate_sha': unp_sha, 'tickets': {'TU': unp_sha}, 'family_independent': 'true'},
+                {'event': 'PROMOTE', 'candidate_sha': unp_sha, 'tickets': {'TU': 'not-a-sha'}},
+            ):
+                f.write(json.dumps(bad_row) + '\n')
+        r_unp = run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', squash_sha)
+        self.assertNotEqual(r_unp.returncode, 0)
+        self.assertIn('strand unpromoted commit', r_unp.stderr)
+
+        # 6) Corrupt ledger: prepare does NOT read ledger when commit is already kept (w2 at squash_sha),
+        #    and leaves the base refusal when a commit would otherwise be refused (w1 reset to promoted sha1).
+        with open(l_path, 'a', encoding='utf-8', newline='\n') as f:
+            f.write('{corrupt-json\n')
+        r_kept_corrupt = run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w2', '--base', squash_sha)
+        self.assertEqual(r_kept_corrupt.returncode, 0, r_kept_corrupt.stdout + r_kept_corrupt.stderr)
+
+        git(w1, 'reset', '--hard', sha1)
+        r_refuse_corrupt = run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', squash_sha)
+        self.assertNotEqual(r_refuse_corrupt.returncode, 0)
+        self.assertIn('strand unpromoted commit', r_refuse_corrupt.stderr)
+        self.assertNotIn('corrupt JSONL', r_refuse_corrupt.stderr)
 
 
 if __name__ == '__main__':

@@ -3,7 +3,6 @@
 
   cp.py DIR init
   cp.py DIR show [slot:NAME]
-  cp.py DIR set (slot:NAME | queue) k=v [k:=json ...]
   cp.py DIR event EVENT [k=v | k:=json ...]
 """
 import json
@@ -19,7 +18,6 @@ from _state import (  # noqa: E402
     load_queue,
     locked,
     parse_fields,
-    update_queue_unlocked,
 )
 
 
@@ -49,7 +47,7 @@ def main(argv=None):
         stream.reconfigure(encoding='utf-8', errors='replace')
     argv = list(sys.argv[1:] if argv is None else argv)
     if len(argv) < 2:
-        fail('usage: cp.py DIR (init|show|set|event) ...')
+        fail('usage: cp.py DIR (init|show|event) ...')
     d, cmd, rest = argv[0], argv[1], argv[2:]
 
     if cmd == 'init':
@@ -61,13 +59,6 @@ def main(argv=None):
     elif cmd == 'show':
         _, q, _ = load_queue(d)
         _show(q, rest)
-    elif cmd == 'set':
-        if not rest:
-            fail(f'{cmd} needs a target')
-        fields = parse_fields(rest[1:])
-        with locked(d):
-            update_queue_unlocked(d, rest[0], fields, _internal=False)
-        print(f"{rest[0]}: {', '.join(k for k, _ in fields) or 'created'}")
     elif cmd == 'event':
         if not rest:
             fail('event needs EVENT name')

@@ -198,16 +198,6 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
     for idx, r in enumerate(row_list, 1):
         if not isinstance(r, dict):
             return None, f'malformed ledger row {idx}: not an object'
-        if r.get('event') in _CHAIN_EVENTS:
-            bad_field, bad_kind = find_malformed_field(r)
-            if bad_field is not None:
-                want = 'a string' if bad_kind == 'text' else 'a JSON boolean'
-                return None, f'malformed ledger row {idx}: field {bad_field!r} must be {want}'
-    if pending_review is not None:
-        bad_field, bad_kind = find_malformed_field(pending_review)
-        if bad_field is not None:
-            want = 'a string' if bad_kind == 'text' else 'a JSON boolean'
-            return None, f'malformed field {bad_field!r} in the REVIEW being recorded: must be {want}'
 
     cand_norm = candidate_sha.strip()
     latest_rs, _ = active_run_slice(row_list)
@@ -317,7 +307,7 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
     writer_known = bool(writer_fams) and 'unknown' not in writer_fams
 
     raw_rtid = rev.get('task_id')
-    if not raw_rtid or not raw_rtid.strip():
+    if not isinstance(raw_rtid, str) or not raw_rtid.strip():
         return None, 'REVIEW requires non-empty string task_id pointing to a read-only review DISPATCH'
     rtid = raw_rtid
     if any(
