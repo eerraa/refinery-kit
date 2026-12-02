@@ -2,7 +2,6 @@
 """Enforced Refinery control-plane state: QUEUE.json, MERGE_LEDGER.jsonl."""
 import json
 import os
-import re
 
 from _fs import fail, file_lock, file_stat_sig, now, warn, write_json
 from _review import (
@@ -41,9 +40,7 @@ NEEDS = {
     'SLOT_RESET': ('slot', 'reason'),
     'CORRECTION': ('what',),
 }
-RESERVED_QUEUE_KEYS = frozenset(('control_plane', 'schema_version', 'integration_head', 'slots', 'tickets'))
 RESERVED_EVENT_KEYS = frozenset(('event', 'ts'))
-_RELEASE_ON_HINT = re.compile(r'\b(verdict|approval|approved|decision|merge|promote|done|pass|complete|owner)\b', re.I)
 
 
 def locked(state_dir, timeout=30.0):
@@ -250,7 +247,7 @@ def append_event_unlocked(state_dir, event, fields, _internal=False):
             elif lease.get('status') not in ('IN_PROGRESS', 'PINNED') or lease.get('ticket_id') != rec['ticket']:
                 warn(f"DISPATCH targets writer slot {cname!r} without an active lease held for ticket {rec['ticket']!r}")
             elif lease.get('status') == 'IN_PROGRESS':
-                # Auto-bind task_id on PREPARED lease so Lead needs no separate cp.py set slot:... call.
+                # Auto-bind task_id on PREPARED lease during writer DISPATCH.
                 prev_tid = lease.get('task_id')
                 if prev_tid and prev_tid != rec['task_id']:
                     fail(f"slot {cname!r} already bound to task_id {prev_tid!r}; release before re-dispatch")
@@ -335,67 +332,3 @@ def append_event_unlocked(state_dir, event, fields, _internal=False):
     with open(ledger_path, 'a', encoding='utf-8', newline='\n') as f:
         f.write(prefix + json.dumps(rec, ensure_ascii=False) + '\n')
     return rec, freed
-
-
-def update_queue_unlocked(state_dir, target, fields, _internal=False):
-    q_path, q, seen = load_queue_unlocked(state_dir)
-    is_slot = target.startswith('slot:')
-
-    if target == 'queue':
-        for k, _ in fields:
-            if k.split('.')[0] in RESERVED_QUEUE_KEYS:
-                fail(f"field {k!r} is reserved on queue; use slots.py or slot: commands")
-        obj = q
-    elif is_slot:
-        sname = target[5:]
-        if not sname:
-            fail('slot name cannot be empty')
-        cname, obj, exact = find_lease(q, sname)
-        if obj is not None and not exact:
-            fail(f"slot {sname!r} collides in case with {cname!r}; use {cname!r}")
-        if obj is None:
-            obj = q['slots'].setdefault(sname, {})
-        prev_status = obj.get('status')
-        prev_ticket = obj.get('ticket_id')
-        prev_task = obj.get('task_id')
-    else:
-        fail(f'cannot set {target!r}: QUEUE.json keeps no tickets; set slot:NAME or queue')
-
-    if is_slot:
-        for k, _ in fields:
-            if k.split('.')[0] in ('base_sha', 'branch'):
-                fail(f"slot field {k!r} is owned by slots.py prepare")
-        preview = dict(obj)
-        for k, v in fields:
-            put(preview, k, v)
-        new_st = preview.get('status')
-        if new_st not in LEASES:
-            fail(f"lease status must be one of {', '.join(LEASES)}")
-        if not _internal and new_st == 'IN_PROGRESS' and prev_status in (None, 'IDLE', 'PINNED'):
-            fail(f"refused direct {prev_status or 'NEW'} -> IN_PROGRESS via cp.py set; use slots.py prepare --reserve")
-        if prev_status in ('IN_PROGRESS', 'PINNED') and new_st in ('IN_PROGRESS', 'PINNED'):
-            if prev_ticket and preview.get('ticket_id') and preview['ticket_id'] != prev_ticket:
-                fail(f"slot {target[5:]!r} is {prev_status} for {prev_ticket!r}; set status=IDLE first")
-            if prev_task and preview.get('task_id') and preview['task_id'] != prev_task:
-                fail(f"slot {target[5:]!r} is {prev_status} with task_id {prev_task!r}; set status=IDLE first")
-
-    for k, v in fields:
-        put(obj, k, v)
-
-    if is_slot:
-        st = obj.get('status')
-        set_keys = {k.split('.')[0] for k, _ in fields}
-        if 'release_on' in set_keys and obj.get('release_on') and not _RELEASE_ON_HINT.search(str(obj['release_on'])):
-            warn(f"release_on {obj['release_on']!r} should name a concrete release trigger")
-        if st == 'PINNED':
-            if prev_status != 'PINNED' and 'pinned_at' not in set_keys:
-                obj['pinned_at'] = now()
-        else:
-            if 'pinned_at' not in set_keys:
-                obj.pop('pinned_at', None)
-            if st == 'IDLE':
-                for k in ('release_on', 'task_id', 'dispatch_state', 'reservation_id', 'base_sha', 'branch'):
-                    if k not in set_keys:
-                        obj.pop(k, None)
-    write_json(q_path, q, backup=True, expect=seen)
-    return q

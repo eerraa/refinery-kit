@@ -1216,6 +1216,59 @@ class TestFlow(unittest.TestCase):
         self.assertTrue(os.path.isfile(gate_marker))
         self.assertEqual(git(self.repo, 'rev-parse', 'refs/heads/main'), sha2)
 
+    def test_typed_fields_checked_at_append_only(self):
+        # 1) cp.py event still refuses malformed typed fields (text and flag) with the base message and no mutation.
+        before = self.snap()
+        r_txt = run_py(CP_PY, self.sdir, 'event', 'DISPATCH', 'ticket=T_BAD', 'task_id:=1',
+                       'role=implementation', f'model={WRITER}', 'slot=w1')
+        self.assertNotEqual(r_txt.returncode, 0)
+        self.assertIn("DISPATCH field 'task_id' must be text (use task_id=value)", r_txt.stderr)
+        r_flg = run_py(CP_PY, self.sdir, 'event', 'REVIEW', 'ticket=T_BAD', 'task_id=r1',
+                       f'candidate_sha={"1" * 40}', 'verdict=APPROVED', 'family_independent=true')
+        self.assertNotEqual(r_flg.returncode, 0)
+        self.assertIn("REVIEW field 'family_independent' must be a JSON boolean (use family_independent:=true or family_independent:=false)", r_flg.stderr)
+        self.assertEqual(self.snap(), before)
+
+        # 2) Write malformed rows of another ticket directly into MERGE_LEDGER.jsonl without cp.py event.
+        ledger_path = os.path.join(self.sdir, 'MERGE_LEDGER.jsonl')
+        with open(ledger_path, 'a', encoding='utf-8', newline='\n') as f:
+            for row in (
+                {'ts': '2026-12-01T00:00:00+00:00', 'event': 'DISPATCH', 'ticket': 'OTHER', 'task_id': 99,
+                 'role': 'implementation', 'model': WRITER, 'slot': 'w2'},
+                {'ts': '2026-12-01T00:00:01+00:00', 'event': 'RECEIPT', 'ticket': 'OTHER', 'task_id': 'o1',
+                 'status': 'READY', 'family_independent': 'yes'},
+                {'ts': '2026-12-01T00:00:02+00:00', 'event': 'REVIEW', 'ticket': 'OTHER', 'task_id': 1,
+                 'candidate_sha': '2' * 40, 'verdict': 'REWORK'},
+            ):
+                f.write(json.dumps(row) + '\n')
+
+        # 3) Well-formed flow change still passes flow.py review, flow.py verdict, and slots.py promote.
+        self.plan('C1')
+        self.start('C1')
+        sha1 = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST})
+        self.ok(self.flow('submit', 'C1', '--sha', sha1))
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+        r_verd = self.ok(self.verdict('C1', sha1, [('R1', 'pass', ''), ('R2', 'pass', ''), ('R3', 'pass', '')]))
+        self.assertIn('C1 APPROVED -> READY', r_verd.stdout)
+        r_prom = self.ok(run_py(SLOTS_PY, '--repo', self.repo, 'promote', '--candidate', sha1,
+                                '--expected-head', self.base, '--ticket', 'C1'))
+        self.assertIn('[promote] OK', r_prom.stdout)
+        self.assertEqual(git(self.repo, 'rev-parse', 'refs/heads/main'), sha1)
+
+        # 4) Well-formed hand-driven cp.py event REVIEW also succeeds despite OTHER's malformed rows.
+        w2 = os.path.realpath(os.path.join(self.repo, '.refinery', 'worktrees', 'w2'))
+        self.ok(run_py(SLOTS_PY, '--repo', self.repo, 'prepare', 'w2', '--base', sha1, '--ticket', 'THAND', '--reserve'))
+        self.ok(run_py(CP_PY, self.sdir, 'event', 'DISPATCH', 'ticket=THAND', 'task_id=th-w1',
+                       'role=implementation', f'model={WRITER}', 'slot=w2'))
+        sha2 = self.commit({'app.py': APP_SUB + '\nX = 1\n'}, wt=w2)
+        self.ok(run_py(SLOTS_PY, '--repo', self.repo, 'receipt', 'w2', '--task-id', 'th-w1', '--worker-sha', sha2))
+        self.ok(run_py(CP_PY, self.sdir, 'event', 'DISPATCH', 'ticket=THAND', 'task_id=th-r1',
+                       'role=review', f'model={REVIEWER}', 'slot=w2-readonly', f'review_sha={sha2}'))
+        self.ok(run_py(CP_PY, self.sdir, 'event', 'RECEIPT', 'ticket=THAND', 'task_id=th-r1', 'status=APPROVED'))
+        r_rev = self.ok(run_py(CP_PY, self.sdir, 'event', 'REVIEW', 'ticket=THAND', 'task_id=th-r1',
+                               f'candidate_sha={sha2}', 'verdict=APPROVED'))
+        self.assertTrue(json.loads(r_rev.stdout.strip())['family_independent'])
+
 
 if __name__ == '__main__':
     unittest.main()

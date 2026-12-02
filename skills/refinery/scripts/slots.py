@@ -4,6 +4,7 @@
   slots.py [--repo PATH] [--primary PATH] init [--recover-anchor]
   slots.py [--repo PATH] [--primary PATH] prepare SLOT --base REF --ticket ID [--branch NAME]
            [--reserve] [--discard-dirty] [--force-reset-unpromoted]
+  slots.py [--repo PATH] [--primary PATH] release SLOT --reason TEXT
   slots.py [--repo PATH] [--primary PATH] receipt SLOT --task-id ID --worker-sha SHA
   slots.py [--repo PATH] [--primary PATH] gate --candidate REF --base REF (--ticket ID | --tickets MAP)
   slots.py [--repo PATH] [--primary PATH] promote --candidate REF --expected-head REF
@@ -11,6 +12,7 @@
            [--allow-governance-change] [--dry-run]
 """
 import argparse
+import json
 import os
 import re
 import sys
@@ -46,6 +48,62 @@ from _trust import (  # noqa: E402
     verify_private_trust_anchor,
     write_host_anchor,
 )
+
+
+_RELEASE_KEYS = ('ticket_id', 'task_id', 'dispatch_state', 'reservation_id', 'release_on', 'pinned_at', 'base_sha', 'branch')
+
+
+def _promoted_shas_from_ledger(sdir):
+    path = os.path.join(sdir, 'MERGE_LEDGER.jsonl')
+    if not os.path.isfile(path):
+        return ()
+    rows = []
+    try:
+        with locked(sdir):
+            with open(path, encoding='utf-8') as f:
+                for line in f:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    obj = json.loads(s)
+                    if not isinstance(obj, dict):
+                        return ()
+                    rows.append(obj)
+    except (OSError, UnicodeError, ValueError, SystemExit):
+        return ()
+    shas = []
+    for r in reversed(rows):
+        if r.get('event') != 'PROMOTE':
+            continue
+        cand = r.get('candidate_sha')
+        if not is_full_sha(cand):
+            continue
+        if 'expected_head' in r and not is_full_sha(r['expected_head']):
+            continue
+        if 'target_branch' in r and (not isinstance(r['target_branch'], str) or not r['target_branch'].strip()):
+            continue
+        if 'family_independent' in r and not isinstance(r['family_independent'], bool):
+            continue
+        if 'tickets' in r:
+            tickets = r['tickets']
+            if not isinstance(tickets, dict) or not all(isinstance(k, str) and is_full_sha(v) for k, v in tickets.items()):
+                continue
+            ticket_vals = [v.strip().lower() for v in tickets.values()]
+        else:
+            ticket_vals = []
+        shas.append(cand.strip().lower())
+        shas.extend(ticket_vals)
+    return tuple(dict.fromkeys(shas))
+
+
+def _commit_kept_by_promoted(primary, sha, promoted_shas):
+    sha_low = sha.strip().lower()
+    if sha_low in promoted_shas:
+        return True
+    return any(
+        run_git(primary, 'merge-base', '--is-ancestor', sha_low, psha, check=False).returncode == 0
+        for psha in promoted_shas
+    )
 
 
 def _run_trusted_hook(hook_path, slot_path, env=None):
@@ -137,7 +195,7 @@ def cmd_init(args):
                 if is_repurposed:
                     q['slots'][sname] = {
                         'status': 'PINNED', 'ticket_id': None, 'pinned_at': now(),
-                        'reason': f'pre-existing checkout ({cur_br}, dirty={cur_dirty}); release to IDLE explicitly',
+                        'reason': f'pre-existing checkout ({cur_br}, dirty={cur_dirty}); release with slots.py release {sname} --reason ...',
                     }
                     pinned_existing.append(sname)
                 else:
@@ -190,7 +248,7 @@ def cmd_prepare(args):
         if lease is None:
             lease = q['slots'].setdefault(slot, {'status': 'IDLE'})
         if lease.get('status') != 'IDLE':
-            fail(f"refused prepare: slot {slot!r} lease is {lease.get('status')!r} (ticket={lease.get('ticket_id')!r}); release to IDLE first")
+            fail(f"refused prepare: slot {slot!r} lease is {lease.get('status')!r} (ticket={lease.get('ticket_id')!r}); release with slots.py release {slot} --reason ...")
         lease.update({
             'status': 'IN_PROGRESS', 'ticket_id': args.ticket or '__PREPARE__',
             'dispatch_state': 'PREPARING', 'reservation_id': rid,
@@ -205,6 +263,7 @@ def cmd_prepare(args):
         if not args.force_reset_unpromoted:
             p_old = run_git(spath, 'rev-parse', '--verify', '--quiet', f'refs/heads/{target_branch}', check=False)
             seen_shas = list(dict.fromkeys(s for s in (cur_head, p_old.stdout.strip() if p_old.returncode == 0 else '') if s))
+            promoted_shas = None
             for sha in seen_shas:
                 kept = (
                     run_git(primary, 'merge-base', '--is-ancestor', sha, integ_head, check=False).returncode == 0
@@ -213,6 +272,10 @@ def cmd_prepare(args):
                 if not kept:
                     brs = run_git(primary, 'branch', '--contains', sha, '--format=%(refname:short)').stdout.splitlines()
                     kept = any(b.strip() and b.strip() != target_branch and not b.strip().startswith('(') for b in brs)
+                if not kept:
+                    if promoted_shas is None:
+                        promoted_shas = _promoted_shas_from_ledger(sdir)
+                    kept = _commit_kept_by_promoted(primary, sha, promoted_shas)
                 if not kept:
                     raise RuntimeError(
                         f'refusing prepare: resetting {slot!r} onto {target_branch!r} would strand unpromoted commit {sha[:12]}; '
@@ -266,6 +329,40 @@ def cmd_prepare(args):
 
     mode = f'RESERVED(PREPARED) ticket={args.ticket}' if args.reserve else 'IDLE'
     print(f'[prepare] OK slot={slot} branch={target_branch} head={target_sha[:12]} state={mode}')
+    return 0
+
+
+def cmd_release(args):
+    reason = str(args.reason or '').strip()
+    if not reason:
+        fail('--reason must be non-empty text')
+    ctx = resolve_repo_context(args.repo, args.primary)
+    primary = ctx['primary']
+    cfg, _, _ = load_trusted_governance(primary, allow_uncommitted_team=False)
+    sdir = state_dir_of(primary)
+    slot_names = configured_slots(cfg)
+    slot = args.slot
+    if slot not in slot_names:
+        fail(f'slot {slot!r} is not in configured slots {slot_names}')
+
+    with locked(sdir):
+        q_path, q, seen = load_queue_unlocked(sdir)
+        _, lease, exact = find_lease(q, slot)
+        if lease is not None and not exact:
+            fail(f'case-colliding slot {slot!r}')
+        if lease is None or not isinstance(lease, dict):
+            fail(f'no lease record for slot {slot!r}; run slots.py init first')
+        st = lease.get('status')
+        if st == 'IDLE':
+            print(f'[release] slot={slot} already IDLE (unchanged)')
+            return 0
+        if st not in ('PINNED', 'IN_PROGRESS'):
+            fail(f'refused release: slot {slot!r} has unexpected lease status {st!r}')
+        lease.update({'status': 'IDLE', 'reason': reason})
+        for k in _RELEASE_KEYS:
+            lease.pop(k, None)
+        write_json(q_path, q, backup=True, expect=seen)
+    print(f'[release] OK slot={slot} {st} -> IDLE reason={reason}')
     return 0
 
 
@@ -379,6 +476,11 @@ def main(argv=None):
     p_prep.add_argument('--discard-dirty', action='store_true')
     p_prep.add_argument('--force-reset-unpromoted', action='store_true')
     p_prep.set_defaults(func=cmd_prepare)
+
+    p_rel = sub.add_parser('release')
+    p_rel.add_argument('slot')
+    p_rel.add_argument('--reason', required=True)
+    p_rel.set_defaults(func=cmd_release)
 
     p_rcpt = sub.add_parser('receipt')
     p_rcpt.add_argument('slot')

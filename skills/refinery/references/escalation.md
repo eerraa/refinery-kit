@@ -23,4 +23,4 @@ For merges that `flow.py land` refuses (conflicts, `generated_globs` paths), wit
 5. `flow.py land C1 ...` (same `--target`) records the changes as PROMOTED.
 
 ## 4. Restart
-Before preparing a slot, run `flow.py next`, `cp.py "<state>" show` (slot leases) and `check.py --strict` (a pending promotion journal: `check.py --reconcile`), and submit commits writers already made. A new `RUN_START` keeps earlier reviews valid.
+Before preparing a slot, run `flow.py next`, `cp.py "<state>" show` (leases) and `check.py --strict` (pending journal: `check.py --reconcile`), and submit commits writers made. Release a lease by hand: `slots.py release SLOT --reason TEXT` (flow change: `flow.py stop`). A new `RUN_START` keeps earlier reviews valid.
