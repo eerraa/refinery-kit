@@ -10,7 +10,6 @@ Record only the owner's own decision: `cp.py "<state>" event USER_DECISION decis
 - `promote-protected candidate_sha=<sha>`: promotion to a protected branch.
 - `governance-change candidate_sha=<sha>`: a candidate that changes `.refinery/`, landed with `--allow-governance-change`.
 - `contract-change contract_sha256=<sha>`: a new contract for a started change.
-- `anchor-drift` or `recover-anchor` naming each new hash: private-mode governance changed or its anchor is lost; then `slots.py init` (`--recover-anchor` for recovery).
 - Product choices and scope beyond a contract.
 
 ## 3. Restart

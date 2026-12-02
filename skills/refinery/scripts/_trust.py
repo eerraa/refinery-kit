@@ -1,15 +1,11 @@
 #!/usr/bin/env python3
-"""Governance trust-anchor loader, trusted-hook byte snapshotting, and config helpers."""
+"""Trusted governance loader, trusted-hook byte snapshotting, and config helpers."""
 import json
 import os
-import re
 
-from _fs import fail, now, sha256_bytes, write_json
+from _fs import fail, sha256_bytes
 from _git import run_git, run_git_bytes
-from _review import has_user_decision
-from _state import iter_ledger_unlocked
 
-HOST_META_FILENAME = 'host.json'
 JOURNAL_FILENAME = '.promote.journal.json'
 ALLOWED_HOOK_EXTS = frozenset(('.py', '.ps1', '.sh'))
 
@@ -195,55 +191,3 @@ def compute_gate_cmd_sha(cfg, post_prepare_sha='', gate_script_sha=''):
         'post_prepare_sha': post_prepare_sha or '',
     }, sort_keys=True).encode('utf-8')
     return sha256_bytes(payload)
-
-
-def verify_private_trust_anchor(state_dir, gov_ref, cfg_sha, post_prepare_sha, gate_script_sha):
-    if gov_ref != 'private-primary':
-        return
-    hpath = os.path.join(state_dir, HOST_META_FILENAME)
-    if not os.path.isfile(hpath):
-        fail(f'private mode missing trust anchor {hpath}; run slots.py init --recover-anchor with USER_DECISION')
-    with open(hpath, encoding='utf-8') as f:
-        meta = json.load(f)
-    drifts = []
-    if meta.get('config_sha') != cfg_sha:
-        drifts.append(('config_sha', cfg_sha))
-    if (meta.get('post_prepare_sha') or '') != (post_prepare_sha or ''):
-        drifts.append(('post_prepare_sha', post_prepare_sha or f'post_prepare:REMOVED:{cfg_sha[:16]}'))
-    if (meta.get('gate_script_sha') or '') != (gate_script_sha or ''):
-        drifts.append(('gate_script_sha', gate_script_sha or f'gate_script:REMOVED:{cfg_sha[:16]}'))
-    if not drifts:
-        return
-    rows = iter_ledger_unlocked(state_dir)
-    unapproved = [f'{k}={v[:16]}' for k, v in drifts if not has_user_decision(rows, v, action='anchor-drift')]
-    if unapproved:
-        fail(
-            f'refused: private-mode governance/hook drifted from host.json ({", ".join(unapproved)}); '
-            f'record USER_DECISION with decision=APPROVE action=anchor-drift naming each new hash and re-run slots.py init'
-        )
-
-
-def verify_anchor_recovery(state_dir, cfg_sha, post_prepare_sha, gate_script_sha, recover_flag):
-    required = [('config_sha', cfg_sha)]
-    if post_prepare_sha:
-        required.append(('post_prepare_sha', post_prepare_sha))
-    if gate_script_sha:
-        required.append(('gate_script_sha', gate_script_sha))
-    rows = iter_ledger_unlocked(state_dir)
-    missing = [f'{k}={v[:16]}' for k, v in required if not has_user_decision(rows, v, action='recover-anchor')]
-    if not recover_flag or missing:
-        fail(
-            f'refused init: existing QUEUE.json found without private trust anchor; '
-            f'record USER_DECISION with decision=APPROVE action=recover-anchor naming '
-            f'{", ".join(missing or [f"config_sha={cfg_sha[:16]}"])} and pass --recover-anchor'
-        )
-
-
-def write_host_anchor(state_dir, cfg_sha, post_prepare_sha, gate_script_sha):
-    write_json(os.path.join(state_dir, HOST_META_FILENAME), {
-        'schema_version': 1,
-        'config_sha': cfg_sha,
-        'post_prepare_sha': post_prepare_sha or '',
-        'gate_script_sha': gate_script_sha or '',
-        'anchored_at': now(),
-    })

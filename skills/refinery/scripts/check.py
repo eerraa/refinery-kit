@@ -27,11 +27,9 @@ from _trust import (  # noqa: E402
     configured_slots,
     gate_at_submit_enabled,
     load_trusted_governance,
-    load_trusted_hooks,
     resolve_worktrees_dir,
     state_dir_of,
     validate_protected_branches,
-    verify_private_trust_anchor,
 )
 import slots  # noqa: E402
 
@@ -185,21 +183,13 @@ def run_checks(repo, explicit_primary, bootstrap=False):
                 errors.append(f'{label} missing: {rel_val}')
 
     if not bootstrap:
-        q = None
         if not os.path.isfile(os.path.join(sdir, 'QUEUE.json')):
             errors.append(f'missing runtime {os.path.join(sdir, "QUEUE.json")}; run slots.py init')
         else:
             try:
-                _, q, _ = load_queue_unlocked(sdir)
+                load_queue_unlocked(sdir)
             except SystemExit:
                 errors.append('QUEUE.json failed enforced Refinery v1 schema validation')
-
-        if gov_ref == 'private-primary' and not errors:
-            try:
-                _, pp_sha, _, gs_sha = load_trusted_hooks(primary, cfg, gov_ref, sdir)
-                verify_private_trust_anchor(sdir, gov_ref, cfg_sha, pp_sha, gs_sha)
-            except SystemExit:
-                errors.append('private-mode governance/hook drifted from state/host.json without USER_DECISION')
 
         if os.path.exists(os.path.join(sdir, JOURNAL_FILENAME)):
             errors.append('unresolved .promote.journal.json present; run check.py --reconcile')
@@ -208,11 +198,6 @@ def run_checks(repo, explicit_primary, bootstrap=False):
         reg_paths = {os.path.realpath(e['path']) for e in reg}
         managed = {os.path.realpath(primary)}
         integ_br = str(cfg.get('integration_branch') or cfg.get('default_branch') or 'main')
-        p_live = run_git(primary, 'rev-parse', '--verify', '--quiet', f'refs/heads/{integ_br}', check=False)
-        integ_head_live = p_live.stdout.strip() if p_live.returncode == 0 else None
-        if q is not None and q.get('integration_head'):
-            if integ_head_live and integ_head_live != str(q['integration_head']).strip():
-                warnings.append(f'integration_head drift: QUEUE.json has {str(q["integration_head"])[:12]} vs refs/heads/{integ_br} at {integ_head_live[:12]}')
         integ_wt = find_checked_out_worktree_for_branch(primary, integ_br)
         if integ_wt:
             managed.add(integ_wt)

@@ -47,7 +47,6 @@ from _trust import (  # noqa: E402
     load_trusted_hooks,
     resolve_worktrees_dir,
     state_dir_of,
-    verify_private_trust_anchor,
 )
 
 ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
@@ -209,12 +208,9 @@ def consented(rows, digest):
     return False
 
 
-def trusted_cfg(primary, sdir):
-    """Trusted config, with the private-mode trust anchor verified as prepare and receipt verify it."""
-    cfg, cfg_sha, gov_ref = load_trusted_governance(primary)
-    _, pp_sha, _, gs_sha = load_trusted_hooks(primary, cfg, gov_ref, sdir)
-    verify_private_trust_anchor(sdir, gov_ref, cfg_sha, pp_sha, gs_sha)
-    return cfg
+def trusted_cfg(primary):
+    """Trusted config."""
+    return load_trusted_governance(primary)[0]
 
 
 def slot_path(primary, cfg, slot):
@@ -304,7 +300,7 @@ def writer_model(a, verb, s, run, run_rows):
 def writer_round(a, primary, sdir, verb):
     """start and fix: reserve the slot as `slots.py prepare --reserve` does, then record the writer DISPATCH and brief."""
     want = 'PLANNED' if verb == 'start' else 'REWORK'
-    cfg = trusted_cfg(primary, sdir)
+    cfg = trusted_cfg(primary)
     gate_at_submit = gate_at_submit_enabled(cfg)
     with locked(sdir):
         rows = iter_ledger_unlocked(sdir)
@@ -386,7 +382,7 @@ def cmd_submit(a, primary, sdir):
     with locked(sdir):
         s = expect(iter_ledger_unlocked(sdir), a.change, ('BUILDING', 'FIXING'))
         c = load_contract(sdir, a.change, s)[1]
-    cfg = trusted_cfg(primary, sdir)
+    cfg = trusted_cfg(primary)
     gate_at_submit = gate_at_submit_enabled(cfg)
     task, slot, base, sha = s['writer']['task_id'], s['writer']['slot'], s['first']['base_sha'], a.sha.strip().lower()
     rargs = argparse.Namespace(repo=a.repo, primary=a.primary, slot=slot, task_id=task, worker_sha=a.sha)
@@ -710,7 +706,6 @@ def gate_kept(primary, sdir, cand):
     """True when a passing gate receipt already exists for cand's tree under the current trusted config and gate command."""
     cfg, cfg_sha, gov_ref = load_trusted_governance(primary, allow_uncommitted_team=False)
     _, pp_sha, _, gs_sha = load_trusted_hooks(primary, cfg, gov_ref, sdir)
-    verify_private_trust_anchor(sdir, gov_ref, cfg_sha, pp_sha, gs_sha)
     cmd_sha = compute_gate_cmd_sha(cfg, pp_sha, gs_sha)
     tree_sha = run_git(primary, 'rev-parse', '--verify', f'{cand}^{{tree}}').stdout.strip()
     _, err = check_gate_receipt(sdir, tree_sha, cfg_sha, cmd_sha)
@@ -718,7 +713,7 @@ def gate_kept(primary, sdir, cand):
 
 
 def cmd_land(a, primary, sdir):
-    cfg = trusted_cfg(primary, sdir)
+    cfg = trusted_cfg(primary)
     target = a.target or str(cfg.get('integration_branch') or cfg.get('default_branch') or 'main')
     if len(set(a.changes)) != len(a.changes):
         fail('refused: a change is named more than once')

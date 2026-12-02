@@ -476,41 +476,6 @@ class TestSlotsAndPromotion(unittest.TestCase):
             self.assertEqual(f.read(), 'precious-sdk-content\n')
         self.assertEqual([e for e in os.listdir(wt_root) if e.startswith('.g-')], [])
 
-        # Private-mode tamper guard (P4): editing gate.py without USER_DECISION causes gate & check --strict to refuse!
-        with open(os.path.join(hooks_dir, 'gate.py'), 'a', encoding='utf-8') as f:
-            f.write('# tampered\n')
-        r_tamper = run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', head, '--base', head, '--ticket', 'T0')
-        self.assertNotEqual(r_tamper.returncode, 0)
-        self.assertIn('drifted from host.json', r_tamper.stderr)
-        r_chk = run_py(CHECK_PY, '--repo', repo, '--strict')
-        self.assertNotEqual(r_chk.returncode, 0)
-        self.assertIn('drifted', r_chk.stdout)
-
-        # Deleting host.json with existing QUEUE.json must NOT silently re-anchor on init,
-        # AND config-only recovery approval must NOT trust unapproved hooks!
-        os.remove(os.path.join(repo, '.refinery', 'state', 'host.json'))
-        r_reinit = run_py(SLOTS_PY, '--repo', repo, 'init')
-        self.assertNotEqual(r_reinit.returncode, 0)
-        self.assertIn('--recover-anchor', r_reinit.stderr)
-
-        import hashlib as _hl
-        sdir_p = os.path.join(repo, '.refinery', 'state')
-        def _fsha(p):
-            with open(p, 'rb') as fp:
-                return _hl.sha256(fp.read()).hexdigest()
-        cfg_sha = _fsha(os.path.join(repo, '.refinery', 'config.json'))
-        pp_sha = _fsha(os.path.join(hooks_dir, 'post_prepare.py'))
-        gs_sha = _fsha(os.path.join(hooks_dir, 'gate.py'))
-        # Approving ONLY config_sha without hook hashes MUST still be refused!
-        self.assertEqual(run_py(CP_PY, sdir_p, 'event', 'USER_DECISION', 'decision=APPROVE', 'action=recover-anchor', f'config_sha={cfg_sha}', 'what=recover config only').returncode, 0)
-        r_partial = run_py(SLOTS_PY, '--repo', repo, 'init', '--recover-anchor')
-        self.assertNotEqual(r_partial.returncode, 0)
-        self.assertIn('post_prepare_sha', r_partial.stderr)
-        # Approving ALL THREE hashes unlocks recovery!
-        self.assertEqual(run_py(CP_PY, sdir_p, 'event', 'USER_DECISION', 'decision=APPROVE', 'action=recover-anchor', f'config_sha={cfg_sha}', f'post_prepare_sha={pp_sha}', f'gate_script_sha={gs_sha}', 'what=recover full anchor').returncode, 0)
-        r_rec = run_py(SLOTS_PY, '--repo', repo, 'init', '--recover-anchor')
-        self.assertEqual(r_rec.returncode, 0, r_rec.stderr)
-
     def test_v12_hardening_branch_allowlist_case_target_renames_negative_decision_and_gate_tamper(self):
         repo = make_team_repo(self.tmp, name='hardenv12', integration_branch='dev')
         sdir = self._bootstrap_and_start(repo, harness='t3-code', lead_model='claude-opus')
@@ -571,12 +536,6 @@ class TestSlotsAndPromotion(unittest.TestCase):
         r_case = run_py(SLOTS_PY, '--repo', repo, 'promote', '--candidate', rsha, '--expected-head', base, '--ticket', 'TREN', '--target', 'Main')
         self.assertNotEqual(r_case.returncode, 0)
         self.assertIn('canonical spelling', r_case.stderr)
-
-        # 4. check.py --strict warns on out-of-band integration_head drift
-        git(repo, 'branch', '-f', 'dev', rsha)
-        r_drift = run_py(CHECK_PY, '--repo', repo, '--strict')
-        self.assertEqual(r_drift.returncode, 0, r_drift.stdout)
-        self.assertIn('integration_head drift', r_drift.stdout)
 
     def test_gate_env_secret_stripping_git_hooks_tamper_and_parallel_ticket_tolerance(self):
         # 1. Secret env vars stripped inside gate, and benign parallel ticket/* branch creation does NOT fail gate!
@@ -1133,7 +1092,8 @@ class TestSlotsAndPromotion(unittest.TestCase):
         kept()
         r = run_py(SLOTS_PY, '--repo', repo, 'promote', '--candidate', sha1, '--expected-head', base, '--ticket', 'T1')
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual((git(repo, 'rev-parse', 'refs/heads/main'), self._read_queue(sdir)['integration_head']), (sha1, sha1))
+        self.assertEqual(git(repo, 'rev-parse', 'refs/heads/main'), sha1)
+        self.assertNotIn('integration_head', self._read_queue(sdir))
         kept()
 
     def test_fast_path_review_is_refused(self):
@@ -1986,6 +1946,260 @@ class TestSlotsAndPromotion(unittest.TestCase):
         r_clean = run_py(SLOTS_PY, '--repo', repo, 'promote', '--candidate', clean_merge, '--expected-head', base, '--tickets', f'T1={sha1}')
         self.assertEqual(r_clean.returncode, 0, r_clean.stderr)
         self.assertEqual(git(repo, 'rev-parse', 'HEAD'), clean_merge)
+
+    def test_private_mode_has_no_trust_anchor(self):
+        repo = os.path.join(self.tmp, 'priv-no-anchor')
+        os.makedirs(repo)
+        git(repo, 'init', '-b', 'main')
+        git(repo, 'config', 'user.email', 'test@example.com')
+        git(repo, 'config', 'user.name', 'Test User')
+        with open(os.path.join(repo, 'app.py'), 'w', encoding='utf-8') as f:
+            f.write('V = 1\n')
+        git(repo, 'add', '-A')
+        git(repo, 'commit', '-m', 'init')
+
+        hooks_dir = os.path.join(repo, '.refinery', 'hooks')
+        os.makedirs(hooks_dir, exist_ok=True)
+        pp_path = os.path.join(hooks_dir, 'post_prepare.py')
+        gs_path = os.path.join(hooks_dir, 'gate.py')
+        with open(pp_path, 'w', encoding='utf-8') as f:
+            f.write('print("pp-v1")\n')
+        with open(gs_path, 'w', encoding='utf-8') as f:
+            f.write('print("GATE_OK_V1")\n')
+
+        answers = {
+            'repo_name': 'priv-no-anchor',
+            'mode': 'private',
+            'default_branch': 'main',
+            'integration_branch': 'main',
+            'worktrees_dir': '.refinery/worktrees',
+            'worker_slots': ['w1', 'w2'],
+            'fast_cmd': 'python -c "print(1)"',
+            'gate_cmd': '',
+            'gate_script': '.refinery/hooks/gate.py',
+            'gate_success_regex': r'GATE_OK',
+            'post_prepare': '.refinery/hooks/post_prepare.py',
+        }
+        ans_path = os.path.join(self.tmp, 'priv-no-anchor-ans.json')
+        with open(ans_path, 'w', encoding='utf-8') as f:
+            json.dump(answers, f)
+        r_dry = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--dry-run')
+        self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+        ph = [l.split('=', 1)[1] for l in r_dry.stdout.splitlines() if l.startswith('PLAN_HASH=')][0]
+        self.assertEqual(run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--apply', '--plan-hash', ph).returncode, 0)
+
+        sdir = os.path.join(repo, '.refinery', 'state')
+        hpath = os.path.join(sdir, 'host.json')
+        head = git(repo, 'rev-parse', 'HEAD')
+
+        # 1) init writes no host.json, re-init with QUEUE.json and no host.json succeeds without USER_DECISION.
+        r_init1 = run_py(SLOTS_PY, '--repo', repo, 'init')
+        self.assertEqual(r_init1.returncode, 0, r_init1.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(sdir, 'QUEUE.json')))
+        self.assertFalse(os.path.exists(hpath))
+
+        r_init2 = run_py(SLOTS_PY, '--repo', repo, 'init')
+        self.assertEqual(r_init2.returncode, 0, r_init2.stderr)
+        self.assertFalse(os.path.exists(hpath))
+
+        # 2) --recover-anchor is refused as an unknown argument.
+        r_flag = run_py(SLOTS_PY, '--repo', repo, 'init', '--recover-anchor')
+        self.assertEqual(r_flag.returncode, 2)
+        self.assertIn('unrecognized arguments', r_flag.stderr)
+
+        def run_gate_receipt_key():
+            r_g = run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', head, '--base', head, '--ticket', 'T0')
+            self.assertEqual(r_g.returncode, 0, r_g.stdout + r_g.stderr)
+            toks = [t for t in r_g.stdout.split() if t.startswith('result=')]
+            self.assertEqual(len(toks), 1, r_g.stdout)
+            return os.path.basename(toks[0].split('=', 1)[1])
+
+        key0 = run_gate_receipt_key()
+
+        # Prepare a flow change so flow.py start/submit/next are exercised after edits.
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'RUN_START', 'harness=t3-code', 'lead_model=claude-opus', 'goal=priv').returncode, 0)
+        cpath = os.path.join(self.tmp, 'c-priv.json')
+        with open(cpath, 'w', encoding='utf-8') as f:
+            json.dump({
+                'change': 'C1', 'goal': 'Bump V.', 'scope': ['app.py'], 'tests': [],
+                'criteria': [{'id': 'R1', 'by': 'review', 'text': 'V is bumped.'}],
+            }, f)
+        self.assertEqual(run_py(FLOW_PY, '--repo', repo, 'plan', cpath).returncode, 0)
+
+        # 3) A leftover host.json (even unparseable bytes) is neither read nor removed.
+        stale_host = b'{stale host.json from earlier version - not json\n'
+        with open(hpath, 'wb') as f:
+            f.write(stale_host)
+
+        # 4) Editing post_prepare hook, gate_script hook, and config.json on disk:
+        #    prepare, gate, flow.py, and check.py --strict all succeed and each edit changes the receipt key.
+        with open(pp_path, 'a', encoding='utf-8') as f:
+            f.write('# edited post_prepare\n')
+        r_p1 = run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', head, '--ticket', 'T0')
+        self.assertEqual(r_p1.returncode, 0, r_p1.stderr)
+        key1 = run_gate_receipt_key()
+        self.assertNotEqual(key1, key0)
+        r_c1 = run_py(CHECK_PY, '--repo', repo, '--strict')
+        self.assertEqual(r_c1.returncode, 0, r_c1.stdout + r_c1.stderr)
+
+        with open(gs_path, 'a', encoding='utf-8') as f:
+            f.write('# edited gate_script\n')
+        key2 = run_gate_receipt_key()
+        self.assertNotIn(key2, (key0, key1))
+        r_c2 = run_py(CHECK_PY, '--repo', repo, '--strict')
+        self.assertEqual(r_c2.returncode, 0, r_c2.stdout + r_c2.stderr)
+
+        cfg_path = os.path.join(repo, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg_obj = json.load(f)
+        cfg_obj['checks']['gate_timeout_seconds'] = 601
+        with open(cfg_path, 'w', encoding='utf-8') as f:
+            json.dump(cfg_obj, f, indent=2)
+        r_st = run_py(FLOW_PY, '--repo', repo, 'start', 'C1', '--slot', 'w1', '--base', head, '--model', 'gemini-pro')
+        self.assertEqual(r_st.returncode, 0, r_st.stdout + r_st.stderr)
+        w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
+        with open(os.path.join(w1, 'app.py'), 'w', encoding='utf-8') as f:
+            f.write('V = 2\n')
+        git(w1, 'add', 'app.py')
+        git(w1, 'commit', '-m', 'feat: bump V')
+        c1_sha = git(w1, 'rev-parse', 'HEAD')
+        r_sub = run_py(FLOW_PY, '--repo', repo, 'submit', 'C1', '--sha', c1_sha)
+        self.assertEqual(r_sub.returncode, 0, r_sub.stdout + r_sub.stderr)
+        key3 = run_gate_receipt_key()
+        self.assertEqual(len({key0, key1, key2, key3}), 4)
+        r_c3 = run_py(CHECK_PY, '--repo', repo, '--strict')
+        self.assertEqual(r_c3.returncode, 0, r_c3.stdout + r_c3.stderr)
+        r_init3 = run_py(SLOTS_PY, '--repo', repo, 'init')
+        self.assertEqual(r_init3.returncode, 0, r_init3.stderr)
+
+        # Leftover host.json is untouched.
+        self.assertTrue(os.path.isfile(hpath))
+        with open(hpath, 'rb') as f:
+            self.assertEqual(f.read(), stale_host)
+
+        # 5) No script names host.json, anchor-drift or recover-anchor.
+        for sroot in (REF_SCRIPTS, INIT_SCRIPTS):
+            for fn in sorted(os.listdir(sroot)):
+                if not fn.endswith('.py'):
+                    continue
+                with open(os.path.join(sroot, fn), encoding='utf-8') as f:
+                    src = f.read()
+                for forbidden in ('host.json', 'anchor-drift', 'recover-anchor'):
+                    self.assertNotIn(forbidden, src, f'{fn} still mentions {forbidden!r}')
+
+    def test_queue_has_no_integration_head(self):
+        repo = make_team_repo(self.tmp, name='no-q-head')
+        sdir = self._bootstrap_and_start(repo, harness='t3-code', lead_model='claude-opus')
+        base = git(repo, 'rev-parse', 'refs/heads/main')
+
+        # 1) init creates QUEUE.json without integration_head; re-init does not add one; cp.py show omits it.
+        self.assertNotIn('integration_head', self._read_queue(sdir))
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'init').returncode, 0)
+        self.assertNotIn('integration_head', self._read_queue(sdir))
+        r_show = run_py(CP_PY, sdir, 'show')
+        self.assertEqual(r_show.returncode, 0, r_show.stderr)
+        self.assertNotIn('integration_head', r_show.stdout)
+
+        # 2) slots.py promote appends PROMOTE row and does not add integration_head.
+        sha1 = self._approve_t1(repo, sdir, base)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', sha1, '--base', base, '--ticket', 'T1').returncode, 0)
+        r_prom = run_py(SLOTS_PY, '--repo', repo, 'promote', '--candidate', sha1, '--expected-head', base, '--ticket', 'T1')
+        self.assertEqual(r_prom.returncode, 0, r_prom.stderr)
+        self.assertEqual(git(repo, 'rev-parse', 'refs/heads/main'), sha1)
+        self.assertNotIn('integration_head', self._read_queue(sdir))
+        with open(os.path.join(sdir, 'MERGE_LEDGER.jsonl'), encoding='utf-8') as f:
+            rows = [json.loads(ln) for ln in f if ln.strip()]
+        self.assertTrue(any(r.get('event') == 'PROMOTE' and r.get('candidate_sha') == sha1 and r.get('target_branch') == 'main' for r in rows))
+
+        # 3) flow.py land promotes without adding integration_head.
+        cpath = os.path.join(self.tmp, 'c-land.json')
+        with open(cpath, 'w', encoding='utf-8') as f:
+            json.dump({
+                'change': 'C1', 'goal': 'Add a note.', 'scope': ['note.txt'], 'tests': [],
+                'criteria': [{'id': 'R1', 'by': 'review', 'text': 'note.txt exists.'}],
+            }, f)
+        self.assertEqual(run_py(FLOW_PY, '--repo', repo, 'plan', cpath).returncode, 0)
+        self.assertEqual(run_py(FLOW_PY, '--repo', repo, 'start', 'C1', '--slot', 'w1', '--base', 'main', '--model', 'gemini-pro').returncode, 0)
+        w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
+        with open(os.path.join(w1, 'note.txt'), 'w', encoding='utf-8') as f:
+            f.write('hello\n')
+        git(w1, 'add', 'note.txt')
+        git(w1, 'commit', '-m', 'docs: add note')
+        c1_sha = git(w1, 'rev-parse', 'HEAD')
+        self.assertEqual(run_py(FLOW_PY, '--repo', repo, 'submit', 'C1', '--sha', c1_sha).returncode, 0)
+        self.assertEqual(run_py(FLOW_PY, '--repo', repo, 'review', 'C1', '--model', 'openai/gpt-pro').returncode, 0)
+        vpath = os.path.join(self.tmp, 'v-land.json')
+        with open(vpath, 'w', encoding='utf-8') as f:
+            json.dump({'review_sha': c1_sha, 'answers': [{'id': 'R1', 'answer': 'pass', 'evidence': 'note.txt added'}], 'notes': []}, f)
+        self.assertEqual(run_py(FLOW_PY, '--repo', repo, 'verdict', 'C1', '--file', vpath).returncode, 0)
+        r_land = run_py(FLOW_PY, '--repo', repo, 'land', 'C1')
+        self.assertEqual(r_land.returncode, 0, r_land.stdout + r_land.stderr)
+        self.assertEqual(git(repo, 'rev-parse', 'refs/heads/main'), c1_sha)
+        self.assertNotIn('integration_head', self._read_queue(sdir))
+
+        # 4) Moving the integration branch outside the kit produces no warning in check.py --strict.
+        with open(os.path.join(repo, 'outside.txt'), 'w', encoding='utf-8') as f:
+            f.write('out-of-band commit\n')
+        git(repo, 'add', 'outside.txt')
+        git(repo, 'commit', '-m', 'chore: outside commit')
+        outside_sha = git(repo, 'rev-parse', 'refs/heads/main')
+        r_chk = run_py(CHECK_PY, '--repo', repo, '--strict', '--json')
+        self.assertEqual(r_chk.returncode, 0, r_chk.stdout + r_chk.stderr)
+        res = json.loads(r_chk.stdout)
+        self.assertTrue(res['ok'])
+        self.assertEqual(res['warnings'], [])
+
+        # 5) An earlier-version QUEUE.json that has integration_head is accepted by every command,
+        #    cp.py show prints no integration_head line, and check.py --strict still emits no warning.
+        q_legacy = self._read_queue(sdir)
+        q_legacy['integration_head'] = base
+        with open(os.path.join(sdir, 'QUEUE.json'), 'w', encoding='utf-8') as f:
+            json.dump(q_legacy, f, indent=2)
+        r_show2 = run_py(CP_PY, sdir, 'show')
+        self.assertEqual(r_show2.returncode, 0, r_show2.stderr)
+        self.assertNotIn('integration_head', r_show2.stdout)
+        r_chk2 = run_py(CHECK_PY, '--repo', repo, '--strict', '--json')
+        self.assertEqual(r_chk2.returncode, 0, r_chk2.stdout + r_chk2.stderr)
+        self.assertEqual(json.loads(r_chk2.stdout)['warnings'], [])
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'init').returncode, 0)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', outside_sha, '--ticket', 'T2', '--reserve').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DECISION', 'what=accept legacy queue').returncode, 0)
+        self.assertEqual(run_py(FLOW_PY, '--repo', repo, 'next').returncode, 0)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'release', 'w1', '--reason', 'done').returncode, 0)
+
+        # 6) Pending post-CAS journal: check.py --reconcile appends missing PROMOTE row, removes journal,
+        #    and does not add integration_head to QUEUE.json.
+        q_clean = self._read_queue(sdir)
+        q_clean.pop('integration_head', None)
+        with open(os.path.join(sdir, 'QUEUE.json'), 'w', encoding='utf-8') as f:
+            json.dump(q_clean, f, indent=2)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w2', '--base', outside_sha, '--ticket', 'TREC').returncode, 0)
+        w2 = os.path.join(repo, '.refinery', 'worktrees', 'w2')
+        with open(os.path.join(w2, 'rec.txt'), 'w', encoding='utf-8') as f:
+            f.write('reconciled\n')
+        git(w2, 'add', 'rec.txt')
+        git(w2, 'commit', '-m', 'feat: post-cas commit')
+        rec_sha = git(w2, 'rev-parse', 'HEAD')
+        git(repo, 'update-ref', 'refs/heads/main', rec_sha, outside_sha)
+        git(repo, 'read-tree', '-u', '-m', outside_sha, rec_sha)
+        jpath = os.path.join(sdir, '.promote.journal.json')
+        with open(jpath, 'w', encoding='utf-8') as f:
+            json.dump({
+                'phase': 'PRE_CAS', 'target_branch': 'main', 'target_ref': 'refs/heads/main',
+                'target_worktree': os.path.realpath(repo), 'expected_head': outside_sha,
+                'candidate_sha': rec_sha, 'ticket_shas': {'TREC': rec_sha},
+                'is_integration_branch': True, 'family_independent': True,
+            }, f)
+        r_rec = run_py(CHECK_PY, '--repo', repo, '--reconcile')
+        self.assertEqual(r_rec.returncode, 0, r_rec.stdout + r_rec.stderr)
+        self.assertFalse(os.path.exists(jpath))
+        self.assertNotIn('integration_head', self._read_queue(sdir))
+        with open(os.path.join(sdir, 'MERGE_LEDGER.jsonl'), encoding='utf-8') as f:
+            rows2 = [json.loads(ln) for ln in f if ln.strip()]
+        self.assertTrue(any(
+            r.get('event') == 'PROMOTE' and r.get('candidate_sha') == rec_sha and r.get('tickets') == {'TREC': rec_sha}
+            for r in rows2
+        ))
 
 
 if __name__ == '__main__':

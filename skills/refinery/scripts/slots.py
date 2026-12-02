@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Refinery worktree pool, isolated gate runner, and atomic promotion CLI.
 
-  slots.py [--repo PATH] [--primary PATH] init [--recover-anchor]
+  slots.py [--repo PATH] [--primary PATH] init
   slots.py [--repo PATH] [--primary PATH] prepare SLOT --base REF --ticket ID [--branch NAME]
            [--reserve] [--discard-dirty] [--force-reset-unpromoted]
   slots.py [--repo PATH] [--primary PATH] release SLOT --reason TEXT
@@ -35,7 +35,6 @@ from _promote import record_promotion_state_unlocked, run_promote  # noqa: E402,
 from _review import is_full_sha, role_kind, sha_eq  # noqa: E402
 from _state import append_event_unlocked, find_lease, init_queue_unlocked, iter_ledger_unlocked, load_queue_unlocked, locked  # noqa: E402
 from _trust import (  # noqa: E402
-    HOST_META_FILENAME,
     JOURNAL_FILENAME,
     configured_slots,
     load_trusted_governance,
@@ -43,9 +42,6 @@ from _trust import (  # noqa: E402
     resolve_worktrees_dir,
     state_dir_of,
     validate_protected_branches,
-    verify_anchor_recovery,
-    verify_private_trust_anchor,
-    write_host_anchor,
 )
 
 
@@ -141,7 +137,7 @@ def cmd_init(args):
         fail(f'Git >= 2.38 required (found: {ver_str})')
     ctx = resolve_repo_context(args.repo, args.primary)
     primary = ctx['primary']
-    cfg, cfg_sha, gov_ref = load_trusted_governance(primary, allow_uncommitted_team=False)
+    cfg, _, gov_ref = load_trusted_governance(primary, allow_uncommitted_team=False)
     sdir = state_dir_of(primary)
     os.makedirs(sdir, exist_ok=True)
     wt_root = resolve_worktrees_dir(primary, cfg)
@@ -155,22 +151,12 @@ def cmd_init(args):
     else:
         integ_head = p_integ.stdout.strip()
 
-    pp_path, pp_sha, _, gs_sha = load_trusted_hooks(primary, cfg, gov_ref, sdir)
+    pp_path, _, _, _ = load_trusted_hooks(primary, cfg, gov_ref, sdir)
     slot_names = configured_slots(cfg)
 
     with locked(sdir):
-        q_path = os.path.join(sdir, 'QUEUE.json')
-        h_path = os.path.join(sdir, HOST_META_FILENAME)
-        q_existed = os.path.exists(q_path)
-        if gov_ref == 'private-primary':
-            if os.path.isfile(h_path):
-                verify_private_trust_anchor(sdir, gov_ref, cfg_sha, pp_sha, gs_sha)
-            elif q_existed:
-                verify_anchor_recovery(sdir, cfg_sha, pp_sha, gs_sha, args.recover_anchor)
-
         init_queue_unlocked(sdir, allow_existing=True)
         q_path, q, seen = load_queue_unlocked(sdir)
-        q['integration_head'] = integ_head
         existing_wt = {os.path.realpath(e['path']): e for e in list_worktrees(primary) if not e.get('bare')}
         created, pinned_existing = [], []
         for sname in slot_names:
@@ -200,8 +186,6 @@ def cmd_init(args):
                 else:
                     q['slots'][sname] = {'status': 'IDLE', 'ticket_id': None, 'reason': 'init'}
         write_json(q_path, q, backup=True, expect=seen)
-        if gov_ref == 'private-primary':
-            write_host_anchor(sdir, cfg_sha, pp_sha, gs_sha)
 
     pin_note = f" pinned_preexisting={','.join(pinned_existing)}" if pinned_existing else ''
     print(f"[init] OK primary={primary} state={sdir} integration={integ_branch}@{integ_head[:12]} slots={','.join(slot_names)} created={','.join(created) or 'none'}{pin_note}")
@@ -211,7 +195,7 @@ def cmd_init(args):
 def cmd_prepare(args):
     ctx = resolve_repo_context(args.repo, args.primary)
     primary = ctx['primary']
-    cfg, cfg_sha, gov_ref = load_trusted_governance(primary, allow_uncommitted_team=False)
+    cfg, _, gov_ref = load_trusted_governance(primary, allow_uncommitted_team=False)
     sdir = state_dir_of(primary)
     if os.path.exists(os.path.join(sdir, JOURNAL_FILENAME)):
         fail(f'pending promotion journal found in {sdir}; run check.py --reconcile first')
@@ -222,8 +206,7 @@ def cmd_prepare(args):
     if args.reserve and not args.ticket:
         fail('--reserve requires --ticket <ID>')
 
-    pp_path, pp_sha, _, gs_sha = load_trusted_hooks(primary, cfg, gov_ref, sdir)
-    verify_private_trust_anchor(sdir, gov_ref, cfg_sha, pp_sha, gs_sha)
+    pp_path, _, _, _ = load_trusted_hooks(primary, cfg, gov_ref, sdir)
 
     wt_root = resolve_worktrees_dir(primary, cfg)
     spath = os.path.realpath(os.path.join(wt_root, slot))
@@ -368,15 +351,13 @@ def cmd_release(args):
 def cmd_receipt(args, record=None, tracked_only=False):
     # flow.py: `record` replaces the RECEIPT append inside the same lock hold; `tracked_only` ignores untracked slot files.
     primary = resolve_repo_context(args.repo, args.primary)['primary']
-    cfg, cfg_sha, gov_ref = load_trusted_governance(primary, allow_uncommitted_team=False)
+    cfg, _, _ = load_trusted_governance(primary, allow_uncommitted_team=False)
     sdir = state_dir_of(primary)
     if os.path.exists(os.path.join(sdir, JOURNAL_FILENAME)):
         fail(f'pending promotion journal found in {sdir}; run check.py --reconcile first')
     slot, slot_names = args.slot, configured_slots(cfg)
     if slot not in slot_names:
         fail(f'slot {slot!r} is not in configured slots {slot_names}')
-    _, pp_sha, _, gs_sha = load_trusted_hooks(primary, cfg, gov_ref, sdir)
-    verify_private_trust_anchor(sdir, gov_ref, cfg_sha, pp_sha, gs_sha)
     spath = os.path.realpath(os.path.join(resolve_worktrees_dir(primary, cfg), slot))
     if not os.path.isdir(spath):
         fail(f'slot worktree {spath} does not exist; run slots.py init first')
@@ -461,7 +442,6 @@ def main(argv=None):
     sub = p.add_subparsers(dest='cmd', required=True)
 
     p_init = sub.add_parser('init')
-    p_init.add_argument('--recover-anchor', action='store_true')
     p_init.set_defaults(func=cmd_init)
 
     p_prep = sub.add_parser('prepare')

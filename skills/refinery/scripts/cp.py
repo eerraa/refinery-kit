@@ -33,8 +33,6 @@ def _show(q, rest):
         return
 
     print(f"control_plane {q['control_plane']} schema_version {q['schema_version']}")
-    if q.get('integration_head'):
-        print(f"integration_head {str(q['integration_head'])[:12]}")
     for name, lease in q['slots'].items():
         st = lease.get('status', '?')
         tid = lease.get('ticket_id') or ''
