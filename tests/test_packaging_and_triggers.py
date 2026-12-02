@@ -270,12 +270,17 @@ class TestPackagingAndTriggers(unittest.TestCase):
         # Built from pieces so that this file, which is checked too, never holds the names themselves.
         removed = ['run_' + 'metrics', 'slots.py ' + 'status', 'lead_fast' + '_path', 'no_fast' + '_path_globs', 'zero' + '-edit',
                    'fast' + ' path', 'fast' + '-path', 'cp.py <state> ' + 'add', 'cp.py <state> ' + 'archive',
-                   'cp.py <state> ' + 'detail', 'cp.py ' + 'set', 'cp.py <state> ' + 'set', 'cp.py "<state>" ' + 'set']
+                   'cp.py <state> ' + 'detail', 'cp.py ' + 'set', 'cp.py <state> ' + 'set', 'cp.py "<state>" ' + 'set',
+                   '--wave' + '-ticket', 'generated' + '_globs', 'rework-past' + '-cap', 'hand-driven' + ' wave',
+                   'wave' + ' integrator']
         refs = os.path.join(SKILLS_DIR, 'refinery', 'references')
+        init_dir = os.path.join(SKILLS_DIR, 'refinery-init')
         paths = [os.path.join(SKILLS_DIR, 'refinery', 'SKILL.md'), os.path.join(SKILLS_DIR, 'refinery', 'agents', 'openai.yaml'),
+                 os.path.join(init_dir, 'SKILL.md'), os.path.join(init_dir, 'agents', 'openai.yaml'),
                  os.path.join(SKILLS_DIR, 'refinery-council', 'SKILL.md'), os.path.join(REPO_ROOT, 'README.md'),
                  os.path.join(REPO_ROOT, 'SECURITY.md'), os.path.abspath(__file__)]
         paths += [os.path.join(r, fn) for r, _, fns in os.walk(refs) for fn in fns]
+        paths += [os.path.join(r, fn) for sub in ('references', 'assets') for r, _, fns in os.walk(os.path.join(init_dir, sub)) for fn in fns]
         self.assertGreaterEqual(len(paths), 13)
         for path in paths:
             with open(path, encoding='utf-8') as f:

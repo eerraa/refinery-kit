@@ -101,7 +101,6 @@ def _normalize_answers(answers, primary, existing_cfg=None):
         'gate_timeout_seconds': int(answers.get('gate_timeout_seconds') or ex_chk.get('gate_timeout_seconds') or 900),
         'heavy_lock': heavy_lock,
         'gate_definition_globs': list(answers.get('gate_definition_globs') if 'gate_definition_globs' in answers else ex.get('gate_definition_globs', ['package.json', 'pyproject.toml', 'Makefile'])),
-        'generated_globs': list(answers.get('generated_globs') if 'generated_globs' in answers else ex.get('generated_globs', [])),
         'post_prepare': post_prepare,
         'extra_never': str(answers.get('extra_never') or '').strip(),
         'guidance_files': list(answers.get('guidance_files') or []),
@@ -127,13 +126,13 @@ def _nested_custom_wt_rel(primary, wt_dir):
 def _stack_checklist(stacks):
     lines = []
     if 'node' in stacks or 'typescript' in stacks:
-        lines.append('6. **JS/TS Hygiene**: Strict type safety, no unpinned dependency drift, and clean worktree/node_modules isolation.')
+        lines.append('5. **JS/TS Hygiene**: Strict type safety, no unpinned dependency drift, and clean worktree/node_modules isolation.')
     if 'python' in stacks:
-        lines.append('6. **Python Hygiene**: Zero resource leaks (`-W error` clean), deterministic imports, and explicit UTF-8 file I/O.')
+        lines.append('5. **Python Hygiene**: Zero resource leaks (`-W error` clean), deterministic imports, and explicit UTF-8 file I/O.')
     if 'rust' in stacks:
-        lines.append('6. **Rust Hygiene**: No unjustified `unsafe`, explicit error handling, and clippy/test parity.')
+        lines.append('5. **Rust Hygiene**: No unjustified `unsafe`, explicit error handling, and clippy/test parity.')
     if 'go' in stacks:
-        lines.append('6. **Go Hygiene**: Race-detector clean, explicit error returns, and bounded goroutine lifetimes.')
+        lines.append('5. **Go Hygiene**: Race-detector clean, explicit error returns, and bounded goroutine lifetimes.')
     return '\n'.join(lines)
 
 
@@ -155,7 +154,6 @@ def _render_files(cfg, primary):
         'gate_success_regex_label': cfg['gate_success_regex'] or 'exit-code-0',
         'heavy_lock_label': cfg['heavy_lock'] or 'none',
         'gate_definition_globs_csv': csv_list(cfg['gate_definition_globs']),
-        'generated_globs_csv': csv_list(cfg['generated_globs']),
         'existing_guidance_label': csv_list(cfg['guidance_files']),
         'extra_never_block': extra,
         'stack_checklist_items': _stack_checklist(cfg['stacks']),
@@ -171,7 +169,6 @@ def _render_files(cfg, primary):
         'gate_success_regex_json': json.dumps(cfg['gate_success_regex']),
         'heavy_lock_json': json.dumps(cfg['heavy_lock']),
         'gate_definition_globs_json': json.dumps(cfg['gate_definition_globs']),
-        'generated_globs_json': json.dumps(cfg['generated_globs']),
         'post_prepare_json': json.dumps(cfg['post_prepare']),
     }
 

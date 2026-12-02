@@ -21,7 +21,7 @@ Only the latest release on `main` is actively maintained.
 3. **Promotion & Consent Chain**:
    - Promotions via `slots.py promote` require a passing Lead-owned gate receipt for the exact candidate tree under the trusted config and gate command current at promotion, plus exact 40-hex commit SHAs, matching same-ticket writer `DISPATCH` + `RECEIPT`, pre-review ledger provenance, Full-host cross-family independence (the reviewer's family must be known and differ from every writer family of the change, in every round), verified wave `--no-ff` membership (`git merge-tree --write-tree`), exact-case promotion target allowlisting, and compare-and-swap `git update-ref`.
    - Protected branches, `.refinery/**` diffs, anchor drift, and anchor recovery each require an explicit, operation-specific `USER_DECISION` (`decision=APPROVE action=<action>`) with latest-wins revocation.
-   - `flow.py land` merges approved commits only by script (each merge commit holds the `git merge-tree --write-tree` tree of its two parents and is built without a working tree, refusing any conflict or `generated_globs` path, with nothing edited by hand) and reaches the target only through `slots.py gate` and `slots.py promote`, so each merge commit still passes the `git merge-tree --write-tree` check above.
+   - `flow.py land` merges approved commits only by script (each merge commit holds the `git merge-tree --write-tree` tree of its two parents and is built without a working tree, refusing any conflict, with nothing edited by hand) and reaches the target only through `slots.py gate` and `slots.py promote`, which refuses any extra commit that does not pass the `git merge-tree --write-tree` check above.
 4. **Known OS-Level Boundary**:
    - On a single-user workstation where candidate test processes run under the same OS user account as the Lead, `refinery-kit` provides **tamper detection** (fail-closed refusal on state/hook/ref mutation), not kernel-level sandboxing. For untrusted third-party code, run gates inside an isolated container or VM.
 
@@ -31,8 +31,8 @@ Only the latest release on `main` is actively maintained.
 - When `checks.gate_at_submit` is `false`, `flow.py submit` checks the slot before and after `checks.fast_cmd`; untracked files that appear in between are not part of the commit and are ignored.
 - A gate receipt is a file that candidate code running as the same OS user can write: a gate run that sees `.refinery/state/gates/` change fails, but a receipt so written for another tree is not removed.
 - If the process dies between preparing a slot and recording the dispatch (`flow.py start` or `fix`), the slot stays reserved until `flow.py stop`.
-- After a squash merge on a host, reset the local target branch to the host's branch and rerun `slots.py init`; `prepare` then refuses a slot whose commit the squash replaced and no other branch holds, until `slots.py prepare SLOT --base <target> --force-reset-unpromoted` resets it.
-- Merges that need conflict work or regeneration of `generated_globs` files use the hand-driven wave path ([escalation.md](skills/refinery/references/escalation.md) §3); `flow.py land` refuses them.
+- After a squash merge on a host, reset the local target branch to the host's branch and rerun `slots.py init`; `slots.py prepare` resets a slot whose commit the ledger records as promoted and refuses, as before, a commit that is neither recorded as promoted nor held by another branch (until `slots.py prepare SLOT --base <target> --force-reset-unpromoted` resets it).
+- `flow.py land` refuses merges that conflict; stop the conflicting change with `flow.py stop` and plan its work again as a new change based on the target's new head ([escalation.md](skills/refinery/references/escalation.md)).
 
 ## Reporting a Vulnerability
 

@@ -258,7 +258,7 @@ class TestFlowLand(unittest.TestCase):
 
     # B4
 
-    def test_land_refuses_conflict_and_generated_paths(self):
+    def test_land_refuses_conflict(self):
         mul = {'app.py': tf.APP + '\n\ndef mul(a, b):\n    return a * b\n',
                'test_app.py': tf.TESTS + '\n    def test_mul(self):\n        self.assertEqual(app.mul(2, 3), 6)\n'}
         self.ready('C1', SUB)
@@ -273,11 +273,6 @@ class TestFlowLand(unittest.TestCase):
 
         # Conflicting changes: merge-tree reports the conflicting paths and nothing lands.
         refused(('C1', 'C2'), 'refused: merging C2 conflicts in: app.py, test_app.py; nothing was landed')
-        self.assertEqual(self.states('C1', 'C2'), ['READY', 'READY'])
-
-        # The target changed a generated path since C1's base: a script merge would need an integration writer.
-        self.commit({'manifest.gen.txt': 'regenerated\n'}, wt=self.repo, msg='chore: regenerate the manifest')
-        refused(('C1',), 'refused: an integration writer is needed: merging C1 meets generated path(s) manifest.gen.txt')
         self.assertEqual(self.states('C1', 'C2'), ['READY', 'READY'])
         self.assertNotIn('land', [row.get('flow') for row in self.rows()])
 
@@ -767,6 +762,136 @@ class TestFlowLand(unittest.TestCase):
         self.assertNotEqual(tree_m, tree3)
         with open(gate_log, encoding='utf-8') as f:
             self.assertEqual(f.read().splitlines(), [tree1, tree2, tree_wave, tree3, tree_m])
+
+    def test_generated_globs_ignored(self):
+        # 1) _git no longer exposes any_glob_match, while glob_match stays.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('_git_check', os.path.join(tf.REF_SCRIPTS, '_git.py'))
+        git_mod = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, tf.REF_SCRIPTS)
+        spec.loader.exec_module(git_mod)
+        self.assertFalse(hasattr(git_mod, 'any_glob_match'))
+        self.assertTrue(git_mod.glob_match('a/b/c.py', '**/*.py'))
+
+        # 2) discover.py and render.py no longer emit generated_globs.
+        disc_py = os.path.join(tf.INIT_SCRIPTS, 'discover.py')
+        with open(os.path.join(self.repo, 'package.json'), 'w', encoding='utf-8') as f:
+            json.dump({'name': 'demo', 'scripts': {'test': 'echo ok'}}, f)
+        with open(os.path.join(self.repo, 'package-lock.json'), 'w', encoding='utf-8') as f:
+            f.write('{}\n')
+        r_disc = self.ok(tf.run_py(disc_py, '--repo', self.repo, '--json'))
+        self.assertNotIn('generated_globs', json.loads(r_disc.stdout))
+        os.remove(os.path.join(self.repo, 'package.json'))
+        os.remove(os.path.join(self.repo, 'package-lock.json'))
+
+        with open(os.path.join(self.repo, '.refinery', 'config.json'), encoding='utf-8') as f:
+            fresh_cfg = json.load(f)
+        self.assertNotIn('generated_globs', fresh_cfg)
+        for fname in ('profile.md', 'review-checklist.md', 'worker-envelope.md'):
+            with open(os.path.join(self.repo, '.refinery', fname), encoding='utf-8') as f:
+                txt = f.read()
+            self.assertNotIn('generated_globs', txt)
+
+        # 3) Legacy config.json that still carries generated_globs passes check.py --strict,
+        #    brief omits generated_globs, and submit + land ignore the key.
+        cfg_path = os.path.join(self.repo, '.refinery', 'config.json')
+        fresh_cfg['generated_globs'] = ['manifest.gen.txt']
+        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(fresh_cfg, f, indent=2)
+        tf.git(self.repo, 'commit', '-am', 'chore: keep legacy generated_globs key')
+        self.ok(tf.run_py(tf.CHECK_PY, '--repo', self.repo, '--strict'))
+
+        self.plan('C1', scope=['app.py', 'test_app.py', 'manifest.gen.txt'])
+        _, brief_path, _ = self.ok(self.flow('start', 'C1', '--slot', 'w1', '--base', 'main', '--model', WRITER)).stdout.splitlines()
+        with open(brief_path, encoding='utf-8') as f:
+            self.assertNotIn('generated_globs', f.read())
+        sha1 = self.commit({'app.py': tf.APP_SUB, 'test_app.py': tf.TESTS + tf.SUB_TEST, 'manifest.gen.txt': 'v1\n'})
+        r_sub = self.ok(self.flow('submit', 'C1', '--sha', sha1))
+        self.assertNotIn('generated', r_sub.stdout)
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+        self.ok(self.verdict('C1', sha1, PASS3))
+
+        # Target moves on (C1 changes manifest.gen.txt; C2 branches from pre-C1 main and touches notes.md)
+        self.plan('C2', scope=['notes.md'], tests=[])
+        self.ok(self.flow('start', 'C2', '--slot', 'w2', '--base', 'main', '--model', WRITER))
+        sha2 = self.commit(NOTES, wt=self.wt('w2'))
+        self.ok(self.flow('submit', 'C2', '--sha', sha2))
+        self.ok(self.flow('review', 'C2', '--model', REVIEWER))
+        self.ok(self.verdict('C2', sha2, PASS3))
+
+        # Land C1 (which changes manifest.gen.txt) first, advancing target's manifest.gen.txt, then land C2 (merges over it)
+        self.ok(self.flow('land', 'C1'))
+        self.ok(self.flow('land', 'C2'))
+        self.assertEqual(self.states('C1', 'C2'), ['PROMOTED', 'PROMOTED'])
+
+        # 4) Missing base commit is still refused by slots.py receipt's base check.
+        self.ok(tf.run_py(tf.SLOTS_PY, '--repo', self.repo, 'prepare', 'w1', '--base', 'main', '--ticket', 'TMISS', '--reserve'))
+        self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'DISPATCH', 'ticket=TMISS', 'task_id=tmiss-w1',
+                          'role=implementation', f'model={WRITER}', 'slot=w1'))
+        sha_m = self.commit({'extra_miss.txt': 'x\n'}, wt=self.wt('w1'))
+        q_path = os.path.join(self.sdir, 'QUEUE.json')
+        with open(q_path, encoding='utf-8') as f:
+            q = json.load(f)
+        q['slots']['w1']['base_sha'] = '0' * 40
+        with open(q_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(q, f, indent=2)
+        r_miss = tf.run_py(tf.SLOTS_PY, '--repo', self.repo, 'receipt', 'w1', '--task-id', 'tmiss-w1', '--worker-sha', sha_m)
+        self.assertEqual(r_miss.returncode, 1, r_miss.stdout + r_miss.stderr)
+        self.assertIn('FAIL base: base 000000000000 missing', r_miss.stdout)
+
+    def test_land_refuses_unrelated_history_even_via_earlier_merge(self):
+        # Use a trivial gate so an orphan-history commit without app.py can pass submit and gate.
+        cfg_path = os.path.join(self.repo, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+        cfg['checks']['fast_cmd'] = 'python -B -c "print(\'OK\')"'
+        cfg['checks']['gate_cmd'] = 'python -B -c "print(\'OK\')"'
+        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(cfg, f, indent=2)
+        tf.git(self.repo, 'commit', '-am', 'chore: trivial gate for unrelated-history test')
+        head = self.head()
+
+        # Create an unrelated orphan history on branch `imported`.
+        p_blob = subprocess.run(
+            ['git', '-C', self.repo, 'hash-object', '-w', '--stdin'],
+            input=b'imported\n', capture_output=True, check=True,
+        )
+        blob = p_blob.stdout.decode('utf-8').strip()
+        p_tree = subprocess.run(
+            ['git', '-C', self.repo, 'mktree'],
+            input=f'100644 blob {blob}\timp_base.txt\n'.encode('utf-8'), capture_output=True, check=True,
+        )
+        imp_root = tf.git(self.repo, 'commit-tree', p_tree.stdout.decode('utf-8').strip(), '-m', 'chore: unrelated root')
+        tf.git(self.repo, 'branch', 'imported', imp_root)
+        self.assertNotEqual(
+            subprocess.run(['git', '-C', self.repo, 'merge-base', head, imp_root], capture_output=True).returncode, 0
+        )
+
+        # C1 descends from both main and `imported`.
+        self.plan('C1', scope=['imp_base.txt', 'c1.txt'], tests=[])
+        self.ok(self.flow('start', 'C1', '--slot', 'w1', '--base', 'main', '--model', WRITER))
+        tf.git(self.wt('w1'), 'merge', '--allow-unrelated-histories', '--no-ff', 'imported', '-m', 'merge imported')
+        sha1 = self.commit({'c1.txt': 'c1\n'}, wt=self.wt('w1'))
+        self.ok(self.flow('submit', 'C1', '--sha', sha1))
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+        self.ok(self.verdict('C1', sha1, PASS3))
+
+        # C2 descends only from `imported` (no merge base with main).
+        self.plan('C2', scope=['c2.txt'], tests=[])
+        self.ok(self.flow('start', 'C2', '--slot', 'w2', '--base', 'imported', '--model', WRITER))
+        sha2 = self.commit({'c2.txt': 'c2\n'}, wt=self.wt('w2'))
+        self.ok(self.flow('submit', 'C2', '--sha', sha2))
+        self.ok(self.flow('review', 'C2', '--model', REVIEWER))
+        self.ok(self.verdict('C2', sha2, PASS3))
+
+        before, refs = self.snap(), self.refs()
+        r = self.flow('land', 'C1', 'C2')
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('C2', r.stderr)
+        self.assertIn('merge base', r.stderr)
+        self.assertEqual((self.snap(), self.refs(), self.head()), (before, refs, head))
+        self.assertEqual(self.states('C1', 'C2'), ['READY', 'READY'])
+        self.assertFalse(any(row.get('event') == 'PROMOTE' for row in self.rows()))
 
 
 if __name__ == '__main__':
