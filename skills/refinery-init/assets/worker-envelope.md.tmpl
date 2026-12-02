@@ -2,7 +2,7 @@
 
 ## Hard Rules (NEVER)
 - **Child role guard**: You are a scoped worker/reviewer subagent. NEVER invoke `refinery`, spawn subagents, or edit `.refinery/state/`.
-- **Scope**: Edit ONLY your brief's `owned_paths` inside your assigned worktree slot. NEVER edit the primary checkout or shared generated manifests (`${generated_globs_csv}`).
+- **Scope**: Edit ONLY your brief's `owned_paths` inside your assigned worktree slot. NEVER edit the primary checkout.
 
 ## Mandatory Execution Steps
 1. **Git-write preflight**: Verify `git rev-parse --git-dir` is writable in your assigned slot before editing (stop immediately and report sandbox read-only `.git` if not).

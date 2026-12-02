@@ -15,8 +15,8 @@
 
 ## 3. Dispatch & Cancellation Signatures
 Detect whether the host exposes single-subagent (`{TypeName, Role, Prompt, Workspace}`) or batch (`{Subagents: [...]}`) parameter schema:
-- **Writer / Wave Integrator**:
-  - `TypeName: "self"`, `Workspace: "inherit"`, `Role: "Slot Worker (<slot>)"`, `Prompt`: the writer brief path that `flow.py start` or `fix` printed (it names the slot's absolute path, branch, base commit and `.refinery/worker-envelope.md`, whose Step 1 git-write probe and Child Role Guard apply). `flow.py start` and `fix` refuse the staging slot, so a wave integrator's `Prompt` is a brief the Lead writes with the staging slot's absolute path and branch, `<head>`, the approved commits to merge, the `generated_globs` to regenerate and `.refinery/worker-envelope.md` ([escalation.md](../escalation.md) §3).
+- **Writer**:
+  - `TypeName: "self"`, `Workspace: "inherit"`, `Role: "Slot Worker (<slot>)"`, `Prompt`: the writer brief path that `flow.py start` or `fix` printed (it names the slot's absolute path, branch, base commit and `.refinery/worker-envelope.md`, whose Step 1 git-write probe and Child Role Guard apply).
 - **Independent Reviewer** (mandatory for EVERY change):
   - `TypeName: "research"` *(read-only sandbox, no edits)*, `Workspace: "inherit"`, `Role: "Independent Reviewer (<change>)"`, `Prompt`: the review brief path that `flow.py review` printed and `.refinery/review-checklist.md`.
 - **Cancellation**: Cancel unneeded or superseded subagents via `manage_subagents(Action="kill", ConversationIds=[...])`.

@@ -9,7 +9,6 @@ READ_ONLY_ROLES = frozenset(('review', 'research', 'advisor', 'audit'))
 NON_AUTHOR_ROLES = READ_ONLY_ROLES | frozenset(('evidence',))
 REVIEW_RECEIPT_STATUSES = ('APPROVED', 'REWORK', 'BLOCKED', 'CANCELLED', 'FAILED')
 POS_DECISIONS = frozenset(('APPROVE', 'APPROVED', 'ALLOW', 'ALLOWED'))
-REWORK_BUDGET = 2
 CONSENT_SHA_KEYS = ('candidate_sha', 'governance_sha', 'config_sha', 'post_prepare_sha', 'gate_script_sha')
 TEXT_FIELDS = (
     'ticket', 'task_id', 'role', 'model', 'slot', 'status',
@@ -17,7 +16,6 @@ TEXT_FIELDS = (
     'candidate_sha', 'worker_sha', 'review_sha',
 )
 FLAG_FIELDS = ('lead_fast_path', 'family_independent')
-_CHAIN_EVENTS = ('RUN_START', 'DISPATCH', 'RECEIPT', 'REVIEW')
 
 _VENDOR_SEGMENTS = {
     'anthropic': 'claude',
@@ -467,45 +465,3 @@ def has_user_decision(rows, token, action):
         if not is_pos:
             return False
     return False
-
-
-def rework_units(rows, ticket):
-    """Return (units, spare_grants) for ticket in its current post-PROMOTE window."""
-    if not isinstance(ticket, str):
-        return 0, 0
-    writer_tasks, candidates, latest_verdict = set(), set(), {}
-    has_receipt = False
-    units = spare = 0
-    for r in rows:
-        ev = r.get('event') if isinstance(r, dict) else None
-        if not isinstance(ev, str) or (ev in _CHAIN_EVENTS and find_malformed_field(r)[0] is not None):
-            continue
-        if ev == 'PROMOTE':
-            shas = [r.get('candidate_sha')] + (list(r['tickets'].values()) if isinstance(r.get('tickets'), dict) else [])
-            if candidates and any(isinstance(v, str) and v.strip().lower() in candidates for v in shas):
-                writer_tasks, candidates, latest_verdict = set(), set(), {}
-                has_receipt = False
-                units = spare = 0
-        elif r.get('ticket') == ticket:
-            if ev == 'DISPATCH':
-                rk = role_kind(r.get('role'))
-                if rk == 'writer' and r.get('task_id'):
-                    writer_tasks.add(r['task_id'])
-                if (rk == 'writer' and has_receipt) or (rk == 'review' and latest_verdict.get((r.get('review_sha') or '').strip().lower()) == 'REWORK'):
-                    if units >= REWORK_BUDGET and spare:
-                        spare -= 1
-                    units += 1
-            elif ev == 'RECEIPT' and r.get('task_id') in writer_tasks:
-                has_receipt = True
-                wsha = (r.get('worker_sha') or '').strip().lower()
-                if wsha:
-                    candidates.add(wsha)
-            elif ev == 'REVIEW':
-                csha = (r.get('candidate_sha') or '').strip().lower()
-                if csha:
-                    latest_verdict[csha] = (r.get('verdict') or '').strip().upper()
-            elif ev == 'USER_DECISION':
-                act, dec = r.get('action'), r.get('decision')
-                if isinstance(act, str) and act.strip().lower() == 'rework-past-cap' and isinstance(dec, str) and dec.strip().upper() in POS_DECISIONS:
-                    spare += 1
-    return units, spare

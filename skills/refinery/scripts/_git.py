@@ -160,7 +160,3 @@ def glob_match(path, pattern):
             tokens.append(re.escape(norm_g[i]))
             i += 1
     return bool(re.match('^' + ''.join(tokens) + '$', norm_p, re.I if os.name == 'nt' else 0))
-
-
-def any_glob_match(paths, globs):
-    return [p for p in paths if any(glob_match(p, g) for g in (globs or []))]

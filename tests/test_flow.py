@@ -82,7 +82,7 @@ def make_repo(parent_dir, name='flowdemo'):
         'worktrees_dir': '.refinery/worktrees', 'worker_slots': ['w1', 'w2'],
         'fast_cmd': 'python -B -m unittest test_app.py',
         'gate_cmd': 'python -B -m unittest test_app.py -v', 'gate_success_regex': r'\bOK\b',
-        'gate_definition_globs': [], 'generated_globs': ['manifest.gen.txt'],
+        'gate_definition_globs': [],
     }
     ans_path = os.path.join(parent_dir, f'{name}-answers.json')
     with open(ans_path, 'w', encoding='utf-8') as f:
@@ -419,11 +419,6 @@ class TestFlow(unittest.TestCase):
         self.assertNotIn('FAIL fast_cmd', r.stdout)
         os.remove(stray)
         refused(self.base, 'FAIL head:')
-
-        git(self.w1, 'reset', '--hard', self.base)
-        sha = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST, 'manifest.gen.txt': 'generated\n'})
-        r = refused(sha, 'FAIL generated:')
-        self.assertNotIn('FAIL scope', r.stdout)
 
         git(self.w1, 'reset', '--hard', self.base)
         sha = self.commit({'app.py': APP_SUB, 'other.py': 'X = 1\n'})
@@ -1268,6 +1263,52 @@ class TestFlow(unittest.TestCase):
         r_rev = self.ok(run_py(CP_PY, self.sdir, 'event', 'REVIEW', 'ticket=THAND', 'task_id=th-r1',
                                f'candidate_sha={sha2}', 'verdict=APPROVED'))
         self.assertTrue(json.loads(r_rev.stdout.strip())['family_independent'])
+
+    def test_rework_budget_removed_flow_cap_kept(self):
+        # 1) _review no longer defines REWORK_BUDGET or rework_units.
+        spec = importlib.util.spec_from_file_location('_review_no_rb', os.path.join(REF_SCRIPTS, '_review.py'))
+        rev_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rev_mod)
+        self.assertFalse(hasattr(rev_mod, 'REWORK_BUDGET'))
+        self.assertFalse(hasattr(rev_mod, 'rework_units'))
+
+        # 2) Hand-dispatched tickets via cp.py event have no rework budget refusal (even >3 writer rounds & >2 REWORK re-reviews).
+        shas = [str(i) * 40 for i in range(1, 6)]
+        for i, sha in enumerate(shas):
+            self.ok(run_py(CP_PY, self.sdir, 'event', 'DISPATCH', 'ticket=HAND', f'task_id=hw{i}',
+                           'role=implementation', f'model={WRITER}', 'slot=w1'))
+            self.ok(run_py(CP_PY, self.sdir, 'event', 'RECEIPT', 'ticket=HAND', f'task_id=hw{i}',
+                           'status=READY', f'worker_sha={sha}'))
+        for i in range(4):
+            self.ok(run_py(CP_PY, self.sdir, 'event', 'DISPATCH', 'ticket=HAND', f'task_id=hr{i}',
+                           'role=review', f'model={REVIEWER}', 'slot=w1-readonly', f'review_sha={shas[0]}'))
+            self.ok(run_py(CP_PY, self.sdir, 'event', 'RECEIPT', 'ticket=HAND', f'task_id=hr{i}', 'status=REWORK'))
+            self.ok(run_py(CP_PY, self.sdir, 'event', 'REVIEW', 'ticket=HAND', f'task_id=hr{i}',
+                           f'candidate_sha={shas[0]}', 'verdict=REWORK'))
+
+        # A USER_DECISION naming action=rework-past-cap is accepted like any other text and has no effect.
+        self.ok(run_py(CP_PY, self.sdir, 'event', 'USER_DECISION', 'ticket=C1', 'decision=APPROVE',
+                       'action=rework-past-cap', 'what=owner note'))
+
+        # 3) flow.py's one-fix cap is unchanged: second REWORK stops the change and refuses flow.py fix.
+        self.plan('C1')
+        self.start('C1')
+        sha1 = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST})
+        self.ok(self.flow('submit', 'C1', '--sha', sha1))
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+        r_v1 = self.ok(self.verdict('C1', sha1, [('R1', 'fail', 'app.py:4 wrong'), ('R2', 'pass', ''), ('R3', 'pass', '')]))
+        self.assertIn('C1 REWORK -> REWORK', r_v1.stdout)
+
+        self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER))
+        sha2 = self.commit({'app.py': APP_SUB + '# fix\n'})
+        self.ok(self.flow('submit', 'C1', '--sha', sha2))
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+        r_v2 = self.ok(self.verdict('C1', sha2, [('R1', 'fail', 'app.py:4 still wrong')]))
+        self.assertIn('C1 REWORK -> STOPPED', r_v2.stdout)
+
+        r_fix2 = self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER)
+        self.assertEqual(r_fix2.returncode, 2)
+        self.assertIn('C1 is STOPPED', r_fix2.stderr)
 
 
 if __name__ == '__main__':

@@ -15,10 +15,10 @@
 - Always pass `target.options` as an object `{"<key>": "<val>"}` (or `{}` to clear; never omit; convert to `[{"id": "<key>", "value": "<val>"}]` only if an older T3 schema requires an array; omit `runtimeMode`).
 
 ## 3. Dispatch, Receipt, Review & Cancellation
-- **Writer / Wave Integrator**:
-  - `delegate_task(mode="async", isolation="shared", role="implementation", target={providerInstanceId, model, options}, task=<the brief path that flow.py start or fix printed; for a wave integrator, a brief the Lead writes>)`.
-  - Because `delegate_task` accepts no `cwd`, the flow brief states the slot's absolute path, branch, base commit and `.refinery/worker-envelope.md`; `flow.py start` and `fix` refuse the staging slot, so a wave integrator's brief states the staging slot's absolute path and branch, `<head>`, the approved commits to merge, the `generated_globs` to regenerate and `.refinery/worker-envelope.md` ([escalation.md](../escalation.md) §3).
-  - A writer's `READY` commit goes to `flow.py submit` and a `BLOCKED` writer to `flow.py stop`. A wave integrator's `READY` commit goes to `slots.py receipt`; a `BLOCKED` one is recorded with `cp.py "<state>" event RECEIPT ticket=<W> task_id=<W>-w1 status=BLOCKED`, which frees the staging slot (`flow.py stop` refuses the wave ticket, which has no `flow` rows).
+- **Writer**:
+  - `delegate_task(mode="async", isolation="shared", role="implementation", target={providerInstanceId, model, options}, task=<the brief path that flow.py start or fix printed>)`.
+  - Because `delegate_task` accepts no `cwd`, the flow brief states the slot's absolute path, branch, base commit and `.refinery/worker-envelope.md`.
+  - A writer's `READY` commit goes to `flow.py submit` and a `BLOCKED` writer to `flow.py stop`.
 - **Reviewer**:
   - Fresh `delegate_task(mode="async", isolation="shared", role="review", target={cross-family}, task=<the brief path that flow.py review printed + .refinery/review-checklist.md>)`.
   - Every re-review after `REWORK` is a brand-new `delegate_task` (never `t3_thread_send`).
