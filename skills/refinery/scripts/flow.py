@@ -251,7 +251,7 @@ def writer_completion(sdir, change, s, c):
     """True when c keeps the stored change, goal, scope, invariants and start's criteria while BUILDING."""
     if s['state'] != 'BUILDING' or not (s['first'] and s['first'].get('task_id')):
         return False
-    sp = stored(sdir, 'start_criteria', s['first']['task_id'])
+    sp = stored(sdir, 'start_contract', s['first']['task_id'])
     if not os.path.isfile(sp):
         return False
     old = load_contract(sdir, change, s)[1]
@@ -259,7 +259,7 @@ def writer_completion(sdir, change, s, c):
             old['change'], old['goal'], old['scope'], old.get('invariants', [])):
         return False
     by_id = {k['id']: k for k in c['criteria']}
-    return all(by_id.get(k['id']) == k for k in read_json(sp, None)[1])
+    return all(by_id.get(k['id']) == k for k in read_json(sp, None)[1]['criteria'])
 
 
 def writer_brief(primary, cpath, change, task, spath, lease, extra, gate_at_submit=True, add_criteria=False):
@@ -356,7 +356,7 @@ def writer_round(a, primary, sdir, verb):
         if lease.get('status') != 'IN_PROGRESS' or lease.get('ticket_id') != a.change or lease.get('task_id'):
             fail(f'refused: slot {a.slot} is not reserved for {a.change} by prepare')
         if verb == 'start':
-            write_json(stored(sdir, 'start_criteria', task), c['criteria'])
+            write_bytes(stored(sdir, 'start_contract', task), read_json(cpath, None)[0])
         brief = None if a.self else write_brief(
             sdir, task,
             writer_brief(primary, cpath, a.change, task, spath, lease, extra,
@@ -415,6 +415,7 @@ def cmd_submit(a, primary, sdir):
     with locked(sdir):
         s = expect(iter_ledger_unlocked(sdir), a.change, ('BUILDING', 'FIXING'))
         c = load_contract(sdir, a.change, s)[1]
+    plan_sha = (s['plan'] or {}).get('contract_sha256')
     cfg = trusted_cfg(primary, sdir)
     gate_at_submit = gate_at_submit_enabled(cfg)
     task, slot, base, sha = s['writer']['task_id'], s['writer']['slot'], s['first']['base_sha'], a.sha.strip().lower()
@@ -441,8 +442,12 @@ def cmd_submit(a, primary, sdir):
 
         def record(rows, tid, base_sha, wsha):
             # Inside the receipt checks' hold of the state lock: the change must still wait for this writer task.
-            if expect(rows, a.change, ('BUILDING', 'FIXING'))['writer']['task_id'] != task:
+            cur = expect(rows, a.change, ('BUILDING', 'FIXING'))
+            if cur['writer']['task_id'] != task:
                 fail(f'refused: {a.change} no longer waits for {task}')
+            now_sha = (cur['plan'] or {}).get('contract_sha256')
+            if now_sha != plan_sha and not (isinstance(now_sha, str) and consented(rows, now_sha.strip().lower())):
+                fail(f'refused: the contract of {a.change} changed while submit ran; run flow.py submit again')
             append_event_unlocked(sdir, 'RECEIPT', [('ticket', tid), ('task_id', task), ('status', 'READY'), ('worker_sha', wsha),
                                                     ('base_sha', base_sha), ('flow', 'submit'), *extra])
             return 0

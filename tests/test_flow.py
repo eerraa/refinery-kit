@@ -1464,6 +1464,95 @@ class TestFlow(unittest.TestCase):
         self.assertNotEqual(r_stop.returncode, 0)
         self.assertIn('refused: C1.start is STOPPED; allowed: next', r_stop.stderr)
 
+        # (a) A contract whose criterion text holds the JSON escape \ud800: plan and start succeed,
+        #     state is BUILDING, and a writer completion keeping that criterion plans without a decision.
+        c_sur = self.contract_obj(
+            'C_SUR',
+            criteria=[
+                {'id': 'K1', 'by': 'check', 'text': 'Keep surrogate \ud800 exact.'},
+                {'id': 'R1', 'by': 'review', 'text': 'sub(a, b) returns a - b.'},
+            ],
+        )
+        p_sur = self.json_file(None, raw=json.dumps(c_sur, ensure_ascii=True).encode('utf-8'))
+        self.ok(self.flow('plan', p_sur))
+        self.start('C_SUR', slot='w1')
+        self.assertEqual(self.next_fields('C_SUR')['state'], 'BUILDING')
+        c_sur_more = dict(
+            c_sur,
+            criteria=c_sur['criteria'] + [{'id': 'K2', 'by': 'check', 'text': 'Added writer check.'}],
+            tests=['def test_sub', 'def test_sur_extra'],
+        )
+        p_sur_more = self.json_file(None, raw=json.dumps(c_sur_more, ensure_ascii=True).encode('utf-8'))
+        self.ok(self.flow('plan', p_sur_more))
+        self.assertEqual(self.next_fields('C_SUR')['state'], 'BUILDING')
+
+        # (b) A writer completion planned while submit runs makes that submit refuse and leaves BUILDING;
+        #     the next submit then refuses a commit lacking the added test.
+        import argparse
+        import contextlib
+        import io
+        from unittest import mock
+
+        c_race = self.contract_obj('C_RACE', tests=['def test_sub'])
+        self.ok(self.flow('plan', self.json_file(c_race)))
+        self.start('C_RACE', slot='w2')
+        w2 = os.path.realpath(os.path.join(self.repo, '.refinery', 'worktrees', 'w2'))
+        sha_race = self.commit({'test_app.py': TESTS + SUB_TEST + NEG_TEST + '\n    def test_race_base(self):\n        pass\n'}, wt=w2)
+        c_race_new = dict(
+            c_race,
+            criteria=c_race['criteria'] + [{'id': 'K9', 'by': 'check', 'text': 'Race test passes.'}],
+            tests=['def test_sub', 'def test_race_added'],
+        )
+        p_race_new = self.json_file(c_race_new)
+
+        flow_mod = _load('_flow_race_mod', 'flow.py')
+
+        def fake_gate_with_writer_plan(*_a, **_kw):
+            self.ok(self.flow('plan', p_race_new))
+            return {'passed': True, 'result_path': os.path.join(self.sdir, 'gates', 'fake.json'), 'record': {}}
+
+        sub_args = argparse.Namespace(repo=self.repo, primary=None, change='C_RACE', sha=sha_race)
+        err_buf, out_buf = io.StringIO(), io.StringIO()
+        with mock.patch.object(flow_mod, 'execute_gate', side_effect=fake_gate_with_writer_plan):
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                with self.assertRaises(SystemExit) as cm:
+                    flow_mod.cmd_submit(sub_args, self.repo, self.sdir)
+        self.assertEqual(cm.exception.code, 2, out_buf.getvalue() + err_buf.getvalue())
+        self.assertIn('refused: the contract of C_RACE changed while submit ran; run flow.py submit again', err_buf.getvalue())
+        self.assertEqual(self.next_fields('C_RACE')['state'], 'BUILDING')
+        self.assertEqual(self.queue()['slots']['w2']['status'], 'IN_PROGRESS')
+
+        # The next submit checks the new contract and refuses the commit lacking def test_race_added.
+        r_next_sub = self.flow('submit', 'C_RACE', '--sha', sha_race)
+        self.assertEqual(r_next_sub.returncode, 1, r_next_sub.stdout + r_next_sub.stderr)
+        self.assertIn('FAIL tests:', r_next_sub.stdout)
+        self.assertIn('def test_race_added', r_next_sub.stdout)
+        self.assertEqual(self.next_fields('C_RACE')['state'], 'BUILDING')
+
+        # A contract change made with the owner's USER_DECISION while submit runs keeps the base behaviour.
+        sha_race2 = self.commit({'test_app.py': TESTS + SUB_TEST + NEG_TEST + '\n    def test_race_added(self):\n        pass\n'}, wt=w2)
+        c_race_owner = dict(
+            c_race_new,
+            criteria=c_race_new['criteria'] + [{'id': 'K10', 'by': 'check', 'text': 'Owner approved.'}],
+        )
+        p_race_owner = self.json_file(c_race_owner)
+        with open(p_race_owner, 'rb') as f:
+            dig_owner = hashlib.sha256(f.read()).hexdigest()
+        self.ok(run_py(CP_PY, self.sdir, 'event', 'USER_DECISION', f'contract_sha256={dig_owner}',
+                       'decision=APPROVE', 'action=contract-change', 'what=owner approves during submit'))
+
+        def fake_gate_with_owner_plan(*_a, **_kw):
+            self.ok(self.flow('plan', p_race_owner))
+            return {'passed': True, 'result_path': os.path.join(self.sdir, 'gates', 'fake2.json'), 'record': {}}
+
+        sub_args2 = argparse.Namespace(repo=self.repo, primary=None, change='C_RACE', sha=sha_race2)
+        err_buf2, out_buf2 = io.StringIO(), io.StringIO()
+        with mock.patch.object(flow_mod, 'execute_gate', side_effect=fake_gate_with_owner_plan):
+            with contextlib.redirect_stdout(out_buf2), contextlib.redirect_stderr(err_buf2):
+                rc = flow_mod.cmd_submit(sub_args2, self.repo, self.sdir)
+        self.assertEqual(rc, 0, out_buf2.getvalue() + err_buf2.getvalue())
+        self.assertEqual(self.next_fields('C_RACE')['state'], 'SUBMITTED')
+
     def test_briefs_offer_writer_criteria_and_base_defects_as_notes(self):
         invariants = ['app.py imports nothing.']
         self.plan('C1', invariants=invariants)
