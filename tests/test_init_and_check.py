@@ -161,7 +161,6 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
         # check.py --bootstrap passes BEFORE state/ exists; --strict fails before slots.py init
         self.assertEqual(run_py(CHECK_PY, '--repo', repo, '--bootstrap').returncode, 0)
         self.assertNotEqual(run_py(CHECK_PY, '--repo', repo, '--strict').returncode, 0)
-        self.assertEqual(run_py(CHECK_PY, '--repo', repo, '--probe-git-write').returncode, 0)
 
         # Customize profile.md -> --update preserves customized file AND applies updated nested checks.gate_cmd
         prof_path = os.path.join(repo, '.refinery', 'profile.md')
@@ -432,6 +431,142 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
         r_mig2 = run_py(RENDER_PY, '--repo', priv, '--answers', team_mig_path, '--dry-run', '--update')
         self.assertNotEqual(r_mig2.returncode, 0)
         self.assertIn('personal home path', r_mig2.stderr)
+
+    def test_check_ignores_scanner_collisions_init_still_reports(self):
+        repo = os.path.join(self.tmp, 'scan-app')
+        init_repo(repo)
+        ans = {
+            'repo_name': 'scan-app',
+            'mode': 'team',
+            'worktrees_dir': '.refinery/worktrees',
+            'fast_cmd': 'python -m unittest',
+            'gate_cmd': 'python -m unittest -v',
+        }
+        ans_path = os.path.join(self.tmp, 'scan-ans.json')
+        with open(ans_path, 'w', encoding='utf-8') as f:
+            json.dump(ans, f)
+
+        r_dry = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--dry-run')
+        self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+        self.assertNotIn('scanner_excludes_verified', r_dry.stdout)
+        ph = [l.split('=', 1)[1] for l in r_dry.stdout.splitlines() if l.startswith('PLAN_HASH=')][0]
+        r_app = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--apply', '--plan-hash', ph)
+        self.assertEqual(r_app.returncode, 0, r_app.stderr)
+
+        with open(os.path.join(repo, '.refinery', 'config.json'), encoding='utf-8') as f:
+            rendered_cfg = json.load(f)
+        self.assertNotIn('scanner_excludes_verified', rendered_cfg)
+
+        git(repo, 'add', '.refinery')
+        git(repo, 'commit', '-m', 'chore: add refinery')
+        r_init = run_py(SLOTS_PY, '--repo', repo, 'init')
+        self.assertEqual(r_init.returncode, 0, r_init.stdout + r_init.stderr)
+
+        r_boot_clean = run_py(CHECK_PY, '--repo', repo, '--bootstrap', '--json')
+        r_strict_clean = run_py(CHECK_PY, '--repo', repo, '--strict', '--json')
+        self.assertEqual(r_boot_clean.returncode, 0, r_boot_clean.stdout + r_boot_clean.stderr)
+        self.assertEqual(r_strict_clean.returncode, 0, r_strict_clean.stdout + r_strict_clean.stderr)
+        boot_clean = json.loads(r_boot_clean.stdout)
+        strict_clean = json.loads(r_strict_clean.stdout)
+        self.assertTrue(boot_clean['ok'])
+        self.assertTrue(strict_clean['ok'])
+
+        # Add scanners that refinery-init flags (both error and warning severity) without .refinery excludes
+        os.makedirs(os.path.join(repo, 'node_modules'))
+        with open(os.path.join(repo, 'jest.config.js'), 'w', encoding='utf-8') as f:
+            f.write('module.exports = { testEnvironment: "node" };\n')
+        with open(os.path.join(repo, 'tsconfig.json'), 'w', encoding='utf-8') as f:
+            f.write('{"compilerOptions": {}}\n')
+
+        # refinery-init discovery still reports scanner_collisions as in the base
+        r_disc = run_py(DISCOVER_PY, '--repo', repo, '--json')
+        self.assertEqual(r_disc.returncode, 0, r_disc.stderr)
+        disc_tools = {c['tool'] for c in json.loads(r_disc.stdout)['scanner_collisions']}
+        self.assertTrue({'node_modules', 'jest', 'tsconfig'}.issubset(disc_tools))
+
+        # check.py --bootstrap and --strict get the exact same result as without those scanner files
+        r_boot_col = run_py(CHECK_PY, '--repo', repo, '--bootstrap', '--json')
+        r_strict_col = run_py(CHECK_PY, '--repo', repo, '--strict', '--json')
+        self.assertEqual(r_boot_col.returncode, 0, r_boot_col.stdout + r_boot_col.stderr)
+        self.assertEqual(r_strict_col.returncode, 0, r_strict_col.stdout + r_strict_col.stderr)
+        self.assertEqual(json.loads(r_boot_col.stdout), boot_clean)
+        self.assertEqual(json.loads(r_strict_col.stdout), strict_clean)
+
+        # Legacy config.json still carrying scanner_excludes_verified loads and passes check.py --strict
+        legacy = os.path.join(self.tmp, 'legacy-cfg')
+        init_repo(legacy)
+        with open(os.path.join(legacy, 'jest.config.js'), 'w', encoding='utf-8') as f:
+            f.write('module.exports = {};\n')
+        r_ldry = run_py(RENDER_PY, '--repo', legacy, '--answers', ans_path, '--dry-run')
+        self.assertEqual(r_ldry.returncode, 0, r_ldry.stderr)
+        lph = [l.split('=', 1)[1] for l in r_ldry.stdout.splitlines() if l.startswith('PLAN_HASH=')][0]
+        self.assertEqual(run_py(RENDER_PY, '--repo', legacy, '--answers', ans_path, '--apply', '--plan-hash', lph).returncode, 0)
+        lcfg_path = os.path.join(legacy, '.refinery', 'config.json')
+        with open(lcfg_path, encoding='utf-8') as f:
+            lcfg = json.load(f)
+        lcfg['scanner_excludes_verified'] = False
+        with open(lcfg_path, 'w', encoding='utf-8') as f:
+            json.dump(lcfg, f, indent=2)
+        git(legacy, 'add', '.refinery', 'jest.config.js')
+        git(legacy, 'commit', '-m', 'chore: legacy config')
+        self.assertEqual(run_py(SLOTS_PY, '--repo', legacy, 'init').returncode, 0)
+        r_lstrict = run_py(CHECK_PY, '--repo', legacy, '--strict', '--json')
+        self.assertEqual(r_lstrict.returncode, 0, r_lstrict.stdout + r_lstrict.stderr)
+        ldata = json.loads(r_lstrict.stdout)
+        self.assertTrue(ldata['ok'])
+        self.assertEqual(ldata['errors'], [])
+        self.assertEqual(ldata['warnings'], [])
+
+        # Docs no longer mention scanner_excludes_verified and scanner-collisions.md keeps exclusions
+        init_dir = os.path.join(REPO_ROOT, 'skills', 'refinery-init')
+        for rel in ('SKILL.md', os.path.join('references', 'interview-guide.md'), os.path.join('references', 'scanner-collisions.md')):
+            with open(os.path.join(init_dir, rel), encoding='utf-8') as f:
+                self.assertNotIn('scanner_excludes_verified', f.read(), rel)
+        with open(os.path.join(init_dir, 'references', 'scanner-collisions.md'), encoding='utf-8') as f:
+            sc_doc = f.read()
+        for tool in ('Jest', 'Vitest', 'TypeScript', 'Flat ESLint', 'Pytest', 'Docker'):
+            self.assertIn(tool, sc_doc)
+        self.assertIn('.refinery', sc_doc)
+
+    def test_probe_git_write_removed(self):
+        repo = os.path.join(self.tmp, 'probe-gone')
+        init_repo(repo)
+        git_dir = git(repo, 'rev-parse', '--absolute-git-dir')
+        before = sorted(os.listdir(git_dir))
+
+        r_probe = run_py(CHECK_PY, '--repo', repo, '--probe-git-write')
+        self.assertEqual(r_probe.returncode, 2, r_probe.stdout + r_probe.stderr)
+        self.assertIn('unrecognized arguments', r_probe.stderr)
+        self.assertEqual(sorted(os.listdir(git_dir)), before)
+
+        r_dir = run_py(CHECK_PY, '--repo', repo, '--dir', repo)
+        self.assertEqual(r_dir.returncode, 2, r_dir.stdout + r_dir.stderr)
+        self.assertIn('unrecognized arguments', r_dir.stderr)
+
+        r_help = run_py(CHECK_PY, '--help')
+        self.assertEqual(r_help.returncode, 0, r_help.stderr)
+        self.assertNotIn('--probe-git-write', r_help.stdout)
+        self.assertNotIn('--dir', r_help.stdout)
+
+        with open(CHECK_PY, encoding='utf-8') as f:
+            check_src = f.read()
+        self.assertNotIn('probe_git_write', check_src)
+        self.assertNotIn('probe-git-write', check_src)
+        self.assertNotIn('detect_scanner_collisions', check_src)
+        self.assertNotIn('--dir', check_src)
+
+        codex_path = os.path.join(REPO_ROOT, 'skills', 'refinery', 'references', 'adapters', 'codex-cli.md')
+        with open(codex_path, encoding='utf-8') as f:
+            codex_doc = f.read()
+        self.assertNotIn('--probe-git-write', codex_doc)
+        self.assertIn('PREFLIGHT', codex_doc)
+        self.assertIn('git rev-parse --git-dir', codex_doc)
+        self.assertIn('STOP', codex_doc)
+
+        init_dir = os.path.join(REPO_ROOT, 'skills', 'refinery-init')
+        for rel in ('SKILL.md', os.path.join('references', 'interview-guide.md'), os.path.join('references', 'scanner-collisions.md')):
+            with open(os.path.join(init_dir, rel), encoding='utf-8') as f:
+                self.assertNotIn('--probe-git-write', f.read(), rel)
 
 
 if __name__ == '__main__':

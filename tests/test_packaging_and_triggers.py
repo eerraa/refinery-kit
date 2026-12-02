@@ -427,7 +427,7 @@ class TestPackagingAndTriggers(unittest.TestCase):
             't3-code.md': ('orchestrator_capabilities', 'delegate_task', 'task_cancel', 't3_thread_read'),
             'paseo.md': ('create_agent', 'get_agent_status', 'cancel_agent', 'daemon.mcp.injectIntoAgents', 'notifyOnFinish'),
             'claude-code.md': ('subagent_type: "Plan"', 'isolation: "worktree"', 'family_independent=false'),
-            'codex-cli.md': ('spawn_agent', 'fork_turns: "none"', '--probe-git-write', 'family_independent=false'),
+            'codex-cli.md': ('spawn_agent', 'fork_turns: "none"', 'git rev-parse --git-dir', 'family_independent=false'),
             'antigravity.md': ('invoke_subagent', 'Workspace: "inherit"', 'manage_subagents', 'family_independent=false'),
         }
         for fn, terms in expected_adapter_terms.items():
