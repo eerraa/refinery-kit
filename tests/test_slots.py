@@ -720,6 +720,7 @@ class TestSlotsAndPromotion(unittest.TestCase):
 
         gate_root = os.path.join(self.tmp, 'gate_root')
         os.makedirs(gate_root)
+        gate_root = os.path.realpath(gate_root)
 
         outside_a = os.path.join(self.tmp, 'outside_a')
         os.makedirs(outside_a)
@@ -841,6 +842,7 @@ class TestSlotsAndPromotion(unittest.TestCase):
 
         gate_root = os.path.join(self.tmp, 'gate_root_hl')
         os.makedirs(gate_root)
+        gate_root = os.path.realpath(gate_root)
         wt = os.path.join(gate_root, '.g-55555555')
         os.makedirs(wt)
 
