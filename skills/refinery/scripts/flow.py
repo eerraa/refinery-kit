@@ -684,7 +684,11 @@ def git_ok(cwd, *args):
 def merge_all(primary, head, shas):
     """Build the candidate without a working tree, index or ref: for each approved commit in the given order, a merge commit of
     the running head (first parent) and the commit with the tree `git merge-tree --write-tree` gives for them, the commit
-    `git merge --no-ff` would make. Refused on a conflict."""
+    `git merge --no-ff` would make. Refused on a missing merge base with head or on a conflict."""
+    for ch, sha in shas.items():
+        mb = run_git(primary, 'merge-base', head, sha, check=False)
+        if mb.returncode != 0 or not mb.stdout.strip():
+            fail(f'refused: {ch} ({sha[:12]}) has no merge base with target head {head[:12]}; nothing was landed')
     # Dates fixed by the inputs: the same head and approved commits give the same merge SHAs, so a later land of the same
     # list builds the candidate whose stored gate result and owner decisions it can reuse.
     ts = max(int(t) for t in run_git(primary, 'show', '-s', '--format=%ct', head, *shas.values()).stdout.split())

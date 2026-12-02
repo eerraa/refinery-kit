@@ -839,6 +839,60 @@ class TestFlowLand(unittest.TestCase):
         self.assertEqual(r_miss.returncode, 1, r_miss.stdout + r_miss.stderr)
         self.assertIn('FAIL base: base 000000000000 missing', r_miss.stdout)
 
+    def test_land_refuses_unrelated_history_even_via_earlier_merge(self):
+        # Use a trivial gate so an orphan-history commit without app.py can pass submit and gate.
+        cfg_path = os.path.join(self.repo, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+        cfg['checks']['fast_cmd'] = 'python -B -c "print(\'OK\')"'
+        cfg['checks']['gate_cmd'] = 'python -B -c "print(\'OK\')"'
+        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(cfg, f, indent=2)
+        tf.git(self.repo, 'commit', '-am', 'chore: trivial gate for unrelated-history test')
+        head = self.head()
+
+        # Create an unrelated orphan history on branch `imported`.
+        p_blob = subprocess.run(
+            ['git', '-C', self.repo, 'hash-object', '-w', '--stdin'],
+            input=b'imported\n', capture_output=True, check=True,
+        )
+        blob = p_blob.stdout.decode('utf-8').strip()
+        p_tree = subprocess.run(
+            ['git', '-C', self.repo, 'mktree'],
+            input=f'100644 blob {blob}\timp_base.txt\n'.encode('utf-8'), capture_output=True, check=True,
+        )
+        imp_root = tf.git(self.repo, 'commit-tree', p_tree.stdout.decode('utf-8').strip(), '-m', 'chore: unrelated root')
+        tf.git(self.repo, 'branch', 'imported', imp_root)
+        self.assertNotEqual(
+            subprocess.run(['git', '-C', self.repo, 'merge-base', head, imp_root], capture_output=True).returncode, 0
+        )
+
+        # C1 descends from both main and `imported`.
+        self.plan('C1', scope=['imp_base.txt', 'c1.txt'], tests=[])
+        self.ok(self.flow('start', 'C1', '--slot', 'w1', '--base', 'main', '--model', WRITER))
+        tf.git(self.wt('w1'), 'merge', '--allow-unrelated-histories', '--no-ff', 'imported', '-m', 'merge imported')
+        sha1 = self.commit({'c1.txt': 'c1\n'}, wt=self.wt('w1'))
+        self.ok(self.flow('submit', 'C1', '--sha', sha1))
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+        self.ok(self.verdict('C1', sha1, PASS3))
+
+        # C2 descends only from `imported` (no merge base with main).
+        self.plan('C2', scope=['c2.txt'], tests=[])
+        self.ok(self.flow('start', 'C2', '--slot', 'w2', '--base', 'imported', '--model', WRITER))
+        sha2 = self.commit({'c2.txt': 'c2\n'}, wt=self.wt('w2'))
+        self.ok(self.flow('submit', 'C2', '--sha', sha2))
+        self.ok(self.flow('review', 'C2', '--model', REVIEWER))
+        self.ok(self.verdict('C2', sha2, PASS3))
+
+        before, refs = self.snap(), self.refs()
+        r = self.flow('land', 'C1', 'C2')
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('C2', r.stderr)
+        self.assertIn('merge base', r.stderr)
+        self.assertEqual((self.snap(), self.refs(), self.head()), (before, refs, head))
+        self.assertEqual(self.states('C1', 'C2'), ['READY', 'READY'])
+        self.assertFalse(any(row.get('event') == 'PROMOTE' for row in self.rows()))
+
 
 if __name__ == '__main__':
     unittest.main()
