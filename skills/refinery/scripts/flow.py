@@ -208,9 +208,11 @@ def consented(rows, digest):
     return False
 
 
-def trusted_cfg(primary):
-    """Trusted config."""
-    return load_trusted_governance(primary)[0]
+def trusted_cfg(primary, sdir):
+    """Trusted config, with the trusted hooks loaded as prepare and receipt load them."""
+    cfg, _, gov_ref = load_trusted_governance(primary)
+    load_trusted_hooks(primary, cfg, gov_ref, sdir)
+    return cfg
 
 
 def slot_path(primary, cfg, slot):
@@ -300,7 +302,7 @@ def writer_model(a, verb, s, run, run_rows):
 def writer_round(a, primary, sdir, verb):
     """start and fix: reserve the slot as `slots.py prepare --reserve` does, then record the writer DISPATCH and brief."""
     want = 'PLANNED' if verb == 'start' else 'REWORK'
-    cfg = trusted_cfg(primary)
+    cfg = trusted_cfg(primary, sdir)
     gate_at_submit = gate_at_submit_enabled(cfg)
     with locked(sdir):
         rows = iter_ledger_unlocked(sdir)
@@ -382,7 +384,7 @@ def cmd_submit(a, primary, sdir):
     with locked(sdir):
         s = expect(iter_ledger_unlocked(sdir), a.change, ('BUILDING', 'FIXING'))
         c = load_contract(sdir, a.change, s)[1]
-    cfg = trusted_cfg(primary)
+    cfg = trusted_cfg(primary, sdir)
     gate_at_submit = gate_at_submit_enabled(cfg)
     task, slot, base, sha = s['writer']['task_id'], s['writer']['slot'], s['first']['base_sha'], a.sha.strip().lower()
     rargs = argparse.Namespace(repo=a.repo, primary=a.primary, slot=slot, task_id=task, worker_sha=a.sha)
@@ -713,7 +715,7 @@ def gate_kept(primary, sdir, cand):
 
 
 def cmd_land(a, primary, sdir):
-    cfg = trusted_cfg(primary)
+    cfg = trusted_cfg(primary, sdir)
     target = a.target or str(cfg.get('integration_branch') or cfg.get('default_branch') or 'main')
     if len(set(a.changes)) != len(a.changes):
         fail('refused: a change is named more than once')

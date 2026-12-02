@@ -2201,6 +2201,71 @@ class TestSlotsAndPromotion(unittest.TestCase):
             for r in rows2
         ))
 
+    def test_private_mode_still_validates_hooks(self):
+        repo = os.path.join(self.tmp, 'priv-hook-val')
+        os.makedirs(repo)
+        git(repo, 'init', '-b', 'main')
+        git(repo, 'config', 'user.email', 'test@example.com')
+        git(repo, 'config', 'user.name', 'Test User')
+        with open(os.path.join(repo, 'app.py'), 'w', encoding='utf-8') as f:
+            f.write('V = 1\n')
+        git(repo, 'add', '-A')
+        git(repo, 'commit', '-m', 'init')
+
+        hooks_dir = os.path.join(repo, '.refinery', 'hooks')
+        os.makedirs(hooks_dir, exist_ok=True)
+        with open(os.path.join(hooks_dir, 'gate.py'), 'w', encoding='utf-8') as f:
+            f.write('print("GATE_OK")\n')
+        with open(os.path.join(hooks_dir, 'gate.txt'), 'w', encoding='utf-8') as f:
+            f.write('not a valid hook extension\n')
+
+        answers = {
+            'repo_name': 'priv-hook-val',
+            'mode': 'private',
+            'default_branch': 'main',
+            'integration_branch': 'main',
+            'worktrees_dir': '.refinery/worktrees',
+            'worker_slots': ['w1', 'w2'],
+            'fast_cmd': 'python -c "print(1)"',
+            'gate_cmd': '',
+            'gate_script': '.refinery/hooks/gate.py',
+            'gate_success_regex': r'GATE_OK',
+        }
+        ans_path = os.path.join(self.tmp, 'priv-hook-val-ans.json')
+        with open(ans_path, 'w', encoding='utf-8') as f:
+            json.dump(answers, f)
+        r_dry = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--dry-run')
+        self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+        ph = [l.split('=', 1)[1] for l in r_dry.stdout.splitlines() if l.startswith('PLAN_HASH=')][0]
+        self.assertEqual(run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--apply', '--plan-hash', ph).returncode, 0)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'init').returncode, 0)
+
+        cfg_path = os.path.join(repo, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg_obj = json.load(f)
+        cfg_obj['checks']['gate_script'] = '.refinery/hooks/gate.txt'
+        with open(cfg_path, 'w', encoding='utf-8') as f:
+            json.dump(cfg_obj, f, indent=2)
+
+        r_chk = run_py(CHECK_PY, '--repo', repo, '--strict')
+        self.assertNotEqual(r_chk.returncode, 0, r_chk.stdout + r_chk.stderr)
+        self.assertIn('private-mode hooks failed trusted hook validation (see the message above)', r_chk.stdout)
+        self.assertNotIn('host.json', r_chk.stdout + r_chk.stderr)
+
+        r_rcpt = run_py(SLOTS_PY, '--repo', repo, 'receipt', 'w1', '--task-id', 't1', '--worker-sha', '0' * 40)
+        self.assertNotEqual(r_rcpt.returncode, 0, r_rcpt.stdout + r_rcpt.stderr)
+        self.assertIn('extension must be one of', r_rcpt.stderr)
+
+        r_flow = run_py(FLOW_PY, '--repo', repo, 'start', 'C1', '--slot', 'w1', '--base', 'main', '--model', 'gemini-pro')
+        self.assertNotEqual(r_flow.returncode, 0, r_flow.stdout + r_flow.stderr)
+        self.assertIn('extension must be one of', r_flow.stderr)
+
+        cfg_obj['checks']['gate_script'] = '.refinery/hooks/gate.py'
+        with open(cfg_path, 'w', encoding='utf-8') as f:
+            json.dump(cfg_obj, f, indent=2)
+        r_chk_ok = run_py(CHECK_PY, '--repo', repo, '--strict')
+        self.assertEqual(r_chk_ok.returncode, 0, r_chk_ok.stdout + r_chk_ok.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -27,6 +27,7 @@ from _trust import (  # noqa: E402
     configured_slots,
     gate_at_submit_enabled,
     load_trusted_governance,
+    load_trusted_hooks,
     resolve_worktrees_dir,
     state_dir_of,
     validate_protected_branches,
@@ -190,6 +191,12 @@ def run_checks(repo, explicit_primary, bootstrap=False):
                 load_queue_unlocked(sdir)
             except SystemExit:
                 errors.append('QUEUE.json failed enforced Refinery v1 schema validation')
+
+        if gov_ref == 'private-primary' and not errors:
+            try:
+                load_trusted_hooks(primary, cfg, gov_ref, sdir)
+            except SystemExit:
+                errors.append('private-mode hooks failed trusted hook validation (see the message above)')
 
         if os.path.exists(os.path.join(sdir, JOURNAL_FILENAME)):
             errors.append('unresolved .promote.journal.json present; run check.py --reconcile')

@@ -351,13 +351,14 @@ def cmd_release(args):
 def cmd_receipt(args, record=None, tracked_only=False):
     # flow.py: `record` replaces the RECEIPT append inside the same lock hold; `tracked_only` ignores untracked slot files.
     primary = resolve_repo_context(args.repo, args.primary)['primary']
-    cfg, _, _ = load_trusted_governance(primary, allow_uncommitted_team=False)
+    cfg, _, gov_ref = load_trusted_governance(primary, allow_uncommitted_team=False)
     sdir = state_dir_of(primary)
     if os.path.exists(os.path.join(sdir, JOURNAL_FILENAME)):
         fail(f'pending promotion journal found in {sdir}; run check.py --reconcile first')
     slot, slot_names = args.slot, configured_slots(cfg)
     if slot not in slot_names:
         fail(f'slot {slot!r} is not in configured slots {slot_names}')
+    load_trusted_hooks(primary, cfg, gov_ref, sdir)
     spath = os.path.realpath(os.path.join(resolve_worktrees_dir(primary, cfg), slot))
     if not os.path.isdir(spath):
         fail(f'slot worktree {spath} does not exist; run slots.py init first')
