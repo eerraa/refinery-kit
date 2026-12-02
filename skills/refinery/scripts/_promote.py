@@ -64,7 +64,7 @@ def record_promotion_state_unlocked(state_dir, journal):
         append_event_unlocked(state_dir, 'PROMOTE', fields, _internal=True)
 
 
-def _audit_wave_extra_commits(primary, cand_sha, expected_head, ticket_shas, rows, wave_ticket):
+def _audit_wave_extra_commits(primary, cand_sha, expected_head, ticket_shas):
     rev_args = ['rev-list', cand_sha, f'^{expected_head}'] + [f'^{sha}' for sha in ticket_shas.values()]
     extras = [l.strip() for l in run_git(primary, *rev_args).stdout.splitlines() if l.strip()]
     unverified = []
@@ -79,11 +79,8 @@ def _audit_wave_extra_commits(primary, cand_sha, expected_head, ticket_shas, row
                 if mt_tree and mt_tree == run_git(primary, 'rev-parse', f'{c}^{{tree}}').stdout.strip():
                     continue
         unverified.append(c[:12])
-    if not unverified:
-        return
-    _, err = resolve_review(rows, wave_ticket, cand_sha, require_full_independence=True)
-    if err:
-        fail(f"wave commit {cand_sha[:12]} has unverified wave commit(s) {','.join(unverified)} requiring APPROVED REVIEW for {wave_ticket!r}: {err}")
+    if unverified:
+        fail(f"refused promote: wave commit {cand_sha[:12]} has unverified wave commit(s) {','.join(unverified)}; every extra commit must be a merge commit whose tree equals git merge-tree --write-tree of its two parents")
 
 
 def run_promote(args):
@@ -155,7 +152,7 @@ def run_promote(args):
             all_indep = all_indep and bool(chain['family_independent'])
 
         if len(ticket_shas) > 1 or list(ticket_shas.values()) != [cand_sha]:
-            _audit_wave_extra_commits(primary, cand_sha, expected_sha, ticket_shas, rows, args.wave_ticket or 'WAVE')
+            _audit_wave_extra_commits(primary, cand_sha, expected_sha, ticket_shas)
 
         target_wt = find_checked_out_worktree_for_branch(primary, target_branch)
         if target_wt:

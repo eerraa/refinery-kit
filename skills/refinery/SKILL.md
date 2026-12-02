@@ -63,7 +63,7 @@ The first matching row wins; never fall back. Read only the matched adapter.
 
 A finding blocks only when, on default configuration with trusted parts behaving, reviewed commits break a contract criterion or invariant; else a note ([references/review.md](references/review.md)).
 
-When `land` refuses a conflict or a `generated_globs` path, use the hand-driven wave path in [references/escalation.md](references/escalation.md); it also covers stopped changes, runs that fail to start, owner decisions and restarts.
+When `land` refuses a conflict, stop the conflicting change with `flow.py stop` and plan its work again as a new change based on the target's new head; [references/escalation.md](references/escalation.md) covers stopped changes, runs that fail to start, owner decisions and restarts.
 
 ## 5. Close
 Run `flow.py report` and report its totals and each stopped change with its reason.

@@ -8,7 +8,7 @@
   slots.py [--repo PATH] [--primary PATH] receipt SLOT --task-id ID --worker-sha SHA
   slots.py [--repo PATH] [--primary PATH] gate --candidate REF --base REF (--ticket ID | --tickets MAP)
   slots.py [--repo PATH] [--primary PATH] promote --candidate REF --expected-head REF
-           (--ticket ID | --tickets MAP) [--target BRANCH] [--wave-ticket ID]
+           (--ticket ID | --tickets MAP) [--target BRANCH]
            [--allow-governance-change] [--dry-run]
 """
 import argparse
@@ -23,7 +23,6 @@ from _fs import fail, file_lock, now, write_json  # noqa: E402
 from _gate import run_gate  # noqa: E402
 from _git import (  # noqa: E402
     MIN_GIT_VERSION,
-    any_glob_match,
     find_checked_out_worktree_for_branch,
     git_diff_names_no_renames,
     list_worktrees,
@@ -421,8 +420,6 @@ def cmd_receipt(args, record=None, tracked_only=False):
             anc_ok = has_base and base_norm != wsha and run_git(primary, 'merge-base', '--is-ancestor', base_norm, wsha, check=False).returncode == 0
             chk('base', anc_ok, f'base {base_norm[:12]} missing' if not has_base else (f'no new commit (HEAD == {base_norm[:12]})' if base_norm == wsha else f'base {base_norm[:12]} is not an ancestor of {wsha[:12]}'))
             changed = git_diff_names_no_renames(primary, base_norm, wsha) if has_base else []
-            hits = [] if not has_base or slot == str(cfg.get('staging_slot') or 'staging') else any_glob_match(changed, cfg.get('generated_globs'))
-            chk('generated', has_base and not hits, f'base {base_norm[:12]} missing' if not has_base else f'matches generated_globs: {", ".join(hits[:5])}')
         if failed:
             return refuse()
         if record is not None:
@@ -501,7 +498,6 @@ def main(argv=None):
     p_prom.add_argument('--ticket', default=None)
     p_prom.add_argument('--tickets', default=None)
     p_prom.add_argument('--target', default=None)
-    p_prom.add_argument('--wave-ticket', default=None)
     p_prom.add_argument('--allow-governance-change', action='store_true')
     p_prom.add_argument('--dry-run', action='store_true')
     p_prom.set_defaults(func=run_promote)

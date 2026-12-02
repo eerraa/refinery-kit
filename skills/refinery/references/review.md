@@ -24,4 +24,4 @@ A finding blocks only when, on the default configuration of git and the tools, w
 - Degraded hosts (`claude-code`, `codex-cli`, `antigravity`): reviews record `family_independent=false`; the reviewer is a fresh read-only subagent, never the Lead or the writer.
 
 ## 5. Wave commits
-A merge commit whose tree equals `git merge-tree --write-tree` of its two parents needs no review. A wave commit with conflict resolution, edits or regenerated files needs a fresh review of that exact commit ([escalation.md](escalation.md)).
+A merge commit whose tree equals `git merge-tree --write-tree` of its two parents needs no review. `slots.py promote` refuses any other extra commit; when `flow.py land` refuses a conflict, stop the conflicting change with `flow.py stop` and plan its work again as a new change based on the target's new head ([escalation.md](escalation.md)).

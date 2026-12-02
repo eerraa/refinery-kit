@@ -31,7 +31,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import slots  # noqa: E402
 from _fs import fail, file_lock, sha256_bytes, write_json  # noqa: E402
 from _gate import check_gate_receipt, execute_gate, gate_lock  # noqa: E402
-from _git import any_glob_match, git_diff_names_no_renames, glob_match, resolve_repo_context, run_git  # noqa: E402
+from _git import git_diff_names_no_renames, glob_match, resolve_repo_context, run_git  # noqa: E402
 from _proc import build_command_argv, run_managed_process, sanitize_gate_env  # noqa: E402
 from _review import FULL_HARNESSES, POS_DECISIONS, active_run_slice, infer_family, resolve_review, sha_eq, writer_families  # noqa: E402
 from _state import (  # noqa: E402
@@ -262,7 +262,7 @@ def writer_brief(primary, cpath, change, task, spath, lease, extra, gate_at_subm
             *extra,
             'Commit on this branch and leave the slot clean. The Lead then runs flow.py submit, which refuses unless',
             'the commit is the slot HEAD on this branch and descends from the base commit, the slot and the primary',
-            'checkout are clean, no changed path matches generated_globs, every path changed since the change started',
+            'checkout are clean, every path changed since the change started',
             *check_lines,
             'Return exactly four lines:',
             'status: READY or BLOCKED',
@@ -681,16 +681,10 @@ def git_ok(cwd, *args):
     return run_git(cwd, *args, check=False).returncode == 0
 
 
-def merge_all(primary, cfg, head, shas):
+def merge_all(primary, head, shas):
     """Build the candidate without a working tree, index or ref: for each approved commit in the given order, a merge commit of
     the running head (first parent) and the commit with the tree `git merge-tree --write-tree` gives for them, the commit
-    `git merge --no-ff` would make. Refused on a conflict or on a path an integration writer must regenerate."""
-    for ch, sha in shas.items():
-        mb = run_git(primary, 'merge-base', head, sha).stdout.strip()
-        hits = any_glob_match(git_diff_names_no_renames(primary, mb, sha) + git_diff_names_no_renames(primary, mb, head),
-                              cfg.get('generated_globs'))
-        if hits:
-            fail(f"refused: an integration writer is needed: merging {ch} meets generated path(s) {', '.join(sorted(set(hits))[:5])}")
+    `git merge --no-ff` would make. Refused on a conflict."""
     # Dates fixed by the inputs: the same head and approved commits give the same merge SHAs, so a later land of the same
     # list builds the candidate whose stored gate result and owner decisions it can reuse.
     ts = max(int(t) for t in run_git(primary, 'show', '-s', '--format=%ct', head, *shas.values()).stdout.split())
@@ -737,11 +731,11 @@ def cmd_land(a, primary, sdir):
 
     def pargs(dry):
         return argparse.Namespace(repo=a.repo, primary=a.primary, candidate=cand, expected_head=head, ticket=None, tickets=tickets,
-                                  target=a.target, wave_ticket=None, allow_governance_change=a.allow_governance_change, dry_run=dry)
+                                  target=a.target, allow_governance_change=a.allow_governance_change, dry_run=dry)
     if not all(landed(ch, sha) for ch, sha in shas.items()):
         cand = next(iter(shas.values()))
         if len(shas) > 1 or not git_ok(primary, 'merge-base', '--is-ancestor', head, cand):
-            cand = merge_all(primary, cfg, head, shas)
+            cand = merge_all(primary, head, shas)
         try:
             if not gate_kept(primary, sdir, cand):
                 slots.run_gate(argparse.Namespace(repo=a.repo, primary=a.primary, candidate=cand, base=head, ticket=None, tickets=tickets))

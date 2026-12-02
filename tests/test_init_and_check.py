@@ -346,7 +346,7 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
             ans,
             fast_cmd='npm --prefix packages/users/web run test',
             gate_cmd='npm --prefix packages/users/web run build',
-            generated_globs=['**/home/*.ts', '*/home/*.ts'],
+            gate_definition_globs=['**/home/*.ts', '*/home/*.ts'],
             extra_never='Keep REST docs /api/users/list, https://api.github.com/users/octocat, and data:/users/app accurate.',
         )
         ok_users_path = os.path.join(self.tmp, 'ok-users-ans.json')
