@@ -33,7 +33,7 @@ from _fs import fail, file_lock, sha256_bytes, write_json  # noqa: E402
 from _gate import gate_lock  # noqa: E402
 from _git import any_glob_match, git_diff_names_no_renames, glob_match, resolve_repo_context, run_git  # noqa: E402
 from _proc import build_command_argv, run_managed_process, sanitize_gate_env  # noqa: E402
-from _review import FULL_HARNESSES, POS_DECISIONS, active_run_slice, infer_family, resolve_review, role_kind, sha_eq  # noqa: E402
+from _review import FULL_HARNESSES, POS_DECISIONS, active_run_slice, infer_family, resolve_review, sha_eq, writer_families  # noqa: E402
 from _state import (  # noqa: E402
     append_event_unlocked,
     iter_ledger_unlocked,
@@ -445,8 +445,7 @@ def cmd_review(a, primary, sdir):
         cpath, c = load_contract(sdir, a.change, s)
         task = new_task(rows, a.task_id or f"{a.change}-r{s['reviews'] + 1}")
         fam = infer_family(a.model)
-        writers = {infer_family(r.get('model')) for r in rows if r.get('event') == 'DISPATCH' and r.get('ticket') == a.change
-                   and role_kind(r.get('role')) == 'writer' and not r.get('read_only')}
+        writers = writer_families(rows, a.change)
         full = ((active_run_slice(rows)[0] or {}).get('harness') or '').strip() in FULL_HARNESSES
         if full and (fam == 'unknown' or fam in writers):
             fail(f"refused: on a Full host the reviewer's family ({fam}) must be known and differ from every writer's "

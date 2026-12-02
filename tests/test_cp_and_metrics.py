@@ -1394,6 +1394,120 @@ class TestReviewRecordIntegrity(unittest.TestCase):
                 self.assertIsNone(err, f'other event object should not be refused on {path_name}: {err}')
                 self.assertTrue(info['family_independent'])
 
+    def test_writer_families_shared_rule_across_rounds(self):
+        sha_x = '1' * 40
+        sha_y = '2' * 40
+        # Round 1: DISPATCH(openai) + RECEIPT(executed model=mistral) + unpaired DISPATCH(deepseek) + evidence(claude)
+        # Other ticket U reuses task_id=w1 with xai (must not leak into T).
+        # Round 2: DISPATCH(google) + RECEIPT(worker_sha=sha_y).
+        rows = [
+            {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'qwen2.5'},
+            {'event': 'DISPATCH', 'ticket': 'T', 'task_id': 'w1', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
+            {'event': 'DISPATCH', 'ticket': 'U', 'task_id': 'w1', 'role': 'implementation', 'model': 'grok-3', 'slot': 'w2'},
+            {'event': 'RECEIPT', 'ticket': 'U', 'task_id': 'w1', 'status': 'READY', 'model': 'llama-3', 'worker_sha': sha_x},
+            {'event': 'RECEIPT', 'ticket': 'T', 'task_id': 'w1', 'status': 'READY', 'model': 'mistral-large', 'worker_sha': sha_x},
+            {'event': 'DISPATCH', 'ticket': 'T', 'task_id': 'w-abort', 'role': 'implementation', 'model': 'deepseek-r1', 'slot': 'w1'},
+            {'event': 'DISPATCH', 'ticket': 'T', 'task_id': 'ev1', 'role': 'evidence', 'model': 'claude-opus', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': 'T', 'task_id': 'ev1', 'status': 'READY', 'model': 'claude-sonnet', 'worker_sha': sha_x},
+            {'event': 'DISPATCH', 'ticket': 'T', 'task_id': 'w2', 'role': 'implementation', 'model': 'gemini-pro', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': 'T', 'task_id': 'w2', 'status': 'READY', 'worker_sha': sha_y},
+        ]
+        self.assertEqual(self.review.writer_families(rows, 'T'), {'openai', 'mistral', 'deepseek', 'google'})
+
+        # Every prior-round writer family (openai, mistral, deepseek) and current-round family (google) is refused.
+        for model in ('openai/gpt-mini', 'devstral-small', 'deepseek-v3', 'gemini-flash'):
+            with self.subTest(refused_reviewer=model):
+                r_rows = rows + [
+                    {'event': 'DISPATCH', 'ticket': 'T', 'task_id': 'r1', 'role': 'review', 'model': model, 'slot': 'w1-readonly', 'review_sha': sha_y},
+                    {'event': 'RECEIPT', 'ticket': 'T', 'task_id': 'r1', 'status': 'APPROVED'},
+                ]
+                rev = {'event': 'REVIEW', 'ticket': 'T', 'task_id': 'r1', 'candidate_sha': sha_y, 'verdict': 'APPROVED'}
+                info_a, err_a = self.review.resolve_review(r_rows, 'T', sha_y, pending_review=rev)
+                self.assertIsNone(info_a)
+                self.assertIn('family_independent=true', err_a)
+                info_p, err_p = self.review.resolve_review(r_rows + [dict(rev, family_independent=True)], 'T', sha_y)
+                self.assertIsNone(info_p)
+                self.assertIn('forged family_independent=true', err_p)
+
+        # Evidence-only family (claude) and other-ticket families (xai, meta) are allowed;
+        # a later writer DISPATCH recorded AFTER the stored REVIEW does not invalidate it.
+        for model in ('claude-opus', 'grok-3', 'llama-3'):
+            with self.subTest(allowed_reviewer=model):
+                r_rows = rows + [
+                    {'event': 'DISPATCH', 'ticket': 'T', 'task_id': 'r-ok', 'role': 'review', 'model': model, 'slot': 'w1-readonly', 'review_sha': sha_y},
+                    {'event': 'RECEIPT', 'ticket': 'T', 'task_id': 'r-ok', 'status': 'APPROVED'},
+                ]
+                rev = {'event': 'REVIEW', 'ticket': 'T', 'task_id': 'r-ok', 'candidate_sha': sha_y, 'verdict': 'APPROVED'}
+                info_a, err_a = self.review.resolve_review(r_rows, 'T', sha_y, pending_review=rev)
+                self.assertIsNone(err_a)
+                self.assertTrue(info_a['family_independent'])
+                self.assertEqual(info_a['author_families'], ['deepseek', 'google', 'mistral', 'openai'])
+                after_rows = r_rows + [
+                    rev,
+                    {'event': 'DISPATCH', 'ticket': 'T', 'task_id': 'w-later', 'role': 'implementation', 'model': model, 'slot': 'w1'},
+                ]
+                info_p, err_p = self.review.resolve_review(after_rows, 'T', sha_y)
+                self.assertIsNone(err_p)
+                self.assertTrue(info_p['family_independent'])
+
+        # Degraded-chain rule unchanged: round 1 on Degraded host does not poison round 2 on Full host,
+        # while round 1's writer family (openai) is still refused on round 2.
+        deg_then_full = [
+            {'event': 'RUN_START', 'harness': 'claude-code', 'lead_model': 'claude-opus'},
+            {'event': 'DISPATCH', 'ticket': 'TD', 'task_id': 'w1', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': 'TD', 'task_id': 'w1', 'status': 'READY', 'worker_sha': sha_x},
+            {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'qwen2.5'},
+            {'event': 'DISPATCH', 'ticket': 'TD', 'task_id': 'w2', 'role': 'implementation', 'model': 'gemini-pro', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': 'TD', 'task_id': 'w2', 'status': 'READY', 'worker_sha': sha_y},
+            {'event': 'DISPATCH', 'ticket': 'TD', 'task_id': 'r-oai', 'role': 'review', 'model': 'openai/gpt-pro', 'slot': 'w1-readonly', 'review_sha': sha_y},
+            {'event': 'RECEIPT', 'ticket': 'TD', 'task_id': 'r-oai', 'status': 'APPROVED'},
+        ]
+        info_df_bad, err_df_bad = self.review.resolve_review(
+            deg_then_full, 'TD', sha_y,
+            pending_review={'event': 'REVIEW', 'ticket': 'TD', 'task_id': 'r-oai', 'candidate_sha': sha_y, 'verdict': 'APPROVED'},
+        )
+        self.assertIsNone(info_df_bad)
+        self.assertIn('family_independent=true', err_df_bad)
+
+        deg_then_full_ok = deg_then_full[:-2] + [
+            {'event': 'DISPATCH', 'ticket': 'TD', 'task_id': 'r-cl', 'role': 'review', 'model': 'claude-opus', 'slot': 'w1-readonly', 'review_sha': sha_y},
+            {'event': 'RECEIPT', 'ticket': 'TD', 'task_id': 'r-cl', 'status': 'APPROVED'},
+        ]
+        info_df_ok, err_df_ok = self.review.resolve_review(
+            deg_then_full_ok, 'TD', sha_y,
+            pending_review={'event': 'REVIEW', 'ticket': 'TD', 'task_id': 'r-cl', 'candidate_sha': sha_y, 'verdict': 'APPROVED'},
+        )
+        self.assertIsNone(err_df_ok)
+        self.assertTrue(info_df_ok['family_independent'])
+
+        # Missing model on an earlier round writer DISPATCH adds 'unknown' unless a paired RECEIPT supplies a model.
+        blank_unpaired = [
+            {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'claude-opus'},
+            {'event': 'DISPATCH', 'ticket': 'TB', 'task_id': 'w1', 'role': 'implementation', 'model': '   ', 'slot': 'w1'},
+            {'event': 'DISPATCH', 'ticket': 'TB', 'task_id': 'w2', 'role': 'implementation', 'model': 'gemini-pro', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': 'TB', 'task_id': 'w2', 'status': 'READY', 'worker_sha': sha_y},
+            {'event': 'DISPATCH', 'ticket': 'TB', 'task_id': 'r1', 'role': 'review', 'model': 'claude-opus', 'slot': 'w1-readonly', 'review_sha': sha_y},
+            {'event': 'RECEIPT', 'ticket': 'TB', 'task_id': 'r1', 'status': 'APPROVED'},
+        ]
+        self.assertEqual(self.review.writer_families(blank_unpaired, 'TB'), {'google', 'unknown'})
+        info_bu, err_bu = self.review.resolve_review(
+            blank_unpaired, 'TB', sha_y,
+            pending_review={'event': 'REVIEW', 'ticket': 'TB', 'task_id': 'r1', 'candidate_sha': sha_y, 'verdict': 'APPROVED'},
+        )
+        self.assertIsNone(info_bu)
+        self.assertIn('unknown', err_bu)
+
+        blank_with_rcpt_model = blank_unpaired[:2] + [
+            {'event': 'RECEIPT', 'ticket': 'TB', 'task_id': 'w1', 'status': 'READY', 'model': 'openai/gpt-pro', 'worker_sha': sha_x},
+        ] + blank_unpaired[2:]
+        self.assertEqual(self.review.writer_families(blank_with_rcpt_model, 'TB'), {'google', 'openai'})
+        info_br, err_br = self.review.resolve_review(
+            blank_with_rcpt_model, 'TB', sha_y,
+            pending_review={'event': 'REVIEW', 'ticket': 'TB', 'task_id': 'r1', 'candidate_sha': sha_y, 'verdict': 'APPROVED'},
+        )
+        self.assertIsNone(err_br)
+        self.assertTrue(info_br['family_independent'])
+
 
 class TestReworkBudget(unittest.TestCase):
     def setUp(self):

@@ -71,7 +71,12 @@ def find_malformed_field(rec):
 
 def _model_field(row):
     """Return inferred model family for row['model'], or None when absent or blank."""
-    s = (row.get('model') or '').strip()
+    val = row.get('model')
+    if val is None:
+        return None
+    if not isinstance(val, str):
+        return 'unknown'
+    s = val.strip()
     return infer_family(s) if s else None
 
 
@@ -136,6 +141,44 @@ def _safe_repr(val):
 def _json_id_eq(a, b):
     """Return True when both identifiers are present and equal (absent equals nothing)."""
     return a is not None and b is not None and a == b
+
+
+def writer_families(rows, ticket):
+    """Return the set of model families from every writer DISPATCH of ticket and every RECEIPT paired with one."""
+    if not isinstance(ticket, str) or not ticket.strip():
+        return set()
+    fams = set()
+    latest_disp = {}
+    disps = []
+    for r in rows:
+        if not isinstance(r, dict) or not _json_id_eq(r.get('ticket'), ticket):
+            continue
+        ev = r.get('event')
+        if ev == 'DISPATCH':
+            is_writer = role_kind(r.get('role')) not in NON_AUTHOR_ROLES
+            tid = r.get('task_id')
+            if is_writer:
+                fam = _model_field(r)
+                idx = len(disps)
+                disps.append(fam is not None)
+                if fam is not None:
+                    fams.add(fam)
+                if isinstance(tid, str):
+                    latest_disp[tid] = (True, idx)
+            elif isinstance(tid, str):
+                latest_disp[tid] = (False, None)
+        elif ev == 'RECEIPT':
+            tid = r.get('task_id')
+            if isinstance(tid, str) and tid in latest_disp:
+                is_writer, idx = latest_disp[tid]
+                if is_writer:
+                    fam = _model_field(r)
+                    if fam is not None:
+                        fams.add(fam)
+                        disps[idx] = True
+    if any(not has_model for has_model in disps):
+        fams.add('unknown')
+    return fams
 
 
 def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, require_full_independence=True):
@@ -251,20 +294,17 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
     if not writer_pairs:
         return None, f'no matching same-ticket writer DISPATCH+RECEIPT for ticket {ticket!r} at {cand_norm[:12]}'
 
-    writer_fams = set()
     chain_runs = [review_rs]
     for di, w_disp, ri, w_rcpt in writer_pairs:
         dm_fam = _model_field(w_disp)
         rm_fam = _model_field(w_rcpt)
         if dm_fam is None and rm_fam is None:
             return None, f'writer DISPATCH {w_disp.get("task_id")!r} missing model'
-        if dm_fam is not None:
-            writer_fams.add(dm_fam)
-        if rm_fam is not None:
-            writer_fams.add(rm_fam)
         chain_runs.append(gov_run[di])
         chain_runs.append(gov_run[ri])
 
+    full_prefix_rows = row_list[:prefix_len]
+    writer_fams = writer_families(full_prefix_rows, ticket)
     writer_disp, writer_rcpt = writer_pairs[0][1], writer_pairs[0][3]
     earliest_dm_fam = _model_field(writer_disp)
     earliest_rm_fam = _model_field(writer_rcpt)
@@ -272,7 +312,6 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
     author_families = sorted(writer_fams)
     writer_known = bool(writer_fams) and 'unknown' not in writer_fams
 
-    full_prefix_rows = row_list[:prefix_len]
     raw_rtid = rev.get('task_id')
     if not raw_rtid or not raw_rtid.strip():
         return None, 'REVIEW requires non-empty string task_id pointing to a read-only review DISPATCH'
