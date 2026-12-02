@@ -18,6 +18,7 @@ REF_SCRIPTS = os.path.join(REPO_ROOT, 'skills', 'refinery', 'scripts')
 INIT_SCRIPTS = os.path.join(REPO_ROOT, 'skills', 'refinery-init', 'scripts')
 CP_PY = os.path.join(REF_SCRIPTS, 'cp.py')
 SLOTS_PY = os.path.join(REF_SCRIPTS, 'slots.py')
+CHECK_PY = os.path.join(REF_SCRIPTS, 'check.py')
 FLOW_PY = os.path.join(REF_SCRIPTS, 'flow.py')
 RENDER_PY = os.path.join(INIT_SCRIPTS, 'render.py')
 
@@ -389,6 +390,14 @@ class TestFlow(unittest.TestCase):
     # A3
 
     def test_submit_refuses_scope_tests_and_failed_checks(self):
+        cfg_path = os.path.join(self.repo, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+        cfg['checks']['gate_at_submit'] = False
+        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(cfg, f, indent=2)
+        git(self.repo, 'commit', '-am', 'chore: test fast_cmd at submit')
+        self.base = git(self.repo, 'rev-parse', 'HEAD')
         self.plan()
         self.start()
         log = os.path.join(self.sdir, 'logs', 'C1-w1.log')
@@ -458,6 +467,14 @@ class TestFlow(unittest.TestCase):
         self.assertEqual(self.next_fields('C1')['state'], 'BUILDING')
 
     def test_submit_records_ready_receipt(self):
+        cfg_path = os.path.join(self.repo, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+        cfg['checks']['gate_at_submit'] = False
+        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(cfg, f, indent=2)
+        git(self.repo, 'commit', '-am', 'chore: test fast_cmd receipt at submit')
+        self.base = git(self.repo, 'rev-parse', 'HEAD')
         self.plan(tests=['def test_sub', 'def test_env'])
         self.start()
         first = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST})
@@ -1004,6 +1021,200 @@ class TestFlow(unittest.TestCase):
             self.assertEqual(self.snap(), before, args[0])
         fields = self.next_fields('C1')
         self.assertEqual((fields['state'], fields['next']), ('READY', 'land'))
+
+    # G1
+
+    def test_submit_runs_gate_and_refuses_failure(self):
+        # Make fast_cmd write a marker and exit 99 so any call to fast_cmd is caught immediately.
+        fast_marker = os.path.join(self.tmp, 'fast_ran.txt')
+        cfg_path = os.path.join(self.repo, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+        cfg['checks']['fast_cmd'] = (
+            f'python -c "import pathlib, sys; pathlib.Path({fast_marker!r}).write_text(\'ran\'); sys.exit(99)"'
+        )
+        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(cfg, f, indent=2)
+        git(self.repo, 'commit', '-am', 'chore: trap fast_cmd')
+        self.base = git(self.repo, 'rev-parse', 'HEAD')
+
+        self.plan()
+        _, brief, _ = self.start().stdout.splitlines()
+        brief_text = self.read(brief)
+        self.assertIn('gate', brief_text)
+        self.assertNotIn('checks.fast_cmd', brief_text)
+
+        gates_dir = os.path.join(self.sdir, 'gates')
+
+        def refused(sha, *needles):
+            before = self.snap()
+            r = self.flow('submit', 'C1', '--sha', sha)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            for needle in needles:
+                self.assertIn(needle, r.stdout, r.stdout + r.stderr)
+            self.assertEqual(self.snap(), before)
+            self.assertFalse(os.path.exists(fast_marker), 'fast_cmd must not run when gate_at_submit is not false')
+            return r
+
+        # 1) Scope/tests failure happens before gate runs: no gate receipt created.
+        sha_bad_scope = self.commit({'app.py': APP_SUB, 'other.py': 'X = 1\n'})
+        r = refused(sha_bad_scope, 'FAIL scope:', 'FAIL tests:')
+        self.assertNotIn('FAIL gate:', r.stdout)
+        self.assertFalse(os.path.exists(gates_dir))
+
+        # 2) Failing gate_cmd (with >20 lines of output): fails with reason + output tail, no RECEIPT, lease kept.
+        git(self.w1, 'reset', '--hard', self.base)
+        noisy = 'print("\\n".join("noise %d" % n for n in range(30)))\n'
+        sha_fail = self.commit({'app.py': APP + '\n\ndef sub(a, b):\n    return a + b\n', 'test_app.py': noisy + TESTS + SUB_TEST})
+        r = refused(sha_fail, 'FAIL gate:', 'exit_code=1', 'FAILED (failures=1)')
+        self.assertIn('gate: ', r.stdout)
+        gate_files = [fn for fn in os.listdir(gates_dir) if fn.endswith('.json')]
+        self.assertEqual(len(gate_files), 1)
+        with open(os.path.join(gates_dir, gate_files[0]), encoding='utf-8') as f:
+            fail_rec = json.load(f)
+        self.assertEqual(fail_rec['exit_code'], 1)
+        tail = fail_rec['output_tail']
+        self.assertEqual(len(tail), 20)
+        self.assertEqual(r.stdout.split(f"gate: {os.path.join(gates_dir, gate_files[0])}\n", 1)[1].splitlines(), tail)
+        self.assertNotIn('RECEIPT', [row['event'] for row in self.rows()])
+        lease = self.queue()['slots']['w1']
+        self.assertEqual((lease['status'], lease['task_id']), ('IN_PROGRESS', 'C1-w1'))
+        self.assertEqual(self.next_fields('C1')['state'], 'BUILDING')
+
+        # 3) gate_cmd exits 0 but modifies a tracked file -> refused, writer slot stays clean.
+        git(self.w1, 'reset', '--hard', self.base)
+        touch = '\n    def test_touch(self):\n        with open("app.py", "a", encoding="utf-8") as f:\n            f.write("# touched\\n")\n'
+        sha_dirty = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST + touch})
+        refused(sha_dirty, 'FAIL gate:', 'worktree tracked files modified during gate')
+        self.assertEqual(git(self.w1, 'status', '--porcelain'), '')
+
+        # 4) gate_success_regex mismatch -> refused with regex reason.
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+        orig_regex = cfg['checks']['gate_success_regex']
+        cfg['checks']['gate_success_regex'] = 'IMPOSSIBLE_MARKER_XYZ'
+        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(cfg, f, indent=2)
+        git(self.repo, 'commit', '-am', 'chore: strict regex')
+        git(self.w1, 'reset', '--hard', self.base)
+        sha_ok = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST})
+        refused(sha_ok, 'FAIL gate:', 'gate_success_regex')
+
+        # 5) gate timeout -> refused with timed_out.
+        cfg['checks']['gate_success_regex'] = orig_regex
+        cfg['checks']['gate_timeout_seconds'] = 2
+        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(cfg, f, indent=2)
+        git(self.repo, 'commit', '-am', 'chore: short gate timeout')
+        git(self.w1, 'reset', '--hard', self.base)
+        slow = '\n    def test_slow(self):\n        import time\n        time.sleep(60)\n'
+        sha_slow = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST + slow})
+        refused(sha_slow, 'FAIL gate:', 'timed_out')
+
+        # 6) Passing gate with explicit gate_at_submit: true runs in a fresh isolated checkout (not self.w1),
+        #    strips secrets, skips fast_cmd, stores passing receipt in <state>/gates/, records READY receipt, releases lease.
+        cfg['checks']['gate_timeout_seconds'] = 60
+        cfg['checks']['gate_at_submit'] = True
+        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(cfg, f, indent=2)
+        git(self.repo, 'commit', '-am', 'chore: explicit gate_at_submit true')
+        git(self.w1, 'reset', '--hard', self.base)
+        probe = os.path.join(self.tmp, 'gate_probe.json')
+        env_test = (
+            '\n    def test_env(self):\n'
+            '        import json, os\n'
+            '        keys = ("OPENAI_API_KEY", "REFINERY_WORKTREE", "REFINERY_CANDIDATE_SHA", "REFINERY_BASE_SHA")\n'
+            '        with open(os.environ["FLOW_PROBE"], "w", encoding="utf-8") as f:\n'
+            '            json.dump(dict({k: os.environ.get(k) for k in keys}, cwd=os.getcwd()), f)\n'
+        )
+        sha_pass = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST + env_test})
+        env = dict(os.environ, FLOW_PROBE=probe, OPENAI_API_KEY='sk-do-not-leak')
+        r = self.ok(self.flow('submit', 'C1', '--sha', sha_pass, env=env))
+        self.assertIn(f'C1 SUBMITTED {sha_pass}', r.stdout)
+        self.assertFalse(os.path.exists(fast_marker))
+        self.assertFalse(os.path.exists(os.path.join(self.sdir, 'logs', 'C1-w1.log')))
+        with open(probe, encoding='utf-8') as f:
+            seen = json.load(f)
+        self.assertIsNone(seen['OPENAI_API_KEY'])
+        self.assertNotEqual(os.path.normcase(os.path.realpath(seen['cwd'])), os.path.normcase(self.w1))
+        self.assertEqual(os.path.normcase(os.path.realpath(seen['REFINERY_WORKTREE'])), os.path.normcase(os.path.realpath(seen['cwd'])))
+        self.assertEqual(seen['REFINERY_CANDIDATE_SHA'], sha_pass)
+        self.assertEqual(self.queue()['slots']['w1']['status'], 'IDLE')
+        self.assertEqual(self.next_fields('C1')['state'], 'SUBMITTED')
+        rcpt = self.rows()[-1]
+        self.assertEqual((rcpt['event'], rcpt['status'], rcpt['worker_sha'], rcpt['flow']), ('RECEIPT', 'READY', sha_pass, 'submit'))
+        self.assertTrue(os.path.isfile(rcpt.get('gate', '')))
+        with open(rcpt['gate'], encoding='utf-8') as f:
+            pass_rec = json.load(f)
+        self.assertEqual(pass_rec['exit_code'], 0)
+        self.assertEqual(pass_rec['tree_sha'], git(self.repo, 'rev-parse', f'{sha_pass}^{{tree}}'))
+
+    # G4
+
+    def test_gate_at_submit_false_runs_fast_cmd(self):
+        fast_marker = os.path.join(self.tmp, 'fast_ran.txt')
+        gate_marker = os.path.join(self.tmp, 'gate_ran.txt')
+        cfg_path = os.path.join(self.repo, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+
+        # 1) Non-boolean values of checks.gate_at_submit are refused by check.py --strict and by submit.
+        self.plan('C1')
+        self.start('C1')
+        sha1 = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST})
+        for bad_val in ('false', 'true', 0, 1, None, [], {}):
+            bad_cfg = json.loads(json.dumps(cfg))
+            bad_cfg['checks']['gate_at_submit'] = bad_val
+            with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+                json.dump(bad_cfg, f, indent=2)
+            git(self.repo, 'commit', '-am', f'chore: bad gate_at_submit {bad_val!r}')
+            r_chk = run_py(CHECK_PY, '--repo', self.repo, '--strict')
+            self.assertNotEqual(r_chk.returncode, 0, f'check.py --strict must refuse {bad_val!r}')
+            self.assertIn('checks.gate_at_submit', r_chk.stdout + r_chk.stderr, repr(bad_val))
+            before = self.snap()
+            r_sub = self.flow('submit', 'C1', '--sha', sha1)
+            self.assertNotEqual(r_sub.returncode, 0, f'submit must refuse {bad_val!r}')
+            self.assertIn('checks.gate_at_submit', r_sub.stdout + r_sub.stderr, repr(bad_val))
+            self.assertEqual(self.snap(), before, repr(bad_val))
+
+        # 2) Valid checks.gate_at_submit: false passes check.py --strict, runs fast_cmd at submit (no gate), and runs gate at land.
+        cfg['checks']['gate_at_submit'] = False
+        cfg['checks']['fast_cmd'] = (
+            f'python -c "import pathlib, unittest; pathlib.Path({fast_marker!r}).write_text(\'fast\'); '
+            f'r = unittest.main(module=\'test_app\', exit=False); raise SystemExit(0 if r.result.wasSuccessful() else 1)"'
+        )
+        cfg['checks']['gate_cmd'] = (
+            f'python -c "import pathlib, unittest; pathlib.Path({gate_marker!r}).write_text(\'gate\'); '
+            f'r = unittest.main(module=\'test_app\', exit=False); print(\'OK\' if r.result.wasSuccessful() else \'FAIL\'); '
+            f'raise SystemExit(0 if r.result.wasSuccessful() else 1)"'
+        )
+        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(cfg, f, indent=2)
+        git(self.repo, 'commit', '-am', 'chore: gate_at_submit false')
+        self.assertEqual(run_py(CHECK_PY, '--repo', self.repo, '--strict').returncode, 0)
+
+        # Writer brief mentions checks.fast_cmd when gate_at_submit is false.
+        self.plan('C2')
+        _, brief2, _ = self.ok(self.flow('start', 'C2', '--slot', 'w2', '--base', 'main', '--model', WRITER)).stdout.splitlines()
+        self.assertIn('checks.fast_cmd', self.read(brief2))
+        w2 = os.path.realpath(os.path.join(self.repo, '.refinery', 'worktrees', 'w2'))
+        sha2 = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST}, wt=w2)
+
+        r_sub = self.ok(self.flow('submit', 'C2', '--sha', sha2))
+        self.assertIn('SUBMITTED', r_sub.stdout)
+        self.assertTrue(os.path.isfile(fast_marker))
+        self.assertFalse(os.path.exists(gate_marker))
+        self.assertFalse(os.path.exists(os.path.join(self.sdir, 'gates')))
+        self.assertTrue(os.path.isfile(os.path.join(self.sdir, 'logs', 'C2-w1.log')))
+
+        # Review, approve, then land -> land runs the gate and promotes C2.
+        self.ok(self.flow('review', 'C2', '--model', REVIEWER))
+        self.ok(self.verdict('C2', sha2, [('R1', 'pass', ''), ('R2', 'pass', ''), ('R3', 'pass', '')]))
+        r_land = self.ok(self.flow('land', 'C2'))
+        self.assertIn('[gate] PASS', r_land.stdout)
+        self.assertIn(f'[land] C2 PROMOTED target=main candidate={sha2}', r_land.stdout)
+        self.assertTrue(os.path.isfile(gate_marker))
+        self.assertEqual(git(self.repo, 'rev-parse', 'refs/heads/main'), sha2)
 
 
 if __name__ == '__main__':

@@ -4,7 +4,7 @@ import json
 import os
 
 from _fs import fail, now, write_json
-from _gate import gate_lock, parse_ticket_map
+from _gate import check_gate_receipt, gate_lock, parse_ticket_map
 from _git import (
     MIN_GIT_VERSION,
     find_checked_out_worktree_for_branch,
@@ -141,22 +141,9 @@ def run_promote(args):
             if not has_user_decision(rows, cand_sha, action='governance-change'):
                 fail(f'refused promote: --allow-governance-change requires USER_DECISION decision=APPROVE action=governance-change candidate_sha={cand_sha}')
 
-        gate_path = os.path.join(sdir, 'gates', f'{cand_sha}.json')
-        if not os.path.isfile(gate_path):
-            fail(f'refused promote: missing Lead-owned gate result {gate_path}; run slots.py gate first')
-        with open(gate_path, encoding='utf-8') as f:
-            gate = json.load(f)
-        if (
-            gate.get('candidate_sha') != cand_sha or gate.get('base_sha') != expected_sha
-            or gate.get('tree_sha') != cand_tree or gate.get('config_sha') != cfg_sha
-            or gate.get('cmd_sha') != expected_cmd_sha or gate.get('exit_code') != 0
-            or gate.get('timed_out') or gate.get('state_tampered')
-            or gate.get('setup_error') is not None
-            or not gate.get('regex_matched', True) or not gate.get('clean_before')
-            or not gate.get('tracked_clean_after') or gate.get('cleanup_error') is not None
-            or gate.get('ticket_shas') != ticket_shas
-        ):
-            fail(f'refused promote: gate result {gate_path} does not match candidate/base/tree/config/cmd/tickets or did not pass cleanly')
+        _, gate_err = check_gate_receipt(sdir, cand_tree, cfg_sha, expected_cmd_sha)
+        if gate_err:
+            fail(f'refused promote: {gate_err}')
 
         all_indep = True
         for tid, tsha in ticket_shas.items():

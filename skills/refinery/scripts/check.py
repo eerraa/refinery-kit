@@ -27,6 +27,7 @@ from _state import load_queue_unlocked, locked  # noqa: E402
 from _trust import (  # noqa: E402
     JOURNAL_FILENAME,
     configured_slots,
+    gate_at_submit_enabled,
     load_trusted_governance,
     load_trusted_hooks,
     resolve_worktrees_dir,
@@ -178,7 +179,16 @@ def run_checks(repo, explicit_primary, bootstrap=False):
         validate_protected_branches(cfg)
     except SystemExit:
         errors.append('config.json protected_branches must be a list of non-empty branch names')
-    checks_cfg = cfg.get('checks') or {}
+    raw_checks = cfg.get('checks')
+    if raw_checks is not None and not isinstance(raw_checks, dict):
+        errors.append('config.json checks must be a JSON object')
+        checks_cfg = {}
+    else:
+        checks_cfg = raw_checks or {}
+        try:
+            gate_at_submit_enabled(cfg)
+        except SystemExit:
+            errors.append('config.json checks.gate_at_submit must be a JSON boolean')
     if not checks_cfg.get('fast_cmd') or (not checks_cfg.get('gate_cmd') and not checks_cfg.get('gate_script')):
         errors.append('config.json requires checks.fast_cmd and checks.gate_cmd (or checks.gate_script)')
     try:

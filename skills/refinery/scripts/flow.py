@@ -30,7 +30,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import slots  # noqa: E402
 from _fs import fail, file_lock, sha256_bytes, write_json  # noqa: E402
-from _gate import gate_lock  # noqa: E402
+from _gate import check_gate_receipt, execute_gate, gate_lock  # noqa: E402
 from _git import any_glob_match, git_diff_names_no_renames, glob_match, resolve_repo_context, run_git  # noqa: E402
 from _proc import build_command_argv, run_managed_process, sanitize_gate_env  # noqa: E402
 from _review import FULL_HARNESSES, POS_DECISIONS, active_run_slice, infer_family, resolve_review, sha_eq, writer_families  # noqa: E402
@@ -41,6 +41,8 @@ from _state import (  # noqa: E402
     locked,
 )
 from _trust import (  # noqa: E402
+    compute_gate_cmd_sha,
+    gate_at_submit_enabled,
     load_trusted_governance,
     load_trusted_hooks,
     resolve_worktrees_dir,
@@ -243,8 +245,14 @@ def cmd_plan(a, primary, sdir):
     return 0
 
 
-def writer_brief(primary, cpath, change, task, spath, lease, extra):
+def writer_brief(primary, cpath, change, task, spath, lease, extra, gate_at_submit=True):
     env = os.path.join(primary, '.refinery', 'worker-envelope.md')
+    check_lines = (
+        ['matches a scope glob, every text under tests occurs in a file of the commit, and the isolated gate passes on it.']
+        if gate_at_submit else
+        ['matches a scope glob, every text under tests occurs in a file of the commit, and checks.fast_cmd exits 0',
+         'in this slot without changing tracked files.']
+    )
     return [f'# Writer brief: change {change}, task {task}',
             f'Contract (goal, scope, criteria, tests): {cpath}',
             f'Slot (edit and commit only here): {spath}',
@@ -255,8 +263,7 @@ def writer_brief(primary, cpath, change, task, spath, lease, extra):
             'Commit on this branch and leave the slot clean. The Lead then runs flow.py submit, which refuses unless',
             'the commit is the slot HEAD on this branch and descends from the base commit, the slot and the primary',
             'checkout are clean, no changed path matches generated_globs, every path changed since the change started',
-            'matches a scope glob, every text under tests occurs in a file of the commit, and checks.fast_cmd exits 0',
-            'in this slot without changing tracked files.',
+            *check_lines,
             'Return exactly four lines:',
             'status: READY or BLOCKED',
             'commit: the full 40-hex SHA of the slot HEAD',
@@ -298,6 +305,7 @@ def writer_round(a, primary, sdir, verb):
     """start and fix: reserve the slot as `slots.py prepare --reserve` does, then record the writer DISPATCH and brief."""
     want = 'PLANNED' if verb == 'start' else 'REWORK'
     cfg = trusted_cfg(primary, sdir)
+    gate_at_submit = gate_at_submit_enabled(cfg)
     with locked(sdir):
         rows = iter_ledger_unlocked(sdir)
         s = expect(rows, a.change, (want,))
@@ -324,7 +332,7 @@ def writer_round(a, primary, sdir, verb):
         lease = load_queue_unlocked(sdir)[1]['slots'].get(a.slot) or {}
         if lease.get('status') != 'IN_PROGRESS' or lease.get('ticket_id') != a.change or lease.get('task_id'):
             fail(f'refused: slot {a.slot} is not reserved for {a.change} by prepare')
-        brief = None if a.self else write_brief(sdir, task, writer_brief(primary, cpath, a.change, task, spath, lease, extra))
+        brief = None if a.self else write_brief(sdir, task, writer_brief(primary, cpath, a.change, task, spath, lease, extra, gate_at_submit=gate_at_submit))
         append_event_unlocked(sdir, 'DISPATCH', [('ticket', a.change), ('task_id', task), ('role', 'implementation'),
                                                  ('model', model.strip()), ('slot', a.slot), ('flow', verb),
                                                  ('base_sha', lease['base_sha']), ('branch', lease['branch']),
@@ -378,9 +386,11 @@ def cmd_submit(a, primary, sdir):
     with locked(sdir):
         s = expect(iter_ledger_unlocked(sdir), a.change, ('BUILDING', 'FIXING'))
         c = load_contract(sdir, a.change, s)[1]
+    cfg = trusted_cfg(primary, sdir)
+    gate_at_submit = gate_at_submit_enabled(cfg)
     task, slot, base, sha = s['writer']['task_id'], s['writer']['slot'], s['first']['base_sha'], a.sha.strip().lower()
     rargs = argparse.Namespace(repo=a.repo, primary=a.primary, slot=slot, task_id=task, worker_sha=a.sha)
-    fails, log, err = receipt_fails(rargs, lambda *_: 0), None, ''
+    fails, log, err, gate_res = receipt_fails(rargs, lambda *_: 0), None, '', None
     if not fails:
         out = [p for p in git_diff_names_no_renames(primary, base, sha) if not any(glob_match(p, g) for g in c['scope'])]
         if out:
@@ -388,27 +398,39 @@ def cmd_submit(a, primary, sdir):
         miss = [t for t in c['tests'] if run_git(primary, 'grep', '-q', '-F', '-e', t, sha, '--', check=False).returncode != 0]
         if miss:
             fails.append(f"FAIL tests: not found in any file of {sha[:12]}: {'; '.join(miss)}")
-        cfg = trusted_cfg(primary, sdir)
-        log, err = fast_check(cfg, sdir, primary, slot_path(primary, cfg, slot), sha, base, task)
-        if err:
-            fails.append(f'FAIL fast_cmd: {err}')
     if not fails:
+        if gate_at_submit:
+            gate_res = execute_gate(a.repo, a.primary, sha, base, ticket=a.change)
+            if not gate_res['passed']:
+                fails.append(f"FAIL gate: {'; '.join(gate_res['reasons'])}")
+        else:
+            log, err = fast_check(cfg, sdir, primary, slot_path(primary, cfg, slot), sha, base, task)
+            if err:
+                fails.append(f'FAIL fast_cmd: {err}')
+    if not fails:
+        extra = [('gate', gate_res['result_path'])] if gate_at_submit else [('log', log)]
+
         def record(rows, tid, base_sha, wsha):
             # Inside the receipt checks' hold of the state lock: the change must still wait for this writer task.
             if expect(rows, a.change, ('BUILDING', 'FIXING'))['writer']['task_id'] != task:
                 fail(f'refused: {a.change} no longer waits for {task}')
             append_event_unlocked(sdir, 'RECEIPT', [('ticket', tid), ('task_id', task), ('status', 'READY'), ('worker_sha', wsha),
-                                                    ('base_sha', base_sha), ('flow', 'submit'), ('log', log)])
+                                                    ('base_sha', base_sha), ('flow', 'submit'), *extra])
             return 0
-        # The full checks passed before the fast check ran; untracked files it leaves in the slot are allowed.
-        fails = receipt_fails(rargs, record, tracked_only=True)
+        # For fast_cmd, the full checks passed before it ran so untracked files it leaves in the slot are allowed.
+        fails = receipt_fails(rargs, record, tracked_only=not gate_at_submit)
     if fails:
         print(*fails, sep='\n')
-        if err and log:
+        if gate_res is not None and not gate_res['passed']:
+            print(f"gate: {gate_res['result_path']}", *gate_res['record'].get('output_tail', []), sep='\n')
+        elif err and log:
             with open(log, encoding='utf-8', errors='replace') as f:
                 print(f'log: {log}', *f.read().splitlines()[-20:], sep='\n')
         return 1
-    print(f'[submit] {a.change} SUBMITTED {sha} log={log}')
+    if gate_at_submit:
+        print(f"[submit] {a.change} SUBMITTED {sha} gate={gate_res['result_path']}")
+    else:
+        print(f'[submit] {a.change} SUBMITTED {sha} log={log}')
     return 0
 
 
@@ -686,15 +708,15 @@ def merge_all(primary, cfg, head, shas):
     return cand
 
 
-def gate_kept(sdir, cand, pargs):
-    """True when `slots.py promote --dry-run` passes with the stored gate result of cand, so the gate command need not run again."""
-    if not os.path.isfile(os.path.join(sdir, 'gates', f'{cand}.json')):
-        return False
-    try:
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            return slots.run_promote(pargs) == 0
-    except SystemExit:
-        return False
+def gate_kept(primary, sdir, cand):
+    """True when a passing gate receipt already exists for cand's tree under the current trusted config and gate command."""
+    cfg, cfg_sha, gov_ref = load_trusted_governance(primary, allow_uncommitted_team=False)
+    _, pp_sha, _, gs_sha = load_trusted_hooks(primary, cfg, gov_ref, sdir)
+    verify_private_trust_anchor(sdir, gov_ref, cfg_sha, pp_sha, gs_sha)
+    cmd_sha = compute_gate_cmd_sha(cfg, pp_sha, gs_sha)
+    tree_sha = run_git(primary, 'rev-parse', '--verify', f'{cand}^{{tree}}').stdout.strip()
+    _, err = check_gate_receipt(sdir, tree_sha, cfg_sha, cmd_sha)
+    return err is None
 
 
 def cmd_land(a, primary, sdir):
@@ -721,7 +743,7 @@ def cmd_land(a, primary, sdir):
         if len(shas) > 1 or not git_ok(primary, 'merge-base', '--is-ancestor', head, cand):
             cand = merge_all(primary, cfg, head, shas)
         try:
-            if not gate_kept(sdir, cand, pargs(True)):
+            if not gate_kept(primary, sdir, cand):
                 slots.run_gate(argparse.Namespace(repo=a.repo, primary=a.primary, candidate=cand, base=head, ticket=None, tickets=tickets))
             slots.run_promote(pargs(a.dry_run))
         except SystemExit:  # the gate or promote refused, and said why

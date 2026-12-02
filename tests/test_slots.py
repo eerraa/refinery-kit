@@ -222,7 +222,7 @@ class TestSlotsAndPromotion(unittest.TestCase):
         # Mismatched ticket map at promote (omitting T2) refused!
         r = run_py(SLOTS_PY, '--repo', repo, 'promote', '--candidate', wave_sha, '--expected-head', base, '--tickets', f'T1={sha1}')
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn('tickets', r.stderr)
+        self.assertIn('unverified wave commit', r.stderr)
 
         # Promote wave to dev (unchecked-out branch -> atomic CAS update-ref)
         r = run_py(SLOTS_PY, '--repo', repo, 'promote', '--candidate', wave_sha, '--expected-head', base, '--tickets', f'T1={sha1},T2={sha2}')
@@ -736,7 +736,8 @@ class TestSlotsAndPromotion(unittest.TestCase):
             json.dump(tampered_cfg, f, indent=2)
         r_hijack = run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', h1, '--base', h0, '--ticket', 'T1')
         self.assertEqual(r_hijack.returncode, 0, r_hijack.stderr)
-        with open(os.path.join(sdir, 'gates', f'{h1}.json'), encoding='utf-8') as f:
+        gp_h1 = r_hijack.stdout.strip().rsplit('result=', 1)[1]
+        with open(gp_h1, encoding='utf-8') as f:
             grec = json.load(f)
         self.assertEqual(grec['governance_ref'], 'refs/heads/main')
         with open(cfg_path, 'w', encoding='utf-8') as f:
@@ -777,8 +778,9 @@ class TestSlotsAndPromotion(unittest.TestCase):
         pp_repo = make_team_repo(self.tmp, name='ppfail', post_prepare='.refinery/hooks/post_prepare.py')
         pp_sdir = self._bootstrap_and_start(pp_repo)
         pph = git(pp_repo, 'rev-parse', 'HEAD')
-        self.assertEqual(run_py(SLOTS_PY, '--repo', pp_repo, 'gate', '--candidate', pph, '--base', pph, '--ticket', 'TP').returncode, 0)
-        gp = os.path.join(pp_sdir, 'gates', f'{pph}.json')
+        r_pp1 = run_py(SLOTS_PY, '--repo', pp_repo, 'gate', '--candidate', pph, '--base', pph, '--ticket', 'TP')
+        self.assertEqual(r_pp1.returncode, 0, r_pp1.stderr)
+        gp = r_pp1.stdout.strip().rsplit('result=', 1)[1]
         with open(gp, encoding='utf-8') as f:
             self.assertEqual(json.load(f)['exit_code'], 0)
         # Switch post_prepare to fail based on an env toggle and rerun gate on the SAME SHA
@@ -788,7 +790,9 @@ class TestSlotsAndPromotion(unittest.TestCase):
         git(pp_repo, 'add', '.refinery/hooks/post_prepare.py')
         git(pp_repo, 'commit', '-m', 'chore: toggleable post_prepare')
         pph2 = git(pp_repo, 'rev-parse', 'HEAD')
-        self.assertEqual(run_py(SLOTS_PY, '--repo', pp_repo, 'gate', '--candidate', pph2, '--base', pph2, '--ticket', 'TP').returncode, 0)
+        r_pp2 = run_py(SLOTS_PY, '--repo', pp_repo, 'gate', '--candidate', pph2, '--base', pph2, '--ticket', 'TP')
+        self.assertEqual(r_pp2.returncode, 0, r_pp2.stderr)
+        gp2 = r_pp2.stdout.strip().rsplit('result=', 1)[1]
         fail_env = os.environ.copy()
         fail_env['FAIL_PP'] = '1'
         r_ppfail = subprocess.run(
@@ -796,7 +800,7 @@ class TestSlotsAndPromotion(unittest.TestCase):
             capture_output=True, text=True, encoding='utf-8', env=fail_env,
         )
         self.assertNotEqual(r_ppfail.returncode, 0)
-        with open(os.path.join(pp_sdir, 'gates', f'{pph2}.json'), encoding='utf-8') as f:
+        with open(gp2, encoding='utf-8') as f:
             rec_fail = json.load(f)
         self.assertIsNotNone(rec_fail.get('setup_error'))
         self.assertFalse(rec_fail.get('clean_before'))
@@ -805,7 +809,7 @@ class TestSlotsAndPromotion(unittest.TestCase):
         self.assertEqual(run_py(SLOTS_PY, '--repo', pp_repo, 'gate', '--candidate', pph2, '--base', pph2, '--ticket', 'TP').returncode, 0)
         r_badbase = run_py(SLOTS_PY, '--repo', pp_repo, 'gate', '--candidate', pph2, '--base', 'nonexistent-ref', '--ticket', 'TP')
         self.assertNotEqual(r_badbase.returncode, 0)
-        with open(os.path.join(pp_sdir, 'gates', f'{pph2}.json'), encoding='utf-8') as f:
+        with open(gp2, encoding='utf-8') as f:
             rec_bb = json.load(f)
         self.assertEqual(rec_bb.get('exit_code'), 1)
         self.assertIsNotNone(rec_bb.get('setup_error'))
@@ -1378,7 +1382,7 @@ class TestSlotsAndPromotion(unittest.TestCase):
         r_default = run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', base, '--base', base, '--ticket', 'T1')
         self.assertNotEqual(r_default.returncode, 0, r_default.stdout + r_default.stderr)
         self.assertIn('not clean', r_default.stderr)
-        gate_json = os.path.join(sdir, 'gates', f'{base}.json')
+        gate_json = r_default.stderr.strip().rsplit('recorded at ', 1)[1]
         with open(gate_json, encoding='utf-8') as f:
             self.assertFalse(json.load(f)['clean_before'])
 
@@ -1397,12 +1401,12 @@ class TestSlotsAndPromotion(unittest.TestCase):
             gate_cmd='python -c "open(\'gate_artifact.tmp\', \'w\').write(\'ok\'); print(\'OK\')"',
             gate_regex=r'\bOK\b',
         )
-        sdir2 = self._bootstrap_and_start(repo2)
+        self._bootstrap_and_start(repo2)
         base2 = git(repo2, 'rev-parse', 'HEAD')
         git(repo2, 'config', 'status.showUntrackedFiles', 'no')
         r_ok = run_py(SLOTS_PY, '--repo', repo2, 'gate', '--candidate', base2, '--base', base2, '--ticket', 'T2')
         self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
-        with open(os.path.join(sdir2, 'gates', f'{base2}.json'), encoding='utf-8') as f:
+        with open(r_ok.stdout.strip().rsplit('result=', 1)[1], encoding='utf-8') as f:
             rec2 = json.load(f)
         self.assertTrue(rec2['clean_before'])
         self.assertTrue(rec2['tracked_clean_after'])
@@ -1422,6 +1426,105 @@ class TestSlotsAndPromotion(unittest.TestCase):
         idx = cmd.index('status.showUntrackedFiles=all')
         self.assertGreater(idx, 0)
         self.assertEqual(cmd[idx - 1], '-c')
+
+    def test_gate_receipt_keyed_by_tree(self):
+        repo = make_team_repo(self.tmp, name='treekey', post_prepare='.refinery/hooks/post_prepare.py')
+        pp_hook = os.path.join(repo, '.refinery', 'hooks', 'post_prepare.py')
+        with open(pp_hook, 'w', encoding='utf-8', newline='\n') as f:
+            f.write('import os, sys\nif os.environ.get("FAIL_PP") == "1": sys.exit(9)\nprint("ok")\n')
+        git(repo, 'add', '.refinery/hooks/post_prepare.py')
+        git(repo, 'commit', '-m', 'chore: toggleable post_prepare')
+        sdir = self._bootstrap_and_start(repo, harness='t3-code', lead_model='claude-opus')
+        base = git(repo, 'rev-parse', 'HEAD')
+
+        # 1) Gate commit c1 for ticket T1 -> passing receipt stored under <state>/gates/, NOT named <c1>.json.
+        sha1 = self._approve_t1(repo, sdir, base)
+        tree1 = git(repo, 'rev-parse', f'{sha1}^{{tree}}')
+        r_g1 = run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', sha1, '--base', base, '--ticket', 'T1')
+        self.assertEqual(r_g1.returncode, 0, r_g1.stdout + r_g1.stderr)
+        gates_dir = os.path.join(sdir, 'gates')
+        self.assertFalse(os.path.exists(os.path.join(gates_dir, f'{sha1}.json')))
+        gfiles = [fn for fn in os.listdir(gates_dir) if fn.endswith('.json')]
+        self.assertEqual(len(gfiles), 1)
+        receipt1 = os.path.join(gates_dir, gfiles[0])
+
+        # 2) Different commit c2 with the EXACT SAME tree as c1, different ticket T2, promoted without rerunning gate!
+        sha2 = git(repo, 'commit-tree', tree1, '-p', base, '-m', 'feat: same tree different commit')
+        self.assertNotEqual(sha2, sha1)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w2', '--base', base, '--ticket', 'T2', '--reserve').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T2', 'task_id=tw2', 'role=implementation', 'model=gemini-pro', 'slot=w2').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=T2', 'task_id=tw2', 'status=READY', f'worker_sha={sha2}').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T2', 'task_id=r2', 'role=review', 'model=openai/gpt-pro', 'slot=w2-readonly', f'review_sha={sha2}').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=T2', 'task_id=r2', 'status=APPROVED').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'REVIEW', 'ticket=T2', 'task_id=r2', f'candidate_sha={sha2}', 'verdict=APPROVED').returncode, 0)
+
+        r_p2_dry = run_py(SLOTS_PY, '--repo', repo, 'promote', '--candidate', sha2, '--expected-head', base, '--ticket', 'T2', '--dry-run')
+        self.assertEqual(r_p2_dry.returncode, 0, r_p2_dry.stdout + r_p2_dry.stderr)
+
+        # 3) Different commit c3 with a DIFFERENT tree is refused by promote (missing receipt).
+        w2 = os.path.join(repo, '.refinery', 'worktrees', 'w2')
+        git(w2, 'checkout', '-B', 'slot/w2', base)
+        with open(os.path.join(w2, 'mod3.py'), 'w', encoding='utf-8') as f:
+            f.write('Z = 3\n')
+        git(w2, 'add', 'mod3.py')
+        git(w2, 'commit', '-m', 'feat: different tree')
+        sha3 = git(w2, 'rev-parse', 'HEAD')
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w2', '--base', base, '--ticket', 'T3', '--reserve', '--force-reset-unpromoted').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T3', 'task_id=tw3', 'role=implementation', 'model=gemini-pro', 'slot=w2').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=T3', 'task_id=tw3', 'status=READY', f'worker_sha={sha3}').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T3', 'task_id=r3', 'role=review', 'model=openai/gpt-pro', 'slot=w2-readonly', f'review_sha={sha3}').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=T3', 'task_id=r3', 'status=APPROVED').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'REVIEW', 'ticket=T3', 'task_id=r3', f'candidate_sha={sha3}', 'verdict=APPROVED').returncode, 0)
+        r_p3 = run_py(SLOTS_PY, '--repo', repo, 'promote', '--candidate', sha3, '--expected-head', base, '--ticket', 'T3')
+        self.assertNotEqual(r_p3.returncode, 0)
+        self.assertIn('missing Lead-owned gate result', r_p3.stderr)
+
+        # 4) Tampering with tree_sha / config_sha / cmd_sha inside receipt1 causes promote of sha2 to refuse.
+        with open(receipt1, 'rb') as f:
+            orig_bytes = f.read()
+        for field in ('tree_sha', 'config_sha', 'cmd_sha'):
+            tampered = json.loads(orig_bytes.decode('utf-8'))
+            tampered[field] = '0' * 40
+            with open(receipt1, 'w', encoding='utf-8') as f:
+                json.dump(tampered, f)
+            r_t = run_py(SLOTS_PY, '--repo', repo, 'promote', '--candidate', sha2, '--expected-head', base, '--ticket', 'T2', '--dry-run')
+            self.assertNotEqual(r_t.returncode, 0, f'tampered {field} must be refused')
+        with open(receipt1, 'wb') as f:
+            f.write(orig_bytes)
+
+        # 5) Failing gate rerun on the SAME tree, config and command (even via another commit sha2, failing before
+        #    the command runs via FAIL_PP=1) replaces the earlier passing receipt so promote now refuses!
+        fail_env = dict(os.environ, FAIL_PP='1')
+        r_fail = subprocess.run(
+            [sys.executable, '-B', '-W', 'error', SLOTS_PY, '--repo', repo, 'gate', '--candidate', sha2, '--base', base, '--ticket', 'T2'],
+            capture_output=True, text=True, encoding='utf-8', env=fail_env,
+        )
+        self.assertNotEqual(r_fail.returncode, 0)
+        with open(receipt1, encoding='utf-8') as f:
+            rec_after_fail = json.load(f)
+        self.assertIsNotNone(rec_after_fail.get('setup_error'))
+        r_p1_after_fail = run_py(SLOTS_PY, '--repo', repo, 'promote', '--candidate', sha1, '--expected-head', base, '--ticket', 'T1')
+        self.assertNotEqual(r_p1_after_fail.returncode, 0)
+        self.assertIn('did not pass cleanly', r_p1_after_fail.stderr)
+
+        # 6) Passing gate again on sha1 restores receipt1; promoting sha2 succeeds (even with different candidate & ticket),
+        #    and promoting another commit with the same tree from a new base also succeeds without rerunning gate!
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', sha1, '--base', base, '--ticket', 'T1').returncode, 0)
+        r_p2 = run_py(SLOTS_PY, '--repo', repo, 'promote', '--candidate', sha2, '--expected-head', base, '--ticket', 'T2')
+        self.assertEqual(r_p2.returncode, 0, r_p2.stdout + r_p2.stderr)
+        self.assertEqual(git(repo, 'rev-parse', 'refs/heads/main'), sha2)
+
+        # Different base (sha2) + new commit sha4 with SAME tree1 -> promote accepts the existing receipt!
+        sha4 = git(repo, 'commit-tree', tree1, '-p', sha2, '-m', 'feat: same tree on new base')
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w2', '--base', sha2, '--ticket', 'T4', '--reserve', '--force-reset-unpromoted').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T4', 'task_id=tw4', 'role=implementation', 'model=gemini-pro', 'slot=w2').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=T4', 'task_id=tw4', 'status=READY', f'worker_sha={sha4}').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=T4', 'task_id=r4', 'role=review', 'model=openai/gpt-pro', 'slot=w2-readonly', f'review_sha={sha4}').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=T4', 'task_id=r4', 'status=APPROVED').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'REVIEW', 'ticket=T4', 'task_id=r4', f'candidate_sha={sha4}', 'verdict=APPROVED').returncode, 0)
+        r_p4 = run_py(SLOTS_PY, '--repo', repo, 'promote', '--candidate', sha4, '--expected-head', sha2, '--ticket', 'T4')
+        self.assertEqual(r_p4.returncode, 0, r_p4.stdout + r_p4.stderr)
+        self.assertEqual(git(repo, 'rev-parse', 'refs/heads/main'), sha4)
 
 
 if __name__ == '__main__':
