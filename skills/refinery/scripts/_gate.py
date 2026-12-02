@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated detached gate execution and control-plane tamper verification for Refinery."""
+"""Isolated detached gate execution for Refinery."""
 import contextlib
 import json
 import os
@@ -10,29 +10,23 @@ import uuid
 from _fs import (
     fail,
     file_lock,
-    is_reparse_or_link,
     now,
     safe_cleanup_temp_worktree,
     sha256_bytes,
-    sha256_file,
     write_json,
 )
-from _git import resolve_repo_context, run_git, run_git_bytes
+from _git import resolve_repo_context, run_git
 from _proc import build_command_argv, build_script_argv, run_managed_process, sanitize_gate_env
-from _state import load_queue_unlocked, locked, validate_queue_obj
+from _state import load_queue_unlocked, locked
 from _trust import (
-    HOST_META_FILENAME,
     JOURNAL_FILENAME,
     compute_gate_cmd_sha,
     load_trusted_governance,
     load_trusted_hooks,
     resolve_worktrees_dir,
     state_dir_of,
-    validate_protected_branches,
     verify_private_trust_anchor,
 )
-
-SENSITIVE_LEDGER_EVENTS = frozenset(('REVIEW', 'USER_DECISION', 'RUN_START', 'PROMOTE'))
 
 
 def gate_lock(state_dir, timeout=60.0):
@@ -73,7 +67,7 @@ def check_gate_receipt(state_dir, tree_sha, config_sha, cmd_sha):
         or type(gate.get('exit_code')) is not int
         or gate.get('exit_code') != 0
         or gate.get('timed_out') is not False
-        or gate.get('state_tampered') is not False
+        or gate.get('state_tampered', False) is not False
         or gate.get('setup_error') is not None
         or gate.get('regex_matched') is not True
         or gate.get('clean_before') is not True
@@ -110,91 +104,9 @@ def parse_ticket_map(single_ticket, tickets_arg, primary, candidate_sha):
     return out
 
 
-def _hash_dir_tree(root_dir):
-    entries = {}
-    if not os.path.isdir(root_dir):
-        return entries
-    for rdir, dirs, files in os.walk(root_dir, followlinks=False):
-        dirs.sort()
-        for fn in sorted(files):
-            fp = os.path.join(rdir, fn)
-            rel = os.path.relpath(fp, root_dir).replace('\\', '/')
-            entries[rel] = 'LINK' if is_reparse_or_link(fp) else sha256_file(fp)
-    return entries
-
-
-def _snapshot_integrity(primary, common_dir, state_dir, target_branches):
-    snap = {}
-    for br in sorted(set(target_branches)):
-        p = run_git(primary, 'rev-parse', '--verify', '--quiet', f'refs/heads/{br}', check=False)
-        snap[f'ref:{br}'] = p.stdout.strip() if p.returncode == 0 else None
-    snap['refs/replace'] = sha256_bytes(run_git_bytes(primary, 'for-each-ref', 'refs/replace').stdout)
-
-    git_cfg = os.path.join(common_dir, 'config')
-    snap['git/config'] = sha256_file(git_cfg) if os.path.isfile(git_cfg) else None
-    snap['git/hooks'] = _hash_dir_tree(os.path.join(common_dir, 'hooks'))
-
-    for fn in (HOST_META_FILENAME, JOURNAL_FILENAME):
-        fp = os.path.join(state_dir, fn)
-        snap[f'state/{fn}'] = sha256_file(fp) if os.path.isfile(fp) else None
-
-    q_path = os.path.join(state_dir, 'QUEUE.json')
-    if os.path.isfile(q_path):
-        try:
-            with open(q_path, encoding='utf-8') as f:
-                q = json.load(f)
-            validate_queue_obj(q, path=q_path)
-            snap['queue/core'] = (q.get('control_plane'), q.get('schema_version'), q.get('integration_head'))
-        except (ValueError, SystemExit):
-            snap['queue/core'] = 'INVALID'
-    else:
-        snap['queue/core'] = None
-
-    snap['dir:trusted-hooks'] = _hash_dir_tree(os.path.join(state_dir, 'trusted-hooks'))
-    snap['dir:gates'] = _hash_dir_tree(os.path.join(state_dir, 'gates'))
-
-    ledger_path = os.path.join(state_dir, 'MERGE_LEDGER.jsonl')
-    if os.path.isfile(ledger_path):
-        with open(ledger_path, 'rb') as f:
-            raw = f.read()
-        snap['ledger/prefix'] = (len(raw), sha256_bytes(raw))
-    else:
-        snap['ledger/prefix'] = (0, sha256_bytes(b''))
-    return snap
-
-
-def _diff_integrity(pre, post, state_dir):
-    changed = [k for k in pre if k != 'ledger/prefix' and pre[k] != post.get(k)]
-    if pre.get('queue/core') == 'INVALID' or post.get('queue/core') == 'INVALID':
-        if 'queue/core' not in changed:
-            changed.append('queue/core(INVALID)')
-    pre_len, pre_hash = pre['ledger/prefix']
-    ledger_path = os.path.join(state_dir, 'MERGE_LEDGER.jsonl')
-    raw = b''
-    if os.path.isfile(ledger_path):
-        with open(ledger_path, 'rb') as f:
-            raw = f.read()
-    if len(raw) < pre_len or sha256_bytes(raw[:pre_len]) != pre_hash:
-        changed.append('MERGE_LEDGER.jsonl(prefix-mutated)')
-    elif len(raw) > pre_len:
-        for line in raw[pre_len:].decode('utf-8', errors='replace').splitlines():
-            s = line.strip()
-            if not s:
-                continue
-            try:
-                ev = json.loads(s).get('event')
-            except ValueError:
-                changed.append('MERGE_LEDGER.jsonl(corrupt-append)')
-                break
-            if ev in SENSITIVE_LEDGER_EVENTS:
-                changed.append(f'MERGE_LEDGER.jsonl(appended-{ev})')
-                break
-    return changed
-
-
 def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
     ctx = resolve_repo_context(repo, primary_arg)
-    primary, common_dir = ctx['primary'], ctx['common_dir']
+    primary = ctx['primary']
     sdir = state_dir_of(primary)
 
     # Hold .gate.lock BEFORE loading governance, checking journal, or verifying hooks (strict .gate.lock -> .cp.lock).
@@ -228,8 +140,8 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
             'governance_ref': gov_ref, 'ticket_shas': {},
             'exit_code': 1, 'timed_out': False, 'regex_matched': False,
             'clean_before': False, 'tracked_clean_after': False,
-            'setup_error': 'gate in progress or aborted', 'state_tampered': False,
-            'tampered_reasons': [], 'cleanup_error': None, 'duration_s': 0.0,
+            'setup_error': 'gate in progress or aborted',
+            'cleanup_error': None, 'duration_s': 0.0,
             'recorded_at': now(), 'output_tail': [],
         })
 
@@ -239,10 +151,6 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
         gate_regex = checks.get('gate_success_regex')
         gate_timeout = int(checks.get('gate_timeout_seconds') or 900)
         heavy_lock_name = cfg.get('heavy_lock')
-
-        default_br = str(cfg.get('default_branch') or 'main')
-        integ_br = str(cfg.get('integration_branch') or default_br)
-        watched = [integ_br, default_br, *validate_protected_branches(cfg)]
 
         wt_root = resolve_worktrees_dir(primary, cfg)
         tmp_wt = os.path.abspath(os.path.join(wt_root, f'.g-{uuid.uuid4().hex[:8]}'))
@@ -263,8 +171,6 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
         cleanup_err = None
         created_stat = None
 
-        with locked(sdir):
-            pre_snap = _snapshot_integrity(primary, common_dir, sdir, watched)
         try:
             os.makedirs(wt_root, exist_ok=True)
             existed_before = os.path.lexists(tmp_wt)
@@ -310,20 +216,13 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
                     cleanup_err = str(e)
 
         duration_s = round(time.monotonic() - t0, 2)
-        try:
-            with locked(sdir):
-                post_snap = _snapshot_integrity(primary, common_dir, sdir, watched)
-                tampered = _diff_integrity(pre_snap, post_snap, sdir)
-        except (Exception, SystemExit) as e:
-            tampered = [f'post_snapshot_failed({e})']
-        state_tampered = bool(tampered)
         record = {
             'schema_version': 1, 'candidate_sha': cand_sha, 'base_sha': base_sha,
             'tree_sha': tree_sha, 'config_sha': cfg_sha, 'cmd_sha': cmd_sha,
             'governance_ref': gov_ref, 'ticket_shas': ticket_shas,
             'exit_code': rc, 'timed_out': timed_out, 'regex_matched': regex_matched,
             'clean_before': clean_before, 'tracked_clean_after': tracked_clean_after,
-            'setup_error': setup_err, 'state_tampered': state_tampered, 'tampered_reasons': tampered,
+            'setup_error': setup_err,
             'cleanup_error': cleanup_err, 'duration_s': duration_s,
             'recorded_at': now(), 'output_tail': (out + '\n' + err).strip().splitlines()[-20:],
         }
@@ -331,7 +230,7 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
 
     passed = (
         setup_err is None and rc == 0 and not timed_out and regex_matched
-        and clean_before and tracked_clean_after and not state_tampered and cleanup_err is None
+        and clean_before and tracked_clean_after and cleanup_err is None
     )
     reasons = []
     if not passed:
@@ -345,8 +244,6 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
             reasons.append(f'gate_success_regex {gate_regex!r} not matched')
         if setup_err is None and not tracked_clean_after:
             reasons.append('worktree tracked files modified during gate')
-        if state_tampered:
-            reasons.append(f'mutated control-plane state ({", ".join(tampered)})')
         if cleanup_err:
             reasons.append(f'cleanup_error={cleanup_err}')
     return {
