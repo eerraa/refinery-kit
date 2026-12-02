@@ -608,6 +608,31 @@ class TestFlowLand(unittest.TestCase):
         self.assertIn(f'[land] C1 PROMOTED target=main candidate={sha_y}', r_ok.stdout)
         self.assertEqual(self.head(), sha_y)
 
+    def test_readonly_writer_role_dispatch_does_not_block_reviewer(self):
+        # On a Full host, family A (openai) submits the only writing round (commit X).
+        # A same-ticket role=implementation read_only:=true dispatch for family B (claude),
+        # plus a receipt paired with its task_id (carrying mistral), is not a writing round:
+        # B can still review, approve and promote X.
+        self.plan('C1')
+        self.ok(self.flow('start', 'C1', '--slot', 'w1', '--base', 'main', '--model', 'openai/gpt-pro'))
+        sha_x = self.commit(SUB)
+        self.ok(self.flow('submit', 'C1', '--sha', sha_x))
+
+        self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'DISPATCH', 'ticket=C1', 'task_id=C1-ro1',
+                          'role=implementation', 'read_only:=true', 'model=claude-opus', 'slot=w1-readonly'))
+        self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'RECEIPT', 'ticket=C1', 'task_id=C1-ro1',
+                          'status=OK', 'model=mistral-large'))
+
+        self.ok(self.flow('review', 'C1', '--model', 'claude-sonnet'))
+        self.ok(self.verdict('C1', sha_x, PASS3))
+        rv = self.rows()[-1]
+        self.assertEqual((rv['verdict'], rv['author_family'], rv['reviewer_family'], rv['family_independent']),
+                         ('APPROVED', 'openai', 'claude', True))
+        self.assertNotIn('author_families', rv)
+        r_ok = self.ok(self.flow('land', 'C1'))
+        self.assertIn(f'[land] C1 PROMOTED target=main candidate={sha_x}', r_ok.stdout)
+        self.assertEqual(self.head(), sha_x)
+
 
 if __name__ == '__main__':
     unittest.main()

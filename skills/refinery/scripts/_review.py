@@ -155,7 +155,7 @@ def writer_families(rows, ticket):
             continue
         ev = r.get('event')
         if ev == 'DISPATCH':
-            is_writer = role_kind(r.get('role')) not in NON_AUTHOR_ROLES
+            is_writer = role_kind(r.get('role')) not in NON_AUTHOR_ROLES and not r.get('read_only')
             tid = r.get('task_id')
             if is_writer:
                 fam = _model_field(r)
@@ -294,17 +294,21 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
     if not writer_pairs:
         return None, f'no matching same-ticket writer DISPATCH+RECEIPT for ticket {ticket!r} at {cand_norm[:12]}'
 
+    full_prefix_rows = row_list[:prefix_len]
+    writer_fams = writer_families(full_prefix_rows, ticket)
     chain_runs = [review_rs]
     for di, w_disp, ri, w_rcpt in writer_pairs:
         dm_fam = _model_field(w_disp)
         rm_fam = _model_field(w_rcpt)
         if dm_fam is None and rm_fam is None:
             return None, f'writer DISPATCH {w_disp.get("task_id")!r} missing model'
+        if dm_fam is not None:
+            writer_fams.add(dm_fam)
+        if rm_fam is not None:
+            writer_fams.add(rm_fam)
         chain_runs.append(gov_run[di])
         chain_runs.append(gov_run[ri])
 
-    full_prefix_rows = row_list[:prefix_len]
-    writer_fams = writer_families(full_prefix_rows, ticket)
     writer_disp, writer_rcpt = writer_pairs[0][1], writer_pairs[0][3]
     earliest_dm_fam = _model_field(writer_disp)
     earliest_rm_fam = _model_field(writer_rcpt)

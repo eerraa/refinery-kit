@@ -1508,6 +1508,37 @@ class TestReviewRecordIntegrity(unittest.TestCase):
         self.assertIsNone(err_br)
         self.assertTrue(info_br['family_independent'])
 
+        # A read_only=True writer-role DISPATCH (and receipts paired with its task_id) is excluded from writer_families.
+        ro_rows = [
+            {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'qwen2.5'},
+            {'event': 'DISPATCH', 'ticket': 'TRO', 'task_id': 'w1', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': 'TRO', 'task_id': 'w1', 'status': 'READY', 'worker_sha': sha_x},
+            {'event': 'DISPATCH', 'ticket': 'TRO', 'task_id': 'ro1', 'role': 'implementation', 'read_only': True, 'model': 'claude-opus', 'slot': 'w1-readonly'},
+            {'event': 'RECEIPT', 'ticket': 'TRO', 'task_id': 'ro1', 'status': 'OK', 'model': 'mistral-large'},
+            {'event': 'DISPATCH', 'ticket': 'TRO', 'task_id': 'r1', 'role': 'review', 'model': 'claude-sonnet', 'slot': 'w1-readonly', 'review_sha': sha_x},
+            {'event': 'RECEIPT', 'ticket': 'TRO', 'task_id': 'r1', 'status': 'APPROVED'},
+        ]
+        self.assertEqual(self.review.writer_families(ro_rows, 'TRO'), {'openai'})
+        info_ro, err_ro = self.review.resolve_review(
+            ro_rows, 'TRO', sha_x,
+            pending_review={'event': 'REVIEW', 'ticket': 'TRO', 'task_id': 'r1', 'candidate_sha': sha_x, 'verdict': 'APPROVED'},
+        )
+        self.assertIsNone(err_ro)
+        self.assertTrue(info_ro['family_independent'])
+        self.assertEqual(info_ro['author_families'], ['openai'])
+
+        # A hand-recorded read_only=True DISPATCH paired with a RECEIPT naming candidate_sha still excludes its family (R1).
+        ro_cand_rows = ro_rows[:3] + [
+            {'event': 'DISPATCH', 'ticket': 'TRO', 'task_id': 'ro2', 'role': 'implementation', 'read_only': True, 'model': 'claude-opus', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': 'TRO', 'task_id': 'ro2', 'status': 'READY', 'worker_sha': sha_x},
+        ] + ro_rows[5:]
+        info_rc, err_rc = self.review.resolve_review(
+            ro_cand_rows, 'TRO', sha_x,
+            pending_review={'event': 'REVIEW', 'ticket': 'TRO', 'task_id': 'r1', 'candidate_sha': sha_x, 'verdict': 'APPROVED'},
+        )
+        self.assertIsNone(info_rc)
+        self.assertIn('claude', err_rc)
+
 
 class TestReworkBudget(unittest.TestCase):
     def setUp(self):
