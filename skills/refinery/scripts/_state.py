@@ -94,7 +94,6 @@ def init_queue_unlocked(state_dir, allow_existing=False):
     q = {
         'control_plane': CONTROL_PLANE_ID,
         'schema_version': SCHEMA_VERSION,
-        'integration_head': None,
         'slots': {},
     }
     write_json(path, q)

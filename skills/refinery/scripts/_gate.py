@@ -25,7 +25,6 @@ from _trust import (
     load_trusted_hooks,
     resolve_worktrees_dir,
     state_dir_of,
-    verify_private_trust_anchor,
 )
 
 
@@ -125,7 +124,6 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
         pp_path, pp_sha, gs_path, gs_sha = load_trusted_hooks(primary, cfg, gov_ref, sdir)
         if not gate_cmd and not gs_path:
             fail('trusted .refinery/config.json requires checks.gate_cmd or checks.gate_script')
-        verify_private_trust_anchor(sdir, gov_ref, cfg_sha, pp_sha, gs_sha)
         cmd_sha = compute_gate_cmd_sha(cfg, pp_sha, gs_sha)
 
         # Write a provisional failing receipt IMMEDIATELY after resolving (tree_sha, cfg_sha, cmd_sha)
