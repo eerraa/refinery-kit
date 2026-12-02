@@ -893,6 +893,83 @@ class TestFlowLand(unittest.TestCase):
         self.assertEqual(self.states('C1', 'C2'), ['READY', 'READY'])
         self.assertFalse(any(row.get('event') == 'PROMOTE' for row in self.rows()))
 
+    # W3
+
+    def test_report_lists_dismissals_and_rulings(self):
+        # C1 has a dismissed finding and a fail ruling in review 1, then a pass ruling and another dismissed finding in review 2.
+        self.plan('C1')
+        self.ok(self.flow('start', 'C1', '--slot', 'w1', '--base', 'main', '--model', WRITER))
+        sha1 = self.commit(SUB, wt=self.wt('w1'))
+        self.ok(self.flow('submit', 'C1', '--sha', sha1))
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+        v1 = self.json_file({
+            'review_sha': sha1,
+            'answers': [
+                {'id': 'R1', 'answer': 'pass', 'evidence': ''},
+                {'id': 'R2', 'answer': 'uncertain', 'evidence': 'test_app.py:9 only checks one pair'},
+                {'id': 'R3', 'answer': 'pass', 'evidence': ''},
+            ],
+            'findings': [
+                {'location': 'app.py:5', 'trigger': 'sub(1, True)', 'consequence': 'accepts bool input'},
+                {'location': 'app.py:1', 'trigger': 'add(None, 1)', 'consequence': 'pre-existing in base'},
+            ],
+            'notes': [],
+        })
+        self.ok(self.flow('verdict', 'C1', '--file', v1, '--rule', 'R2=fail:add a negative case',
+                          '--dismiss', 'F2:already present in the base commit'))
+
+        self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER))
+        sha2 = self.commit({'test_app.py': tf.TESTS + tf.SUB_TEST + tf.NEG_TEST}, wt=self.wt('w1'))
+        self.ok(self.flow('submit', 'C1', '--sha', sha2))
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+        v2 = self.json_file({
+            'review_sha': sha2,
+            'answers': [
+                {'id': 'R2', 'answer': 'pass', 'evidence': 'test_app.py:12 checks sub(1, 4)'},
+                {'id': 'F1', 'answer': 'uncertain', 'evidence': 'callers are outside diff'},
+            ],
+            'findings': [
+                {'location': 'test_app.py:12', 'trigger': 'readability', 'consequence': 'naming style nit'},
+            ],
+            'notes': [],
+        })
+        self.ok(self.flow('verdict', 'C1', '--file', v2, '--rule', 'F1=pass:callers pass ints only',
+                          '--dismiss', 'F3:naming style is a note'))
+        self.ok(self.flow('land', 'C1'))
+
+        # C2 has neither dismissed findings nor rulings: report prints nothing new for it.
+        self.ready('C2', NOTES, slot='w2', scope=['notes.md'], tests=[])
+
+        def files():
+            out = {}
+            for root, _, names in os.walk(self.sdir):
+                for name in names:
+                    with open(os.path.join(root, name), 'rb') as f:
+                        out[os.path.join(root, name)] = f.read()
+            return out
+        before = files()
+        lines = self.ok(self.flow('report')).stdout.splitlines()
+        self.assertEqual(files(), before)
+
+        c1_idx = next(i for i, ln in enumerate(lines) if ln.startswith('C1 '))
+        c2_idx = next(i for i, ln in enumerate(lines) if ln.startswith('C2 '))
+        tot_idx = len(lines) - 1
+        self.assertIn('builds=2 reviews=2 fix_round=yes state=PROMOTED', lines[c1_idx])
+        self.assertIn('builds=1 reviews=1 fix_round=no state=READY', lines[c2_idx])
+        self.assertTrue(lines[tot_idx].startswith('total changes=2 model_runs=6 '), lines[tot_idx])
+        self.assertTrue(lines[tot_idx].endswith(' approved_at_first_review=1'), lines[tot_idx])
+
+        # C2 has no extra lines between its summary line and total.
+        self.assertEqual(c2_idx + 1, tot_idx, lines)
+
+        # C1 has lines naming both dismissed findings (F2, F3) with reasons, and both rulings (R2=fail, F1=pass) with reasons.
+        c1_details = lines[c1_idx + 1:c2_idx]
+        self.assertEqual(len(c1_details), 4, c1_details)
+        self.assertIn('  dismissed F2: already present in the base commit', c1_details)
+        self.assertIn('  dismissed F3: naming style is a note', c1_details)
+        self.assertIn('  ruling R2=fail: add a negative case', c1_details)
+        self.assertIn('  ruling F1=pass: callers pass ints only', c1_details)
+
 
 if __name__ == '__main__':
     unittest.main()
