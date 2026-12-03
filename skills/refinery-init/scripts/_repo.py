@@ -32,7 +32,7 @@ def read_text(path, max_bytes=262144):
 
 def run_git(cwd, *args, check=True):
     proc = subprocess.run(
-        ['git', '--no-replace-objects', '-c', 'core.fsmonitor=false', '-C', cwd, *args],
+        ['git', '--no-replace-objects', '-c', 'core.fsmonitor=false', '-c', 'status.showUntrackedFiles=all', '-C', cwd, *args],
         capture_output=True,
         text=True,
         encoding='utf-8',

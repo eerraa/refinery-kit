@@ -5,6 +5,7 @@
   render.py --repo PATH --answers JSON_PATH_OR_DASH --apply --plan-hash HASH [--update] [--replace FILE ...]
 """
 import argparse
+import contextlib
 import difflib
 import json
 import os
@@ -388,15 +389,8 @@ def main(argv=None):
         fail(f'invalid answers JSON: {e}')
 
     state_dir = os.path.join(primary, '.refinery', 'state')
-    lock_ctx = file_lock(os.path.join(state_dir, '.cp.lock')) if os.path.isdir(state_dir) else None
-    if lock_ctx:
-        with lock_ctx:
-            cfg, ops, preserved, manifest_obj, plan_hash = _build_plan(primary, exclude_path, answers, args.update, args.replace)
-            if args.apply:
-                if args.plan_hash.strip() != plan_hash:
-                    fail(f'plan_hash mismatch (expected {plan_hash}, got {args.plan_hash.strip()}); rerun --dry-run')
-                _apply(primary, ops, manifest_obj)
-    else:
+    lock_ctx = file_lock(os.path.join(state_dir, '.cp.lock')) if os.path.isdir(state_dir) else contextlib.nullcontext()
+    with lock_ctx:
         cfg, ops, preserved, manifest_obj, plan_hash = _build_plan(primary, exclude_path, answers, args.update, args.replace)
         if args.apply:
             if args.plan_hash.strip() != plan_hash:
