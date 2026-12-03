@@ -2,7 +2,7 @@
 
 ## 1. What stops a change
 - A non-approving second review stops the change; no third round.
-- Run `flow.py stop C --reason TEXT` when the writer returns `BLOCKED`, the contract proves wrong, `flow.py land` refuses a conflict, no eligible reviewer is left (on a Full host, no roster reviewer's family differs from every writer family; one that exists but cannot run yet waits per §3), or a recorded `start`/`fix`/`review` model cannot run (never dispatch another model under that record).
+- Run `flow.py stop C --reason TEXT` when the writer returns `BLOCKED`, the contract proves wrong, `flow.py land` refuses a conflict, no eligible reviewer is left (on a Full host, no roster reviewer's family differs from every writer family; one that cannot run yet waits, §3), or a recorded `start`/`fix`/`review` model cannot run and cannot be awaited (never dispatch another model under that record).
 - A stopped change accepts only `next`: re-plan under a new id (for a `land` conflict, on target's new head).
 
 ## 2. What goes to the owner
