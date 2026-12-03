@@ -330,7 +330,7 @@ class TestFlowLand(unittest.TestCase):
         self.assertIn('[gate] PASS', r.stdout)
         cand = re.search(r'action=promote-protected candidate_sha=([0-9a-f]{40})', r.stderr).group(1)
         self.assertEqual((self.head('release'), self.states('C1', 'C2')), (release, ['READY'] * 2))
-        gate = re.search(r'\[gate\] PASS .* result=(\S+)', r.stdout).group(1)
+        gate = re.search(r'\[gate\] PASS .* result=(.+)', r.stdout).group(1)
         with open(gate, 'rb') as f:
             stored = f.read()
         self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'USER_DECISION', f'candidate_sha={cand}', 'decision=APPROVE',
