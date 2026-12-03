@@ -36,7 +36,7 @@ Read [references/interview-guide.md](references/interview-guide.md) when clarify
 1. **Tracking mode**: `team` (commit `.refinery/` except `state/` & local `worktrees/`) vs `private` (exclude `.refinery/` via `git rev-parse --git-path info/exclude`; refused if `.refinery/` is already tracked).
 2. **Worktree placement** *(ask when `has_primary_node_modules` is true, `scanner_collisions` are unproven, or `mode == private` with colliding tools)*: sibling `../<repo>-refinery-worktrees` + harness extra-dir guidance (recommended for JS/TS with `<primary>/node_modules` or unexcludable scanners) vs nested `.refinery/worktrees`.
 3. **Integration branch**: promote directly onto `<default_branch>` or a dedicated integration branch (e.g., `dev`)?
-4. **Worker slot count**: number of parallel worker slots (`w1..wN`, default `2`, plus `staging`).
+4. **Worker slot count**: number of parallel worker slots (`w1..wN`, default `2`).
 5. **Checks & gate**: confirm or adjust discovered `fast_cmd`, `gate_cmd`, optional `gate_success_regex` (proving tests ran), and timeout.
 6. **Exclusive heavy/bench lock**: none (default) or a named exclusive lock (e.g., `heavy-build`, `gpu-bench`)?
 7. **Optional bootstrap hook**: none (default) or relative path under `.refinery/hooks/post_prepare.*` for post-checkout slot setup (venv/env link)?

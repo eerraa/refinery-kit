@@ -194,6 +194,56 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
         self.assertNotEqual(r_topo.returncode, 0)
         self.assertIn('active leases', r_topo.stderr)
 
+    def test_render_drops_staging_slot_and_updates_legacy_config(self):
+        repo = os.path.join(self.tmp, 'nostg-init')
+        init_repo(repo)
+        answers = {
+            'repo_name': 'nostg-init',
+            'mode': 'team',
+            'default_branch': 'main',
+            'integration_branch': 'main',
+            'worktrees_dir': '.refinery/worktrees',
+            'worker_slots': ['w1', 'w2'],
+            'staging_slot': 'staging',
+            'fast_cmd': 'python -B -m unittest',
+            'gate_cmd': 'python -B -m unittest -v',
+        }
+        ans_path = os.path.join(self.tmp, 'nostg-ans.json')
+        with open(ans_path, 'w', encoding='utf-8') as f:
+            json.dump(answers, f)
+
+        r_dry = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--dry-run')
+        self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+        self.assertNotIn('staging_slot', r_dry.stdout)
+        ph = [l.split('=', 1)[1] for l in r_dry.stdout.splitlines() if l.startswith('PLAN_HASH=')][0]
+        r_app = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--apply', '--plan-hash', ph)
+        self.assertEqual(r_app.returncode, 0, r_app.stderr)
+
+        cfg_path = os.path.join(repo, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+        self.assertNotIn('staging_slot', cfg)
+        self.assertEqual(cfg['worker_slots'], ['w1', 'w2'])
+        with open(os.path.join(repo, '.refinery', 'profile.md'), encoding='utf-8') as f:
+            self.assertNotIn('staging', f.read().lower())
+
+        # Legacy 2.0.x / 3.0.0 config containing staging_slot: non-topology --update succeeds even while a worker slot is leased.
+        cfg['staging_slot'] = 'staging'
+        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(cfg, f, indent=2)
+            f.write('\n')
+        git(repo, 'add', '.refinery')
+        git(repo, 'commit', '-m', 'chore: add legacy refinery config')
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'init').returncode, 0)
+        head = git(repo, 'rev-parse', 'HEAD')
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', head, '--ticket', 'T1', '--reserve').returncode, 0)
+
+        answers['fast_cmd'] = 'python -B -m unittest -q'
+        with open(ans_path, 'w', encoding='utf-8') as f:
+            json.dump(answers, f)
+        r_upd = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--dry-run', '--update')
+        self.assertEqual(r_upd.returncode, 0, r_upd.stdout + r_upd.stderr)
+
     def test_render_refuses_todo_placeholders_and_line_cap_overflow_and_custom_nested_ignore(self):
         repo = os.path.join(self.tmp, 'capdemo')
         init_repo(repo)

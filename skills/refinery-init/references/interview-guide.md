@@ -9,7 +9,7 @@ Keep the interview to **one concise message** covering only unresolved decisions
 | 1 | **Mode** (`team` vs `private`) | User passed `--team` or `--private`, or `--update` preserves existing `config.json` mode | `team` for owned repos; `private` when you cannot commit `.refinery/` |
 | 2 | **Worktree placement** | No `has_primary_node_modules` AND zero unproven `scanner_collisions` AND `team` mode | `../<repo>-refinery-worktrees` when `<primary>/node_modules` exists or a scanner collision cannot be excluded; otherwise `.refinery/worktrees` |
 | 3 | **Integration branch** | User specified branch or `--update` keeps current topology | `<default_branch>` for simple repos; dedicated `dev`/`integration` branch for multi-stage milestone repos |
-| 4 | **Worker slots** | User specified count or `--update` keeps current slots | `["w1", "w2"]` (+ fixed `staging`) |
+| 4 | **Worker slots** | User specified count or `--update` keeps current slots | `["w1", "w2"]` |
 | 5 | **Fast check & Gate commands** | User explicitly supplied both commands | Use commands discovered from `package.json`/`pyproject.toml`/`Cargo.toml`/`go.mod`/`Makefile`/CI; suggest a `gate_success_regex` (e.g., `passed\|PASS\|ok`) so 0-test exit-0 runs cannot pass silently |
 | 6 | **Exclusive lock** | Small pure-software repo with fast isolated tests (confirm `null` alongside Q5) | `null` (or `"heavy"` for single-GPU, heavy native compiler, or hardware bench) |
 | 7 | **Post-prepare hook** | No setup script or env template discovered | `null` (only configure if fresh worktrees need deterministic bootstrap; ignore linked symlinks/junctions in `.gitignore` without a trailing `/`) |

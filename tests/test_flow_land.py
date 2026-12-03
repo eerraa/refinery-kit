@@ -20,7 +20,7 @@ NOTES = {'notes.md': '# Notes\n'}
 
 
 class TestFlowLand(unittest.TestCase):
-    # The fixture and helpers of test_flow.TestFlow (a team repo with slots w1, w2 and staging, and a t3-code RUN_START whose
+    # The fixture and helpers of test_flow.TestFlow (a team repo with slots w1 and w2, and a t3-code RUN_START whose
     # Lead is gemini-pro), bound as functions so that TestFlow's own tests are not collected here a second time.
     setUp, ok, flow, json_file, contract_obj, plan, commit, verdict, snap, rows, queue, next_fields = (
         vars(tf.TestFlow)[n] for n in ('setUp', 'ok', 'flow', 'json_file', 'contract_obj', 'plan', 'commit', 'verdict', 'snap',

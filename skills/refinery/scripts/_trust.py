@@ -21,15 +21,13 @@ def resolve_worktrees_dir(primary, cfg):
 
 def configured_slots(cfg):
     workers = list(cfg.get('worker_slots') or ['w1', 'w2'])
-    staging = str(cfg.get('staging_slot') or 'staging')
-    names = [staging] + [w for w in workers if w != staging]
     seen = {}
-    for n in names:
+    for n in workers:
         low = n.lower()
         if low in seen:
             fail(f'case-colliding configured slots {seen[low]!r} and {n!r}')
         seen[low] = n
-    return names
+    return workers
 
 
 def validate_protected_branches(cfg):

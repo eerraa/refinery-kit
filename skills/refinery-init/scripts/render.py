@@ -20,7 +20,7 @@ PLACEHOLDER_RE = re.compile(r'\b(TODO|TBD|FIXME)\b|<fill-in>', re.I)
 HOME_PATH_RE = re.compile(r'(?:(?i:\b[A-Za-z]:[\\/]Users[\\/][^\\/\s]+)|/Users/(?!\*)[^/\s]+|/home/(?!\*)[^/\s]+)')
 MAX_PROFILE_LINES = 100
 MAX_ENVELOPE_LINES = 40
-TOPOLOGY_KEYS = ('mode', 'default_branch', 'integration_branch', 'worktrees_dir', 'worker_slots', 'staging_slot')
+TOPOLOGY_KEYS = ('mode', 'default_branch', 'integration_branch', 'worktrees_dir', 'worker_slots')
 EXCLUDE_BEGIN = '# >>> refinery-kit private >>>'
 EXCLUDE_END = '# <<< refinery-kit private <<<'
 GITIGNORE_BEGIN = '# >>> refinery-kit >>>'
@@ -58,7 +58,7 @@ def _normalize_answers(answers, primary, existing_cfg=None):
     slots = answers.get('worker_slots') if 'worker_slots' in answers else ex.get('worker_slots', ['w1', 'w2'])
     if not isinstance(slots, list) or not slots:
         fail('worker_slots must be a non-empty list (e.g. ["w1", "w2"])')
-    seen_low = {'staging': 'staging'}
+    seen_low = {}
     for s in slots:
         if not isinstance(s, str) or not re.match(r'^[A-Za-z0-9_-]+$', s):
             fail(f'invalid slot name {s!r}')
@@ -95,7 +95,7 @@ def _normalize_answers(answers, primary, existing_cfg=None):
         'repo_name': str(answers.get('repo_name') or os.path.basename(primary.rstrip('/\\')) or 'repo').strip(),
         'mode': mode, 'default_branch': default_br, 'integration_branch': integ_br,
         'protected_branches': list(pb), 'worktrees_dir': wt_dir,
-        'worker_slots': list(slots), 'staging_slot': 'staging',
+        'worker_slots': list(slots),
         'fast_cmd': fast_cmd, 'gate_cmd': gate_cmd, 'gate_script': gate_script,
         'gate_success_regex': gate_regex,
         'gate_timeout_seconds': int(answers.get('gate_timeout_seconds') or ex_chk.get('gate_timeout_seconds') or 900),

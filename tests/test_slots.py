@@ -145,6 +145,116 @@ class TestSlotsAndPromotion(unittest.TestCase):
         r = run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', base, '--force-reset-unpromoted', '--discard-dirty')
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_drop_staging_slot_init_check_and_legacy_compat(self):
+        # 1) Fresh repository: slots.py init creates only worker_slots, no staging worktree or lease, and check --strict passes cleanly.
+        repo = make_team_repo(self.tmp, name='freshdemo')
+        with open(os.path.join(repo, '.refinery', 'config.json'), encoding='utf-8') as f:
+            cfg = json.load(f)
+        self.assertNotIn('staging_slot', cfg)
+
+        r_init = run_py(SLOTS_PY, '--repo', repo, 'init')
+        self.assertEqual(r_init.returncode, 0, r_init.stdout + r_init.stderr)
+        self.assertIn('slots=w1,w2 created=w1,w2', r_init.stdout)
+        self.assertNotIn('staging', r_init.stdout)
+
+        wt_root = os.path.join(repo, '.refinery', 'worktrees')
+        self.assertEqual(sorted(os.listdir(wt_root)), ['w1', 'w2'])
+        self.assertFalse(os.path.exists(os.path.join(wt_root, 'staging')))
+        branches = git(repo, 'branch', '--format=%(refname:short)').splitlines()
+        self.assertNotIn('slot/staging', branches)
+        self.assertIn('slot/w1', branches)
+        self.assertIn('slot/w2', branches)
+
+        sdir = os.path.join(repo, '.refinery', 'state')
+        q = self._read_queue(sdir)
+        self.assertEqual(sorted(q['slots'].keys()), ['w1', 'w2'])
+
+        r_chk = run_py(CHECK_PY, '--repo', repo, '--strict', '--json')
+        self.assertEqual(r_chk.returncode, 0, r_chk.stdout + r_chk.stderr)
+        chk = json.loads(r_chk.stdout)
+        self.assertTrue(chk['ok'])
+        self.assertEqual(chk['errors'], [])
+        self.assertEqual(chk['warnings'], [])
+
+        base = git(repo, 'rev-parse', 'HEAD')
+        for cmd in (
+            ('prepare', 'staging', '--base', base, '--ticket', 'T1', '--reserve'),
+            ('release', 'staging', '--reason', 'nope'),
+            ('receipt', 'staging', '--task-id', 't1', '--worker-sha', base),
+        ):
+            r_ref = run_py(SLOTS_PY, '--repo', repo, *cmd)
+            self.assertNotEqual(r_ref.returncode, 0, cmd)
+            self.assertIn('not in configured slots', r_ref.stderr)
+
+        # 2) Legacy 2.0.x / 3.0.0 repo with staging_slot in config.json AND an existing staging worktree:
+        #    slots.py init leaves the staging worktree untouched and does not lease it; check.py --strict passes (at most a hands-off warning).
+        legacy = make_team_repo(self.tmp, name='legacystaging')
+        lcfg_path = os.path.join(legacy, '.refinery', 'config.json')
+        with open(lcfg_path, encoding='utf-8') as f:
+            lcfg = json.load(f)
+        lcfg['staging_slot'] = 'staging'
+        with open(lcfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(lcfg, f, indent=2)
+            f.write('\n')
+        git(legacy, 'add', '.refinery/config.json')
+        git(legacy, 'commit', '-m', 'chore: legacy config with staging_slot')
+
+        stg_dir = os.path.join(legacy, '.refinery', 'worktrees', 'staging')
+        os.makedirs(os.path.dirname(stg_dir), exist_ok=True)
+        git(legacy, 'worktree', 'add', '-b', 'slot/staging', stg_dir, 'HEAD')
+        with open(os.path.join(stg_dir, 'legacy_commit.txt'), 'w', encoding='utf-8') as f:
+            f.write('from older version\n')
+        git(stg_dir, 'add', 'legacy_commit.txt')
+        git(stg_dir, 'commit', '-m', 'legacy staging commit')
+        stg_head_before = git(stg_dir, 'rev-parse', 'HEAD')
+        untracked = os.path.join(stg_dir, 'local_notes.txt')
+        with open(untracked, 'w', encoding='utf-8') as f:
+            f.write('keep untouched\n')
+
+        r_linit = run_py(SLOTS_PY, '--repo', legacy, 'init')
+        self.assertEqual(r_linit.returncode, 0, r_linit.stdout + r_linit.stderr)
+        self.assertIn('slots=w1,w2', r_linit.stdout)
+        self.assertEqual(git(stg_dir, 'rev-parse', 'HEAD'), stg_head_before)
+        self.assertEqual(git(stg_dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'slot/staging')
+        with open(untracked, encoding='utf-8') as f:
+            self.assertEqual(f.read(), 'keep untouched\n')
+
+        lsdir = os.path.join(legacy, '.refinery', 'state')
+        lq = self._read_queue(lsdir)
+        self.assertEqual(sorted(lq['slots'].keys()), ['w1', 'w2'])
+
+        r_lchk = run_py(CHECK_PY, '--repo', legacy, '--strict', '--json')
+        self.assertEqual(r_lchk.returncode, 0, r_lchk.stdout + r_lchk.stderr)
+        lchk = json.loads(r_lchk.stdout)
+        self.assertTrue(lchk['ok'])
+        self.assertEqual(lchk['errors'], [])
+        self.assertEqual(len(lchk['warnings']), 1)
+        self.assertIn('hands-off', lchk['warnings'][0])
+        self.assertIn('staging', lchk['warnings'][0])
+        self.assertEqual(git(stg_dir, 'rev-parse', 'HEAD'), stg_head_before)
+        with open(untracked, encoding='utf-8') as f:
+            self.assertEqual(f.read(), 'keep untouched\n')
+
+        # Legacy QUEUE.json that also holds a staging entry still passes check.py --strict and slots.py init leaves it untouched.
+        lq['slots']['staging'] = {'status': 'IDLE', 'ticket_id': None, 'reason': 'init'}
+        with open(os.path.join(lsdir, 'QUEUE.json'), 'w', encoding='utf-8') as f:
+            json.dump(lq, f, indent=2)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', legacy, 'init').returncode, 0)
+        r_lchk2 = run_py(CHECK_PY, '--repo', legacy, '--strict', '--json')
+        self.assertEqual(r_lchk2.returncode, 0, r_lchk2.stdout + r_lchk2.stderr)
+        self.assertTrue(json.loads(r_lchk2.stdout)['ok'])
+
+        # 3) Legacy config whose staging_slot collides with a worker slot is ignored rather than failing configured_slots.
+        lcfg['staging_slot'] = 'W1'
+        with open(lcfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(lcfg, f, indent=2)
+            f.write('\n')
+        git(legacy, 'add', '.refinery/config.json')
+        git(legacy, 'commit', '-m', 'chore: staging_slot ignored even if colliding')
+        r_lchk3 = run_py(CHECK_PY, '--repo', legacy, '--strict', '--json')
+        self.assertEqual(r_lchk3.returncode, 0, r_lchk3.stdout + r_lchk3.stderr)
+        self.assertTrue(json.loads(r_lchk3.stdout)['ok'])
+
     def test_gate_isolation_regex_and_sibling_placement(self):
         # Gate runs under resolved sibling worktrees_dir/.gate-tmp/ and checks success_regex
         repo = make_team_repo(
@@ -204,13 +314,11 @@ class TestSlotsAndPromotion(unittest.TestCase):
             self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', f'ticket={tid}', f'task_id={rtid}', 'status=APPROVED').returncode, 0)
             self.assertEqual(run_py(CP_PY, sdir, 'event', 'REVIEW', f'ticket={tid}', f'task_id={rtid}', f'candidate_sha={sha}', 'verdict=APPROVED').returncode, 0)
 
-        # Build clean --no-ff wave on staging
-        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'staging', '--base', base, '--ticket', 'WAVE', '--reserve').returncode, 0)
-        stg = os.path.join(repo, '.refinery', 'worktrees', 'staging')
-        git(stg, 'merge', '--no-ff', sha1, '-m', 'merge T1')
-        git(stg, 'merge', '--no-ff', sha2, '-m', 'merge T2')
-        wave_sha = git(stg, 'rev-parse', 'HEAD')
-        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'release', 'staging', '--reason', 'wave built').returncode, 0)
+        # Build clean --no-ff wave without a worktree (matching flow.py land)
+        t1 = git(repo, 'merge-tree', '--write-tree', base, sha1).splitlines()[0]
+        m1 = git(repo, 'commit-tree', t1, '-p', base, '-p', sha1, '-m', 'merge T1')
+        t2 = git(repo, 'merge-tree', '--write-tree', m1, sha2).splitlines()[0]
+        wave_sha = git(repo, 'commit-tree', t2, '-p', m1, '-p', sha2, '-m', 'merge T2')
 
         # Gate wave with exact T1=sha1,T2=sha2 map
         r = run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', wave_sha, '--base', base, '--tickets', f'T1={sha1},T2={sha2}')
@@ -1361,8 +1469,8 @@ class TestSlotsAndPromotion(unittest.TestCase):
         self.assertEqual(r_unk.returncode, 2)
         self.assertIn('not in configured slots', r_unk.stderr)
 
-    def test_receipt_staging_merge_generated_and_pinned_lease(self):
-        repo = make_team_repo(self.tmp, name='rcptstg')
+    def test_receipt_merge_generated_and_pinned_lease(self):
+        repo = make_team_repo(self.tmp, name='rcptmrg')
         sdir = self._bootstrap_and_start(repo)
         base = git(repo, 'rev-parse', 'HEAD')
 
@@ -1387,24 +1495,24 @@ class TestSlotsAndPromotion(unittest.TestCase):
         self.assertEqual(pin_lease['base_sha'], base)
         self.assertEqual(pin_lease['branch'], 'slot/w1')
 
-        # Staging slot: merge commit accepted, commit count matches rev-list --count base..HEAD
-        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'staging', '--base', base, '--ticket', 'WAVE', '--reserve').returncode, 0)
-        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=WAVE', 'task_id=tw-wave', 'role=integrator', 'model=openai/gpt-pro', 'slot=staging').returncode, 0)
-        stg = os.path.join(repo, '.refinery', 'worktrees', 'staging')
-        git(stg, 'merge', '--no-ff', '--no-commit', sha1)
-        with open(os.path.join(stg, 'manifest.gen.txt'), 'w', encoding='utf-8') as f:
-            f.write('regenerated on staging\n')
-        git(stg, 'add', 'manifest.gen.txt')
-        git(stg, 'commit', '-m', 'merge T1 with manifest')
-        wave_sha = git(stg, 'rev-parse', 'HEAD')
+        # Worker slot w2: merge commit accepted, commit count matches rev-list --count base..HEAD
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w2', '--base', base, '--ticket', 'WAVE', '--reserve').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=WAVE', 'task_id=tw-wave', 'role=integrator', 'model=openai/gpt-pro', 'slot=w2').returncode, 0)
+        w2 = os.path.join(repo, '.refinery', 'worktrees', 'w2')
+        git(w2, 'merge', '--no-ff', '--no-commit', sha1)
+        with open(os.path.join(w2, 'manifest.gen.txt'), 'w', encoding='utf-8') as f:
+            f.write('regenerated on w2\n')
+        git(w2, 'add', 'manifest.gen.txt')
+        git(w2, 'commit', '-m', 'merge T1 with manifest')
+        wave_sha = git(w2, 'rev-parse', 'HEAD')
         expected_commits = git(repo, 'rev-list', '--count', f'{base}..{wave_sha}')
         self.assertEqual(expected_commits, '2')
 
-        r_stg = run_py(SLOTS_PY, '--repo', repo, 'receipt', 'staging', '--task-id', 'tw-wave', '--worker-sha', wave_sha)
-        self.assertEqual(r_stg.returncode, 0, r_stg.stdout + r_stg.stderr)
-        self.assertIn(f'commits={expected_commits}', r_stg.stdout)
-        self.assertIn('manifest.gen.txt', r_stg.stdout)
-        self.assertEqual(self._read_queue(sdir)['slots']['staging']['status'], 'IDLE')
+        r_mrg = run_py(SLOTS_PY, '--repo', repo, 'receipt', 'w2', '--task-id', 'tw-wave', '--worker-sha', wave_sha)
+        self.assertEqual(r_mrg.returncode, 0, r_mrg.stdout + r_mrg.stderr)
+        self.assertIn(f'commits={expected_commits}', r_mrg.stdout)
+        self.assertIn('manifest.gen.txt', r_mrg.stdout)
+        self.assertEqual(self._read_queue(sdir)['slots']['w2']['status'], 'IDLE')
 
     def test_receipt_lease_base_and_branch_ownership(self):
         repo = make_team_repo(self.tmp, name='rcptlease')
@@ -1785,7 +1893,6 @@ class TestSlotsAndPromotion(unittest.TestCase):
         base = git(repo, 'rev-parse', 'HEAD')
         w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
         w2 = os.path.join(repo, '.refinery', 'worktrees', 'w2')
-        stg = os.path.join(repo, '.refinery', 'worktrees', 'staging')
         l_path = os.path.join(sdir, 'MERGE_LEDGER.jsonl')
 
         # 1) Promote T1 (candidate_sha == sha1) on main.
@@ -1821,16 +1928,13 @@ class TestSlotsAndPromotion(unittest.TestCase):
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=T2', 'task_id=r2', 'status=APPROVED').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'REVIEW', 'ticket=T2', 'task_id=r2', f'candidate_sha={sha2}', 'verdict=APPROVED').returncode, 0)
 
-        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'staging', '--base', sha1, '--ticket', 'WAVE', '--reserve').returncode, 0)
-        git(stg, 'merge', '--no-ff', sha2, '-m', 'merge T2')
-        wave_sha = git(stg, 'rev-parse', 'HEAD')
-        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'release', 'staging', '--reason', 'wave merged').returncode, 0)
+        mt = git(repo, 'merge-tree', '--write-tree', sha1, sha2).splitlines()[0]
+        wave_sha = git(repo, 'commit-tree', mt, '-p', sha1, '-p', sha2, '-m', 'merge T2')
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', wave_sha, '--base', sha1, '--tickets', f'T2={sha2}').returncode, 0)
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'promote', '--candidate', wave_sha, '--expected-head', sha1, '--tickets', f'T2={sha2}').returncode, 0)
 
-        # Leave w2 pointing at sha2_anc (an ancestor of ticket commit sha2) and staging at base so no other branch holds sha2/wave_sha.
+        # Leave w2 pointing at sha2_anc (an ancestor of ticket commit sha2) so no other branch holds sha2/wave_sha.
         git(w2, 'reset', '--hard', sha2_anc)
-        git(stg, 'reset', '--hard', base)
 
         # 3) Replace main with a single squash commit on top of base: none of sha1, sha2_anc, sha2, wave_sha is reachable from main!
         wave_tree = git(repo, 'rev-parse', f'{wave_sha}^{{tree}}')
@@ -1898,19 +2002,19 @@ class TestSlotsAndPromotion(unittest.TestCase):
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=T1', 'task_id=r1', 'status=APPROVED').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'REVIEW', 'ticket=T1', 'task_id=r1', f'candidate_sha={sha1}', 'verdict=APPROVED').returncode, 0)
 
-        # Build an extra non-merge commit on top of a merge on staging and record an APPROVED cross-family WAVE review for it
-        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'staging', '--base', base, '--ticket', 'WAVE', '--reserve').returncode, 0)
-        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=WAVE', 'task_id=twave', 'role=implementation', 'model=gemini-pro', 'slot=staging').returncode, 0)
-        stg = os.path.join(repo, '.refinery', 'worktrees', 'staging')
-        git(stg, 'merge', '--no-ff', sha1, '-m', 'merge T1')
-        clean_merge = git(stg, 'rev-parse', 'HEAD')
-        with open(os.path.join(stg, 'hand_edit.txt'), 'w', encoding='utf-8') as f:
+        # Build an extra non-merge commit on top of a merge on w2 and record an APPROVED cross-family WAVE review for it
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w2', '--base', base, '--ticket', 'WAVE', '--reserve').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=WAVE', 'task_id=twave', 'role=implementation', 'model=gemini-pro', 'slot=w2').returncode, 0)
+        w2 = os.path.join(repo, '.refinery', 'worktrees', 'w2')
+        git(w2, 'merge', '--no-ff', sha1, '-m', 'merge T1')
+        clean_merge = git(w2, 'rev-parse', 'HEAD')
+        with open(os.path.join(w2, 'hand_edit.txt'), 'w', encoding='utf-8') as f:
             f.write('extra hand edit\n')
-        git(stg, 'add', 'hand_edit.txt')
-        git(stg, 'commit', '-m', 'chore: extra hand edit')
-        wsha = git(stg, 'rev-parse', 'HEAD')
-        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'receipt', 'staging', '--task-id', 'twave', '--worker-sha', wsha).returncode, 0)
-        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=WAVE', 'task_id=rwave', 'role=review', 'model=openai/gpt-pro', 'slot=staging-readonly', f'review_sha={wsha}').returncode, 0)
+        git(w2, 'add', 'hand_edit.txt')
+        git(w2, 'commit', '-m', 'chore: extra hand edit')
+        wsha = git(w2, 'rev-parse', 'HEAD')
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'receipt', 'w2', '--task-id', 'twave', '--worker-sha', wsha).returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=WAVE', 'task_id=rwave', 'role=review', 'model=openai/gpt-pro', 'slot=w2-readonly', f'review_sha={wsha}').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=WAVE', 'task_id=rwave', 'status=APPROVED').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'REVIEW', 'ticket=WAVE', 'task_id=rwave', f'candidate_sha={wsha}', 'verdict=APPROVED').returncode, 0)
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', wsha, '--base', base, '--tickets', f'T1={sha1}').returncode, 0)
@@ -1926,16 +2030,16 @@ class TestSlotsAndPromotion(unittest.TestCase):
         self.assertEqual(git(repo, 'rev-parse', 'HEAD'), base)
 
         # 3) Candidate whose merge commit alters the merge-tree result is also refused even with APPROVED WAVE review
-        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'staging', '--base', base, '--ticket', 'WAVE', '--reserve', '--force-reset-unpromoted').returncode, 0)
-        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=WAVE', 'task_id=twave2', 'role=implementation', 'model=gemini-pro', 'slot=staging').returncode, 0)
-        git(stg, 'merge', '--no-ff', '--no-commit', sha1)
-        with open(os.path.join(stg, 'altered.txt'), 'w', encoding='utf-8') as f:
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w2', '--base', base, '--ticket', 'WAVE', '--reserve', '--force-reset-unpromoted').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=WAVE', 'task_id=twave2', 'role=implementation', 'model=gemini-pro', 'slot=w2').returncode, 0)
+        git(w2, 'merge', '--no-ff', '--no-commit', sha1)
+        with open(os.path.join(w2, 'altered.txt'), 'w', encoding='utf-8') as f:
             f.write('altered merge tree\n')
-        git(stg, 'add', 'altered.txt')
-        git(stg, 'commit', '-m', 'merge T1 with hand edit')
-        altered_merge = git(stg, 'rev-parse', 'HEAD')
-        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'receipt', 'staging', '--task-id', 'twave2', '--worker-sha', altered_merge).returncode, 0)
-        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=WAVE', 'task_id=rwave2', 'role=review', 'model=openai/gpt-pro', 'slot=staging-readonly', f'review_sha={altered_merge}').returncode, 0)
+        git(w2, 'add', 'altered.txt')
+        git(w2, 'commit', '-m', 'merge T1 with hand edit')
+        altered_merge = git(w2, 'rev-parse', 'HEAD')
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'receipt', 'w2', '--task-id', 'twave2', '--worker-sha', altered_merge).returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'DISPATCH', 'ticket=WAVE', 'task_id=rwave2', 'role=review', 'model=openai/gpt-pro', 'slot=w2-readonly', f'review_sha={altered_merge}').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'RECEIPT', 'ticket=WAVE', 'task_id=rwave2', 'status=APPROVED').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'REVIEW', 'ticket=WAVE', 'task_id=rwave2', f'candidate_sha={altered_merge}', 'verdict=APPROVED').returncode, 0)
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', altered_merge, '--base', base, '--tickets', f'T1={sha1}').returncode, 0)

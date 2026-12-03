@@ -272,7 +272,7 @@ class TestPackagingAndTriggers(unittest.TestCase):
                    'fast' + ' path', 'fast' + '-path', 'cp.py <state> ' + 'add', 'cp.py <state> ' + 'archive',
                    'cp.py <state> ' + 'detail', 'cp.py ' + 'set', 'cp.py <state> ' + 'set', 'cp.py "<state>" ' + 'set',
                    '--wave' + '-ticket', 'generated' + '_globs', 'rework-past' + '-cap', 'hand-driven' + ' wave',
-                   'wave' + ' integrator']
+                   'wave' + ' integrator', 'staging' + '_slot', 'staging' + ' slot', '`stag' + 'ing`']
         refs = os.path.join(SKILLS_DIR, 'refinery', 'references')
         init_dir = os.path.join(SKILLS_DIR, 'refinery-init')
         paths = [os.path.join(SKILLS_DIR, 'refinery', 'SKILL.md'), os.path.join(SKILLS_DIR, 'refinery', 'agents', 'openai.yaml'),
