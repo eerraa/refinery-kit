@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "comment": "Copy to ~/.config/refinery/roster.json (or set REFINERY_USER_CONFIG) and keep only the harness blocks you use. Arrays are priority order (put your most abundant quota first). Entries are passed verbatim; model family is inferred from each model ID.",
+  "comment": "Copy to ~/.config/refinery/roster.json (or set REFINERY_USER_CONFIG) and keep only the harness blocks you use. Arrays are priority order (put your most abundant quota first). Put in reviewers only models whose reviews have been checked, keep at least two families there, and ensure every worker leaves an eligible cross-family reviewer. Entries are passed verbatim; model family is inferred from each model ID.",
   "harnesses": {
     "t3-code": {
       "note": "Run orchestrator_capabilities to replace placeholder providerInstanceId, model, and options values with your enabled targets (use {} to clear inherited options).",
