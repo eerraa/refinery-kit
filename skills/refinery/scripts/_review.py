@@ -142,7 +142,11 @@ def _json_id_eq(a, b):
 
 
 def writer_families(rows, ticket):
-    """Return the set of model families from every writer DISPATCH of ticket and every RECEIPT paired with one."""
+    """Return the set of model families from every writing round of ticket.
+
+    Includes every non-read-only writer-role DISPATCH (and paired RECEIPTs), plus any
+    read_only writer-role DISPATCH once a paired RECEIPT names a full 40-hex worker_sha.
+    """
     if not isinstance(ticket, str) or not ticket.strip():
         return set()
     fams = set()
@@ -153,27 +157,48 @@ def writer_families(rows, ticket):
             continue
         ev = r.get('event')
         if ev == 'DISPATCH':
-            is_writer = role_kind(r.get('role')) not in NON_AUTHOR_ROLES and not r.get('read_only')
+            is_writer_role = role_kind(r.get('role')) not in NON_AUTHOR_ROLES
             tid = r.get('task_id')
-            if is_writer:
+            if is_writer_role and not r.get('read_only'):
                 fam = _model_field(r)
                 idx = len(disps)
                 disps.append(fam is not None)
                 if fam is not None:
                     fams.add(fam)
                 if isinstance(tid, str):
-                    latest_disp[tid] = (True, idx)
+                    latest_disp[tid] = ('writer', idx)
+            elif is_writer_role and isinstance(tid, str):
+                latest_disp[tid] = ('ro_writer', _model_field(r), [])
             elif isinstance(tid, str):
-                latest_disp[tid] = (False, None)
+                latest_disp[tid] = ('non_writer', None)
         elif ev == 'RECEIPT':
             tid = r.get('task_id')
             if isinstance(tid, str) and tid in latest_disp:
-                is_writer, idx = latest_disp[tid]
-                if is_writer:
+                entry = latest_disp[tid]
+                if entry[0] == 'writer':
+                    idx = entry[1]
                     fam = _model_field(r)
                     if fam is not None:
                         fams.add(fam)
                         disps[idx] = True
+                elif entry[0] == 'ro_writer':
+                    disp_fam, prior_fams = entry[1], entry[2]
+                    fam = _model_field(r)
+                    if is_full_sha(r.get('worker_sha')):
+                        idx = len(disps)
+                        has_model = disp_fam is not None
+                        if disp_fam is not None:
+                            fams.add(disp_fam)
+                        for pf in prior_fams:
+                            fams.add(pf)
+                            has_model = True
+                        if fam is not None:
+                            fams.add(fam)
+                            has_model = True
+                        disps.append(has_model)
+                        latest_disp[tid] = ('writer', idx)
+                    elif fam is not None:
+                        prior_fams.append(fam)
     if any(not has_model for has_model in disps):
         fams.add('unknown')
     return fams
@@ -283,7 +308,8 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
         return None, f'no matching same-ticket writer DISPATCH+RECEIPT for ticket {ticket!r} at {cand_norm[:12]}'
 
     full_prefix_rows = row_list[:prefix_len]
-    writer_fams = writer_families(full_prefix_rows, ticket)
+    prefix_writer_fams = writer_families(full_prefix_rows, ticket)
+    writer_fams = writer_families(row_list, ticket) if pending_review is None else set(prefix_writer_fams)
     chain_runs = [review_rs]
     for di, w_disp, ri, w_rcpt in writer_pairs:
         dm_fam = _model_field(w_disp)
@@ -291,8 +317,10 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
         if dm_fam is None and rm_fam is None:
             return None, f'writer DISPATCH {w_disp.get("task_id")!r} missing model'
         if dm_fam is not None:
+            prefix_writer_fams.add(dm_fam)
             writer_fams.add(dm_fam)
         if rm_fam is not None:
+            prefix_writer_fams.add(rm_fam)
             writer_fams.add(rm_fam)
         chain_runs.append(gov_run[di])
         chain_runs.append(gov_run[ri])
@@ -357,6 +385,13 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
     if rr_fam is not None:
         rev_fams.add(rr_fam)
     rev_known = bool(rev_fams) and 'unknown' not in rev_fams
+    prefix_writer_known = bool(prefix_writer_fams) and 'unknown' not in prefix_writer_fams
+    prefix_indep = (
+        chain_all_full
+        and prefix_writer_known
+        and rev_known
+        and prefix_writer_fams.isdisjoint(rev_fams)
+    )
     computed_indep = (
         chain_all_full
         and writer_known
@@ -365,14 +400,14 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
     )
 
     claimed = rev.get('family_independent')
-    if claimed is True and not computed_indep:
+    if claimed is True and not prefix_indep:
         author_part = (
             f'author_family={author_family!r}'
             if len(author_families) == 1
             else f'author_families={author_families!r}'
         )
         return None, (
-            f'refused forged family_independent=true on harness={harness!r} '
+            f'refused forged family_independent=true for ticket {ticket!r} on harness={harness!r} '
             f'({author_part}, reviewer_family={reviewer_family!r})'
         )
 
@@ -390,7 +425,7 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
         )
         extra = '; degraded run in chain' if not chain_all_full else ''
         return None, (
-            f'Full harness {req_harness!r} requires family_independent=true '
+            f'Full harness {req_harness!r} requires family_independent=true for ticket {ticket!r} '
             f'({author_part}, reviewer={reviewer_family!r}{extra})'
         )
 
@@ -415,8 +450,9 @@ def resolve_review(rows, ticket, candidate_sha, *, pending_review=None, require_
     When `pending_review` is supplied (during REVIEW event append), validates `pending_review`
     under the latest RUN_START against chain rows in `rows` (which strictly precede it).
     When `pending_review` is None (during promote), locates the latest REVIEW event for
-    (ticket, candidate_sha) across the whole ledger and validates it under the RUN_START
-    that most recently precedes it against chain rows that preceded that REVIEW event.
+    (ticket, candidate_sha) across the whole ledger and validates its provenance under the
+    RUN_START that most recently precedes it against chain rows that preceded that REVIEW
+    event, while computing writer families from every ledger row recorded up to promotion.
     """
     try:
         return _resolve_review_impl(

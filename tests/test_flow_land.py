@@ -970,6 +970,82 @@ class TestFlowLand(unittest.TestCase):
         self.assertIn('  ruling R2=fail: add a negative case', c1_details)
         self.assertIn('  ruling F1=pass: callers pass ints only', c1_details)
 
+    def test_post_approval_writer_and_readonly_worker_sha_rounds(self):
+        # 1) On a Full host, C1 is built by openai (sha_x), reviewed and approved by claude (READY).
+        #    A post-approval writer DISPATCH in claude's family makes both slots.py promote and flow.py land refuse,
+        #    naming C1 and leaving main unchanged.
+        sha_x = self.ready('C1', SUB, slot='w1', mode=('--model', 'openai/gpt-pro'))
+        ledger_path = os.path.join(self.sdir, 'MERGE_LEDGER.jsonl')
+        with open(ledger_path, 'rb') as f:
+            ready_ledger = f.read()
+
+        # Post-approval writer DISPATCH in reviewer's family (claude).
+        self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'DISPATCH', 'ticket=C1', 'task_id=C1-w-after',
+                          'role=implementation', 'model=claude-opus', 'slot=w1'))
+        r_prom = tf.run_py(tf.SLOTS_PY, '--repo', self.repo, 'promote', '--candidate', sha_x,
+                           '--expected-head', self.base, '--ticket', 'C1')
+        self.assertNotEqual(r_prom.returncode, 0)
+        self.assertIn('C1', r_prom.stderr)
+        self.assertEqual(self.head(), self.base)
+
+        r_land = self.flow('land', 'C1')
+        self.assertNotEqual(r_land.returncode, 0)
+        self.assertIn('C1', r_land.stderr)
+        self.assertEqual(self.head(), self.base)
+
+        # Post-approval read_only writer-role DISPATCH in reviewer's family:
+        # without a worker_sha receipt it does not block; once paired with a 40-hex worker_sha receipt it blocks both.
+        with open(ledger_path, 'wb') as f:
+            f.write(ready_ledger)
+        self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'DISPATCH', 'ticket=C1', 'task_id=C1-ro-after',
+                          'role=implementation', 'read_only:=true', 'model=claude-opus', 'slot=w1-readonly'))
+        self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'RECEIPT', 'ticket=C1', 'task_id=C1-ro-after', 'status=OK'))
+        self.ok(self.flow('land', 'C1', '--dry-run'))
+
+        self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'RECEIPT', 'ticket=C1', 'task_id=C1-ro-after',
+                          'status=READY', f'worker_sha={"9" * 40}'))
+        r_prom2 = tf.run_py(tf.SLOTS_PY, '--repo', self.repo, 'promote', '--candidate', sha_x,
+                            '--expected-head', self.base, '--ticket', 'C1')
+        self.assertNotEqual(r_prom2.returncode, 0)
+        self.assertIn('C1', r_prom2.stderr)
+        r_land2 = self.flow('land', 'C1')
+        self.assertNotEqual(r_land2.returncode, 0)
+        self.assertIn('C1', r_land2.stderr)
+        self.assertEqual(self.head(), self.base)
+
+        # 2) Round 1 hand-recorded as read_only writer-role DISPATCH (claude) + RECEIPT naming worker_sha,
+        #    followed by round 2 built by openai: flow.py review and cp.py event REVIEW both refuse claude,
+        #    while a third family (google) approves and lands C2.
+        self.plan('C2', scope=['notes.md'], tests=[])
+        self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'DISPATCH', 'ticket=C2', 'task_id=C2-ro-w1',
+                          'role=implementation', 'read_only:=true', 'model=claude-opus', 'slot=w2'))
+        self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'RECEIPT', 'ticket=C2', 'task_id=C2-ro-w1',
+                          'status=READY', f'worker_sha={"a" * 40}'))
+        self.ok(self.flow('start', 'C2', '--slot', 'w2', '--base', 'main', '--model', 'openai/gpt-pro'))
+        sha2 = self.commit(NOTES, wt=self.wt('w2'))
+        self.ok(self.flow('submit', 'C2', '--sha', sha2))
+
+        r_rev_flow = self.flow('review', 'C2', '--model', 'claude-sonnet')
+        self.assertNotEqual(r_rev_flow.returncode, 0)
+        self.assertIn('claude', r_rev_flow.stderr)
+
+        self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'DISPATCH', 'ticket=C2', 'task_id=C2-r-hand',
+                          'role=review', 'model=claude-sonnet', 'slot=w2-readonly', f'review_sha={sha2}'))
+        self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'RECEIPT', 'ticket=C2', 'task_id=C2-r-hand', 'status=APPROVED'))
+        r_rev_cp = tf.run_py(tf.CP_PY, self.sdir, 'event', 'REVIEW', 'ticket=C2', 'task_id=C2-r-hand',
+                             f'candidate_sha={sha2}', 'verdict=APPROVED')
+        self.assertNotEqual(r_rev_cp.returncode, 0)
+        self.assertIn('C2', r_rev_cp.stderr)
+
+        self.ok(self.flow('review', 'C2', '--model', 'gemini-pro'))
+        self.ok(self.verdict('C2', sha2, PASS3))
+        rv = self.rows()[-1]
+        self.assertEqual((rv['verdict'], rv['reviewer_family'], rv['family_independent'], rv['author_families']),
+                         ('APPROVED', 'google', True, ['claude', 'openai']))
+        r_land_ok = self.ok(self.flow('land', 'C2'))
+        self.assertIn(f'[land] C2 PROMOTED target=main candidate={sha2}', r_land_ok.stdout)
+        self.assertEqual(self.head(), sha2)
+
 
 if __name__ == '__main__':
     unittest.main()
