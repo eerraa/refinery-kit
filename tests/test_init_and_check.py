@@ -405,6 +405,188 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
         self.assertIn('app/tools/run_checks.py', data['runner_hints'])
         self.assertNotIn('python3 -m unittest discover -s tests', data['fast_candidates'])
 
+    def test_discover_counts_untracked_files_with_show_untracked_no(self):
+        import importlib.util
+        from unittest import mock
+
+        repo = os.path.join(self.tmp, 'hidden-untracked')
+        init_repo(repo)
+        wt_dir = os.path.join(self.tmp, 'hidden-untracked-wt')
+        git(repo, 'worktree', 'add', '-b', 'slot/w1', wt_dir, 'HEAD')
+        git(repo, 'config', 'status.showUntrackedFiles', 'no')
+
+        r0 = run_py(DISCOVER_PY, '--repo', repo, '--json')
+        self.assertEqual(r0.returncode, 0, r0.stderr)
+        d0 = json.loads(r0.stdout)
+        self.assertEqual(d0['dirty_count'], 0)
+        self.assertEqual({w['is_primary']: w['dirty'] for w in d0['existing_worktrees']}, {True: 0, False: 0})
+
+        with open(os.path.join(repo, 'untracked-primary.txt'), 'w', encoding='utf-8') as f:
+            f.write('primary\n')
+        with open(os.path.join(wt_dir, 'untracked-wt.txt'), 'w', encoding='utf-8') as f:
+            f.write('worktree\n')
+
+        # Raw git status hides both untracked files under status.showUntrackedFiles=no.
+        self.assertEqual(git(repo, 'status', '--porcelain'), '')
+        self.assertEqual(git(wt_dir, 'status', '--porcelain'), '')
+
+        # discover.py counts both untracked files as dirty in primary and linked worktree.
+        r1 = run_py(DISCOVER_PY, '--repo', repo, '--json')
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        d1 = json.loads(r1.stdout)
+        self.assertEqual(d1['dirty_count'], 1)
+        by_primary = {w['is_primary']: w['dirty'] for w in d1['existing_worktrees']}
+        self.assertEqual(by_primary, {True: 1, False: 1})
+
+        # _repo.run_git passes -c status.showUntrackedFiles=all on every git invocation.
+        spec = importlib.util.spec_from_file_location('_init_repo_mod', os.path.join(INIT_SCRIPTS, '_repo.py'))
+        repo_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(repo_mod)
+        fake_proc = subprocess.CompletedProcess(['git'], 0, stdout='', stderr='')
+        with mock.patch.object(repo_mod.subprocess, 'run', return_value=fake_proc) as m_run:
+            repo_mod.run_git(repo, 'status', '--porcelain')
+        argv = m_run.call_args[0][0]
+        self.assertIn('status.showUntrackedFiles=all', argv)
+        idx = argv.index('status.showUntrackedFiles=all')
+        self.assertGreater(idx, 0)
+        self.assertEqual(argv[idx - 1], '-c')
+
+    def test_worker_envelope_four_line_answer_update_and_render_locking(self):
+        import ast
+        import contextlib
+        import hashlib
+        import importlib.util
+        import io
+        from unittest import mock
+
+        repo = os.path.join(self.tmp, 'fit-300')
+        init_repo(repo)
+        answers = {
+            'repo_name': 'fit-300',
+            'mode': 'team',
+            'default_branch': 'main',
+            'integration_branch': 'main',
+            'worktrees_dir': '.refinery/worktrees',
+            'worker_slots': ['w1', 'w2'],
+            'fast_cmd': 'python -m unittest',
+            'gate_cmd': 'python -m unittest -v',
+            'stacks': ['python'],
+        }
+        ans_path = os.path.join(self.tmp, 'fit-ans.json')
+        with open(ans_path, 'w', encoding='utf-8') as f:
+            json.dump(answers, f)
+
+        r_dry = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--dry-run')
+        self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+        ph = [l.split('=', 1)[1] for l in r_dry.stdout.splitlines() if l.startswith('PLAN_HASH=')][0]
+        r_app = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--apply', '--plan-hash', ph)
+        self.assertEqual(r_app.returncode, 0, r_app.stderr)
+        self.assertFalse(os.path.exists(os.path.join(repo, '.refinery', 'state')))
+
+        env_path = os.path.join(repo, '.refinery', 'worker-envelope.md')
+        with open(env_path, encoding='utf-8') as f:
+            env_txt = f.read()
+        env_lines = env_txt.splitlines()
+        # The answer section is a heading and one line, as the 7-field receipt took, so the rendered
+        # envelope keeps the base's 15 lines and the 40-line cap accepts and refuses the same answers.
+        self.assertEqual(len(env_lines), 15)
+        self.assertLessEqual(len(env_lines), 40)
+        self.assertEqual(env_lines[-2], '## Required Answer')
+        answer_line = env_lines[-1]
+        self.assertTrue(answer_line.startswith('Return exactly four lines: '), answer_line)
+        for line in (
+            '`status: READY or BLOCKED`',
+            '`commit: the full 40-hex SHA of the slot HEAD`',
+            '`tests: one line naming the command you ran and its result`',
+            '`concerns: none, or one line each`',
+        ):
+            self.assertIn(line, answer_line)
+        self.assertEqual(env_txt.count('## '), 3)
+        for retired in ('Required Receipt', 'worker_sha', 'changed_files', 'checks_passed', 'open_risks', 'FAILED'):
+            self.assertNotIn(retired, env_txt)
+
+        # Simulate a 2.0.x / 3.0.0 repo with old 7-field worker-envelope.md:
+        # unedited worker-envelope.md is re-rendered on --update; edited profile.md is preserved.
+        old_env = (
+            '# Worker Envelope: fit-300\n\n'
+            '## Required Receipt (<= 500 words)\n'
+            'Report exactly: `status` (`READY`|`BLOCKED`|`FAILED`), `base_sha`, `worker_sha`, `slot`, `changed_files`, `checks_passed`, `open_risks`.\n'
+        )
+        with open(env_path, 'w', encoding='utf-8') as f:
+            f.write(old_env)
+        manifest_path = os.path.join(repo, '.refinery', '.manifest.json')
+        with open(manifest_path, encoding='utf-8') as f:
+            manifest = json.load(f)
+        manifest['files']['worker-envelope.md'] = hashlib.sha256(old_env.encode('utf-8')).hexdigest()
+        with open(manifest_path, 'w', encoding='utf-8') as f:
+            json.dump(manifest, f, indent=2)
+        prof_path = os.path.join(repo, '.refinery', 'profile.md')
+        with open(prof_path, 'a', encoding='utf-8') as f:
+            f.write('\n## Custom Upgrade Note\n- Keep me.\n')
+
+        r_udry = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--dry-run', '--update')
+        self.assertEqual(r_udry.returncode, 0, r_udry.stderr)
+        self.assertIn('PRESERVED_CUSTOMIZED=profile.md', r_udry.stdout)
+        uph = [l.split('=', 1)[1] for l in r_udry.stdout.splitlines() if l.startswith('PLAN_HASH=')][0]
+        r_uapp = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--apply', '--update', '--plan-hash', uph)
+        self.assertEqual(r_uapp.returncode, 0, r_uapp.stderr)
+        with open(prof_path, encoding='utf-8') as f:
+            self.assertIn('Custom Upgrade Note', f.read())
+        with open(env_path, encoding='utf-8') as f:
+            upgraded_env = f.read()
+        self.assertEqual(upgraded_env, env_txt)
+
+        # If worker-envelope.md itself was customized, --update preserves it.
+        with open(env_path, 'a', encoding='utf-8') as f:
+            f.write('\n- Repo-local worker rule.\n')
+        answers['fast_cmd'] = 'python -m unittest -q'
+        with open(ans_path, 'w', encoding='utf-8') as f:
+            json.dump(answers, f)
+        r_u2 = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--dry-run', '--update')
+        self.assertEqual(r_u2.returncode, 0, r_u2.stderr)
+        self.assertIn('worker-envelope.md', [l.split('=', 1)[1] for l in r_u2.stdout.splitlines() if l.startswith('PRESERVED_CUSTOMIZED=')][0].split(','))
+
+        # render.py main holds plan-and-apply once, locking .refinery/state/.cp.lock iff state/ exists.
+        with open(RENDER_PY, encoding='utf-8') as f:
+            tree = ast.parse(f.read(), filename=RENDER_PY)
+        main_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'main')
+        calls = [n.func.id for n in ast.walk(main_fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
+        self.assertEqual(calls.count('_build_plan'), 1)
+        self.assertEqual(calls.count('_apply'), 1)
+
+        spec = importlib.util.spec_from_file_location('_init_render_mod', RENDER_PY)
+        render_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(render_mod)
+        lock_calls = []
+
+        @contextlib.contextmanager
+        def _rec_lock(path, timeout=30.0):
+            lock_calls.append(os.path.realpath(path))
+            yield
+
+        with mock.patch.object(render_mod, 'file_lock', side_effect=_rec_lock):
+            with io.TextIOWrapper(io.BytesIO(), encoding='utf-8') as buf, contextlib.redirect_stdout(buf):
+                rc = render_mod.main(['--repo', repo, '--answers', ans_path, '--dry-run', '--update'])
+            self.assertEqual(rc, 0)
+            self.assertEqual(lock_calls, [])
+
+            state_dir = os.path.join(repo, '.refinery', 'state')
+            os.makedirs(state_dir, exist_ok=True)
+            with io.TextIOWrapper(io.BytesIO(), encoding='utf-8') as buf2, contextlib.redirect_stdout(buf2):
+                rc2 = render_mod.main(['--repo', repo, '--answers', ans_path, '--dry-run', '--update'])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(lock_calls, [os.path.realpath(os.path.join(state_dir, '.cp.lock'))])
+
+        # codex-cli.md PREFLIGHT write-probe creates a unique file (mktemp) in git-dir and removes it.
+        codex_path = os.path.join(REPO_ROOT, 'skills', 'refinery', 'references', 'adapters', 'codex-cli.md')
+        with open(codex_path, encoding='utf-8') as f:
+            codex_doc = f.read()
+        self.assertNotIn(': > "$p"', codex_doc)
+        self.assertNotIn('-$$', codex_doc)
+        self.assertIn('mktemp "$d/', codex_doc)
+        self.assertIn('XXXXXX', codex_doc)
+        self.assertIn('rm ', codex_doc)
+
     def test_nested_node_non_shell_commands_refinery_subdir_gitignore_and_private_home_path(self):
         repo = os.path.join(self.tmp, 'mono-node')
         init_repo(repo)
