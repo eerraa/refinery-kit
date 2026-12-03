@@ -15,8 +15,9 @@
 - Ensure the user's invocation explicitly authorizes subagent delegation if Codex's session policy requires it.
 
 ## 3. Dispatch Signatures (`spawn_agent` v2 — Mandatory `fork_turns: "none"`)
+- Follow [escalation.md](../escalation.md) for writer/reviewer allocation, unavailable runs, fix-round limits, handovers and retries (this host stays single-family with `family_independent=false`).
 - **CRITICAL**: Codex v2 `spawn_agent` defaults to `fork_turns: "all"`, which leaks parent context and violates fresh-context review. **ALWAYS pass `fork_turns: "none"`** on both Writers and Reviewers!
 - Detect whether the active host exposes single-agent (`task_name`, `message`, `fork_turns: "none"`) or batch schema and pass explicit slot absolute paths in `message`.
 - **Writer**: `spawn_agent(task_name="<T>-writer", fork_turns="none", message=<the writer brief path that flow.py start or fix printed>)`.
-- **Independent Reviewer** (mandatory for EVERY change): `spawn_agent(task_name="<T>-review-r<N>", fork_turns="none", message=<read-only guardrail + the review brief path that flow.py review printed + .refinery/review-checklist.md>)`.
+- **Independent Reviewer** (mandatory for EVERY change): `spawn_agent(task_name="<T>-review-r<N>", fork_turns="none", message=<read-only guardrail + the review brief path that flow.py review printed + .refinery/review-checklist.md + writer's concerns>)`.
 - The review chain records `family_independent=false` and requires a distinct reviewer `task_id`, `review_sha == candidate_sha`, and one verdict per review task.

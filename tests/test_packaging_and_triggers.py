@@ -443,6 +443,159 @@ class TestPackagingAndTriggers(unittest.TestCase):
             for term in terms:
                 self.assertIn(term, txt, f'adapter {fn} missing {term!r}')
 
+    def test_documents_state_structure_and_records(self):
+        with open(os.path.join(SKILLS_DIR, 'refinery', 'SKILL.md'), encoding='utf-8') as f:
+            skill_md = f.read()
+        with open(os.path.join(SKILLS_DIR, 'refinery', 'references', 'review.md'), encoding='utf-8') as f:
+            review_md = f.read()
+
+        # D4: SKILL.md word count does not grow past the base (860 words) and drops SHA-pinned private-mode claim.
+        self.assertLessEqual(len(skill_md.split()), 860, f'SKILL.md grew to {len(skill_md.split())} words (max 860)')
+        self.assertNotIn('sha-pinned', skill_md.lower())
+
+        combined = (skill_md + '\n' + review_md).lower()
+        for phrase in (
+            'mode b',
+            'mode a',
+            'first `submit`',
+            'flow.py plan',
+            'without owner decision',
+            'cover the goal and invariants',
+            'base already breaks',
+            'parallel changes must fit one interface, format or state',
+            'command boundary',
+            'mode=a: <reason>',
+            'repairs <change>: <item clause>',
+            'decision lines',
+            'as risks',
+            'never as owner time',
+        ):
+            self.assertIn(phrase, combined, f'Missing structure/records rule in SKILL.md + review.md: {phrase!r}')
+
+        close_section = skill_md.split('## 5. Close', 1)[1].lower()
+        self.assertIn('decision lines', close_section)
+        self.assertIn('risks', close_section)
+        self.assertIn('never as owner time', close_section)
+
+    def test_documents_state_review_method(self):
+        with open(os.path.join(SKILLS_DIR, 'refinery', 'SKILL.md'), encoding='utf-8') as f:
+            skill_md = f.read()
+        with open(os.path.join(SKILLS_DIR, 'refinery', 'references', 'review.md'), encoding='utf-8') as f:
+            review_md = f.read()
+        with open(os.path.join(SKILLS_DIR, 'refinery-init', 'assets', 'review-checklist.md.tmpl'), encoding='utf-8') as f:
+            checklist = f.read()
+
+        sec1 = review_md.split('## 1. Blocking standard', 1)[1].split('## 2.', 1)[0].lower()
+        for phrase in (
+            'wrong outcome',
+            'base commit does not already give',
+            'location',
+            'trigger',
+            'consequence',
+            'defect the base already has is a note',
+        ):
+            self.assertIn(phrase, sec1, f'review.md section 1 missing {phrase!r}')
+
+        rev_low = review_md.lower()
+        for phrase in (
+            'concerns',
+            'coverage gap',
+            '--rule',
+            '--dismiss',
+            'flow.py report',
+            'fresh read-only',
+            'every writer family',
+        ):
+            self.assertIn(phrase, rev_low, f'review.md missing {phrase!r}')
+
+        skill_low = skill_md.lower()
+        self.assertIn('wrong outcome', skill_low)
+        self.assertIn('base commit does not already give', skill_low)
+        self.assertIn('defect the base already has is a note', skill_low)
+
+        close_section = skill_md.split('## 5. Close', 1)[1].lower()
+        self.assertIn('rulings', close_section)
+        self.assertIn('dismissals', close_section)
+
+        chk_low = checklist.lower()
+        self.assertNotIn("applied alongside the `refinery` skill's blocking standard", chk_low)
+        for phrase in (
+            'wrong outcome',
+            'base commit does not already give',
+            'location',
+            'trigger',
+            'consequence',
+            'defect the base commit already has is a note',
+        ):
+            self.assertIn(phrase, chk_low, f'review-checklist.md.tmpl missing {phrase!r}')
+
+    def test_documents_state_allocation_and_limits(self):
+        with open(os.path.join(SKILLS_DIR, 'refinery', 'references', 'escalation.md'), encoding='utf-8') as f:
+            esc = f.read()
+        esc_low = esc.lower()
+        for phrase in (
+            'roster priority',
+            'eligible reviewer',
+            'reviews have been checked',
+            'at least two families',
+            'next reviewer',
+            'waits in `submitted`',
+            'waiting costs only time',
+            'finished commit under its record',
+            'stopped contract as a draft',
+            'no partial code',
+            'before dispatching',
+            'both writer families',
+            '`--self` writer never switches',
+            'hands over to a new session',
+            'run_start',
+            'usage limit',
+            'provider error',
+            'once the limit lifts',
+        ):
+            self.assertIn(phrase, esc_low, f'escalation.md missing allocation/limits rule: {phrase!r}')
+
+        adapters_dir = os.path.join(SKILLS_DIR, 'refinery', 'references', 'adapters')
+        for fn in ('t3-code.md', 'paseo.md', 'claude-code.md', 'codex-cli.md', 'antigravity.md'):
+            with open(os.path.join(adapters_dir, fn), encoding='utf-8') as f:
+                txt = f.read()
+            self.assertIn('../escalation.md', txt, f'adapter {fn} must point to ../escalation.md')
+            self.assertNotIn('author_family != reviewer_family', txt, f'adapter {fn} should point to escalation.md instead of restating family rule')
+
+        roster_path = os.path.join(SKILLS_DIR, 'refinery', 'assets', 'sample-roster.json')
+        with open(roster_path, encoding='utf-8') as f:
+            roster = json.load(f)
+        rev_spec = importlib.util.spec_from_file_location(
+            '_refinery_review_alloc',
+            os.path.join(SKILLS_DIR, 'refinery', 'scripts', '_review.py'),
+        )
+        rev_mod = importlib.util.module_from_spec(rev_spec)
+        rev_spec.loader.exec_module(rev_mod)
+        infer_family = rev_mod.infer_family
+
+        id_keys = {'t3-code': 'model', 'paseo': 'provider'}
+        for host, id_key in id_keys.items():
+            roles = roster['harnesses'][host]['roles']
+            rev_fams = {infer_family(r[id_key]) for r in roles['reviewers']}
+            self.assertNotIn('unknown', rev_fams, f'{host}: unknown reviewer family')
+            self.assertGreaterEqual(len(rev_fams), 2, f'{host}: reviewers must hold at least two families')
+            for worker in roles['workers']:
+                wfam = infer_family(worker[id_key])
+                self.assertNotEqual(wfam, 'unknown', f'{host}: unknown worker family in {worker}')
+                self.assertTrue(
+                    any(rf != wfam for rf in rev_fams),
+                    f'{host}: worker {worker} has no reviewer of another family',
+                )
+        self.assertIn('at least two families', roster.get('comment', '').lower())
+
+        with open(os.path.join(REPO_ROOT, 'README.md'), encoding='utf-8') as f:
+            readme = f.read()
+        roster_sec = readme.split('### Personal Model Roster', 1)[1].split('## Three-Layer Ownership', 1)[0].lower()
+        self.assertIn('reviews have been checked', roster_sec)
+        self.assertIn('at least two families', roster_sec)
+        self.assertIn('every writer', roster_sec)
+        self.assertNotIn('inherits `workers` if omitted', roster_sec)
+
 
 if __name__ == '__main__':
     unittest.main()

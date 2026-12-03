@@ -1,6 +1,7 @@
 # Review Checklist: ${repo_name}
 
-Repository-specific blocking defect classes for `${repo_name}` (applied alongside the `refinery` skill's blocking standard and one-fix cap).
+## Blocking Standard
+A finding blocks only when, on the default configuration of git and the tools, with the Lead's input and the repository's trusted config and hooks behaving, the reviewed commits bring in a wrong outcome that the base commit does not already give and that breaks a criterion of the contract or one of its invariants, stated with location, trigger and consequence. A defect the base commit already has is a note (or a new change the Lead plans); unusual local configuration, misbehaving trusted parts, more tests, wording and style are also notes and never block. One fix round is allowed; items below block only through a contract criterion or invariant.
 
 ## Blocking Defect Classes
 1. **Contract & Interface Drift**: Breaking changes to public APIs, schemas, CLI flags, or serialized formats without matching updates and tests.

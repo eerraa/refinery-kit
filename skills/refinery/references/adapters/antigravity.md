@@ -14,10 +14,10 @@
 - Do **NOT** use `run_workflow` for standard ticket orchestration (keeps lease/event synchronization simple and deterministic).
 
 ## 3. Dispatch & Cancellation Signatures
-Detect whether the host exposes single-subagent (`{TypeName, Role, Prompt, Workspace}`) or batch (`{Subagents: [...]}`) parameter schema:
+Follow [escalation.md](../escalation.md) for writer/reviewer allocation, unavailable runs, fix-round limits, handovers and retries (this host stays single-family with `family_independent=false`). Detect whether the host exposes single-subagent (`{TypeName, Role, Prompt, Workspace}`) or batch (`{Subagents: [...]}`) parameter schema:
 - **Writer**:
   - `TypeName: "self"`, `Workspace: "inherit"`, `Role: "Slot Worker (<slot>)"`, `Prompt`: the writer brief path that `flow.py start` or `fix` printed (it names the slot's absolute path, branch, base commit and `.refinery/worker-envelope.md`, whose Step 1 git-write probe and Child Role Guard apply).
 - **Independent Reviewer** (mandatory for EVERY change):
-  - `TypeName: "research"` *(read-only sandbox, no edits)*, `Workspace: "inherit"`, `Role: "Independent Reviewer (<change>)"`, `Prompt`: the review brief path that `flow.py review` printed and `.refinery/review-checklist.md`.
+  - `TypeName: "research"` *(read-only sandbox, no edits)*, `Workspace: "inherit"`, `Role: "Independent Reviewer (<change>)"`, `Prompt`: the review brief path that `flow.py review` printed, `.refinery/review-checklist.md` and the writer's concerns.
 - **Cancellation**: Cancel unneeded or superseded subagents via `manage_subagents(Action="kill", ConversationIds=[...])`.
 - The review chain records `family_independent=false` and requires a distinct reviewer `task_id`, `review_sha == candidate_sha`, and one verdict per review task.
