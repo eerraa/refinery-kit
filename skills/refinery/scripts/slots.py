@@ -31,7 +31,7 @@ from _git import (  # noqa: E402
     run_git,
 )
 from _proc import build_script_argv, run_managed_process  # noqa: E402
-from _promote import record_promotion_state_unlocked, run_promote  # noqa: E402, F401
+from _promote import run_promote  # noqa: E402
 from _review import is_full_sha, role_kind, sha_eq  # noqa: E402
 from _state import append_event_unlocked, find_lease, init_queue_unlocked, iter_ledger_unlocked, load_queue_unlocked, locked  # noqa: E402
 from _trust import (  # noqa: E402

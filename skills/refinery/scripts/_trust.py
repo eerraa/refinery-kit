@@ -132,10 +132,10 @@ def load_trusted_governance(primary, allow_uncommitted_team=False):
     fail(f'unknown .refinery/config.json mode {mode!r}; expected "team" or "private"')
 
 
-def load_trusted_script(primary, rel_path, gov_ref, state_dir, label='hook'):
-    """Read trusted hook bytes and stage into trusted-hooks/<label>-<sha12><ext>."""
+def read_trusted_script(primary, rel_path, gov_ref, label='hook'):
+    """Make the trusted-hook checks and read the hook's bytes (primary disk in private mode, trusted commit otherwise)."""
     if not rel_path:
-        return None, ''
+        return None, None
     norm = validate_hook_relpath(rel_path, label=label)
     if gov_ref in ('private-primary', 'local-uncommitted'):
         disk_path = os.path.realpath(os.path.join(primary, *norm.split('/')))
@@ -153,6 +153,14 @@ def load_trusted_script(primary, rel_path, gov_ref, state_dir, label='hook'):
         if proc.returncode != 0:
             fail(f'configured {label} {norm} not found in trusted {gov_ref}')
         raw = proc.stdout
+    return norm, raw
+
+
+def load_trusted_script(primary, rel_path, gov_ref, state_dir, label='hook'):
+    """Read trusted hook bytes and stage into trusted-hooks/<label>-<sha12><ext>."""
+    norm, raw = read_trusted_script(primary, rel_path, gov_ref, label)
+    if norm is None:
+        return None, ''
 
     hsha = sha256_bytes(raw)
     trusted_dir = os.path.join(state_dir, 'trusted-hooks')
@@ -177,6 +185,12 @@ def load_trusted_hooks(primary, cfg, gov_ref, state_dir):
     pp_path, pp_sha = load_trusted_script(primary, (cfg.get('hooks') or {}).get('post_prepare'), gov_ref, state_dir, 'post_prepare')
     gs_path, gs_sha = load_trusted_script(primary, (cfg.get('checks') or {}).get('gate_script'), gov_ref, state_dir, 'gate_script')
     return pp_path, pp_sha, gs_path, gs_sha
+
+
+def check_trusted_hooks(primary, cfg, gov_ref):
+    """Make load_trusted_hooks' checks and reads, staging nothing (check.py writes nothing under .refinery/state/)."""
+    read_trusted_script(primary, (cfg.get('hooks') or {}).get('post_prepare'), gov_ref, 'post_prepare')
+    read_trusted_script(primary, (cfg.get('checks') or {}).get('gate_script'), gov_ref, 'gate_script')
 
 
 def compute_gate_cmd_sha(cfg, post_prepare_sha='', gate_script_sha=''):
