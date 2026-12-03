@@ -554,6 +554,16 @@ class TestPackagingAndTriggers(unittest.TestCase):
             'once the limit lifts',
         ):
             self.assertIn(phrase, esc_low, f'escalation.md missing allocation/limits rule: {phrase!r}')
+        self.assertIn('no eligible reviewer is left', esc_low)
+        self.assertNotIn('no cross-family reviewer exists in the roster', esc_low)
+        sec1 = esc.split('## 1. What stops a change', 1)[1].split('## 2.', 1)[0].lower()
+        stop_line = next((ln for ln in sec1.splitlines() if 'no eligible reviewer is left' in ln), '')
+        self.assertIn('full host', stop_line, 'escalation.md section 1 stop bullet must scope roster family check to Full hosts')
+        sec3 = esc.split('## 3. Allocation and limits', 1)[1].split('## 4.', 1)[0].lower()
+        for label in ('roster', 'reviewer unavailable', 'fix round'):
+            line = next((ln for ln in sec3.splitlines() if f'**{label}' in ln), '')
+            self.assertTrue(line, f'escalation.md section 3 missing bullet for {label!r}')
+            self.assertIn('full host', line, f'escalation.md section 3 {label!r} bullet must scope family/roster rule to Full hosts')
 
         adapters_dir = os.path.join(SKILLS_DIR, 'refinery', 'references', 'adapters')
         for fn in ('t3-code.md', 'paseo.md', 'claude-code.md', 'codex-cli.md', 'antigravity.md'):
