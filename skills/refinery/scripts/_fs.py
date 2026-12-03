@@ -31,16 +31,6 @@ def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def sha256_file(path):
-    with open(path, 'rb') as f:
-        return hashlib.sha256(f.read()).hexdigest()
-
-
-def file_stat_sig(path):
-    st = os.stat(path)
-    return (st.st_mtime_ns, st.st_size)
-
-
 @contextlib.contextmanager
 def file_lock(lock_path, timeout=30.0):
     """Cross-platform byte-0 exclusive file lock with bounded retry."""
@@ -93,21 +83,9 @@ def file_lock(lock_path, timeout=30.0):
         f.close()
 
 
-def write_json(path, data, backup=False, expect=None):
-    """Atomically write JSON with fsync; optionally back up prior bytes and guard concurrent edits."""
-    if expect is not None and os.path.exists(path) and file_stat_sig(path) != expect:
-        fail(f'{os.path.basename(path)} changed on disk while editing; rerun')
+def write_json(path, data):
+    """Atomically write JSON with fsync: a temporary file, then os.replace."""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    if backup and os.path.exists(path):
-        with open(path, 'rb') as src:
-            old_bytes = src.read()
-        bak = path + '.bak'
-        bak_tmp = f'{bak}.{os.getpid()}.tmp'
-        with open(bak_tmp, 'wb') as dst:
-            dst.write(old_bytes)
-            dst.flush()
-            os.fsync(dst.fileno())
-        os.replace(bak_tmp, bak)
     tmp = f'{path}.{os.getpid()}.tmp'
     raw = (json.dumps(data, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
     with open(tmp, 'wb') as f:

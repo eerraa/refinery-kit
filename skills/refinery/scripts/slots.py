@@ -156,7 +156,7 @@ def cmd_init(args):
 
     with locked(sdir):
         init_queue_unlocked(sdir, allow_existing=True)
-        q_path, q, seen = load_queue_unlocked(sdir)
+        q_path, q = load_queue_unlocked(sdir)
         existing_wt = {os.path.realpath(e['path']): e for e in list_worktrees(primary) if not e.get('bare')}
         created, pinned_existing = [], []
         for sname in slot_names:
@@ -185,7 +185,7 @@ def cmd_init(args):
                     pinned_existing.append(sname)
                 else:
                     q['slots'][sname] = {'status': 'IDLE', 'ticket_id': None, 'reason': 'init'}
-        write_json(q_path, q, backup=True, expect=seen)
+        write_json(q_path, q)
 
     pin_note = f" pinned_preexisting={','.join(pinned_existing)}" if pinned_existing else ''
     print(f"[init] OK primary={primary} state={sdir} integration={integ_branch}@{integ_head[:12]} slots={','.join(slot_names)} created={','.join(created) or 'none'}{pin_note}")
@@ -223,7 +223,7 @@ def cmd_prepare(args):
 
     rid = uuid.uuid4().hex
     with locked(sdir):
-        q_path, q, seen = load_queue_unlocked(sdir)
+        q_path, q = load_queue_unlocked(sdir)
         _, lease, exact = find_lease(q, slot)
         if lease is not None and not exact:
             fail(f'case-colliding slot {slot!r}')
@@ -238,7 +238,7 @@ def cmd_prepare(args):
         })
         for k in ('base_sha', 'branch'):
             lease.pop(k, None)
-        write_json(q_path, q, backup=True, expect=seen)
+        write_json(q_path, q)
 
     try:
         cur_head = run_git(spath, 'rev-parse', '--verify', 'HEAD^{commit}').stdout.strip()
@@ -281,19 +281,19 @@ def cmd_prepare(args):
             raise RuntimeError(f'post-reset worktree {slot} is dirty ({len(post_dirty)} entries)')
     except BaseException as exc:
         with locked(sdir):
-            q_path, q, seen = load_queue_unlocked(sdir)
+            q_path, q = load_queue_unlocked(sdir)
             _, lease, _ = find_lease(q, slot)
             if lease is not None and lease.get('reservation_id') == rid:
                 lease.update({'status': 'IDLE', 'reason': f'prepare failed: {str(exc)[:120]}'})
                 for k in ('ticket_id', 'task_id', 'dispatch_state', 'reservation_id', 'release_on', 'pinned_at', 'base_sha', 'branch'):
                     lease.pop(k, None)
-                write_json(q_path, q, backup=True, expect=seen)
+                write_json(q_path, q)
         if isinstance(exc, SystemExit):
             raise
         fail(str(exc))
 
     with locked(sdir):
-        q_path, q, seen = load_queue_unlocked(sdir)
+        q_path, q = load_queue_unlocked(sdir)
         _, lease, _ = find_lease(q, slot)
         if lease is None or lease.get('reservation_id') != rid:
             fail(f'prepare aborted: slot {slot!r} reservation_id changed concurrently')
@@ -307,7 +307,7 @@ def cmd_prepare(args):
             lease.update({'status': 'IDLE', 'reason': f'prepared {target_branch}@{target_sha[:12]}'})
             for k in ('ticket_id', 'task_id', 'dispatch_state', 'reservation_id', 'base_sha', 'branch'):
                 lease.pop(k, None)
-        write_json(q_path, q, backup=True, expect=seen)
+        write_json(q_path, q)
 
     mode = f'RESERVED(PREPARED) ticket={args.ticket}' if args.reserve else 'IDLE'
     print(f'[prepare] OK slot={slot} branch={target_branch} head={target_sha[:12]} state={mode}')
@@ -328,7 +328,7 @@ def cmd_release(args):
         fail(f'slot {slot!r} is not in configured slots {slot_names}')
 
     with locked(sdir):
-        q_path, q, seen = load_queue_unlocked(sdir)
+        q_path, q = load_queue_unlocked(sdir)
         _, lease, exact = find_lease(q, slot)
         if lease is not None and not exact:
             fail(f'case-colliding slot {slot!r}')
@@ -343,7 +343,7 @@ def cmd_release(args):
         lease.update({'status': 'IDLE', 'reason': reason})
         for k in _RELEASE_KEYS:
             lease.pop(k, None)
-        write_json(q_path, q, backup=True, expect=seen)
+        write_json(q_path, q)
     print(f'[release] OK slot={slot} {st} -> IDLE reason={reason}')
     return 0
 
@@ -374,7 +374,7 @@ def cmd_receipt(args, record=None, tracked_only=False):
         return 1
 
     with locked(sdir):
-        _, q, _ = load_queue_unlocked(sdir)
+        _, q = load_queue_unlocked(sdir)
         rows = iter_ledger_unlocked(sdir)
         _, lease, exact = find_lease(q, slot)
         d = lease if isinstance(lease, dict) else {}

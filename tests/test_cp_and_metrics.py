@@ -99,6 +99,26 @@ class TestEnforcedControlPlane(unittest.TestCase):
         # Active takeover by another task_id refused
         self.assertNotEqual(run_tool(CP_PY, self.tmp, 'event', 'DISPATCH', 'ticket=T1', 'task_id=task-2', 'role=implementation', 'model=gemini-pro', 'slot=w1').returncode, 0)
 
+    def test_queue_write_keeps_no_backup(self):
+        # Events that write QUEUE.json replace it atomically and write no QUEUE.json.bak; a backup left by an older release
+        # stays as it was.
+        bak = self.q_path + '.bak'
+        self._reserve_slot('w1', 'T1')
+        r = run_tool(CP_PY, self.tmp, 'event', 'DISPATCH', 'ticket=T1', 'task_id=task-1', 'role=implementation', 'model=gemini-pro', 'slot=w1')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.load_q()['slots']['w1']['dispatch_state'], 'DISPATCHED')
+        self.assertFalse(os.path.exists(bak))
+
+        old = b'{"left": "by an older release"}\n'
+        with open(bak, 'wb') as f:
+            f.write(old)
+        r = run_tool(CP_PY, self.tmp, 'event', 'RECEIPT', 'ticket=T1', 'task_id=task-1', 'status=READY', f"worker_sha={'1' * 40}")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.load_q()['slots']['w1']['status'], 'IDLE')
+        with open(bak, 'rb') as f:
+            self.assertEqual(f.read(), old)
+        self.assertEqual(sorted(n for n in os.listdir(self.tmp) if n.startswith('QUEUE.json')), ['QUEUE.json', 'QUEUE.json.bak'])
+
     def test_4_readonly_dispatch_cannot_release_writer_lease(self):
         sha1 = '1' * 40
         self._reserve_slot('w1', 'T1')
@@ -240,6 +260,36 @@ class TestEnforcedControlPlane(unittest.TestCase):
                            (ref_fs, ('assert_no_reparse_walk',))):
             for name in names:
                 self.assertFalse(hasattr(mod, name), name)
+
+    def test_removed_event_types_are_unknown(self):
+        # ESCALATION, SLOT_RESET and CORRECTION are refused like any unknown event, and a ledger that already holds such
+        # rows is still read when another event is recorded after them.
+        def snap():
+            out = []
+            for p in (self.q_path, self.l_path):
+                with open(p, 'rb') as f:
+                    out.append(f.read())
+            return out
+        before = snap()
+        valid = 'valid events: BLOCKED, DECISION, DISPATCH, PROMOTE, RECEIPT, REVIEW, RUN_START, USER_DECISION'
+        for args in (('ESCALATION', 'ticket=T1', 'reason=stuck'), ('SLOT_RESET', 'slot=w1', 'reason=reset'),
+                     ('CORRECTION', 'what=fix the record')):
+            r = run_tool(CP_PY, self.tmp, 'event', *args)
+            self.assertEqual(r.returncode, 2, args)
+            self.assertIn(f'unknown event {args[0]!r}; {valid}', r.stderr, args)
+        self.assertEqual(snap(), before)
+
+        old = [{'ts': '2026-12-01T10:00:00+09:00', 'event': 'ESCALATION', 'ticket': 'T1', 'reason': 'stuck'},
+               {'ts': '2026-12-01T10:01:00+09:00', 'event': 'SLOT_RESET', 'slot': 'w1', 'reason': 'reset'},
+               {'ts': '2026-12-01T10:02:00+09:00', 'event': 'CORRECTION', 'what': 'fix the record'}]
+        with open(self.l_path, 'w', encoding='utf-8', newline='\n') as f:
+            f.writelines(json.dumps(row) + '\n' for row in old)
+        r = run_tool(CP_PY, self.tmp, 'event', 'DECISION', 'what=after the old rows')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(self.l_path, encoding='utf-8') as f:
+            rows = [json.loads(ln) for ln in f if ln.strip()]
+        self.assertEqual(rows[:3], old)
+        self.assertEqual([(row['event'], row['what']) for row in rows[3:]], [('DECISION', 'after the old rows')])
 
     def test_previous_state_directory_still_loads(self):
         # A state directory left by a release that had cp.py detail/archive and run_metrics.py: tickets in QUEUE.json,
@@ -435,16 +485,18 @@ class TestEnforcedControlPlane(unittest.TestCase):
         self.assertNotEqual(r_caus.returncode, 0)
         self.assertIn('post-DISPATCH', r_caus.stderr)
 
-        # 4. Holding .gate.lock refuses sensitive ledger events (USER_DECISION, REVIEW, RUN_START) cleanly
-        #    while benign DECISION still succeeds!
+        # 4. Holding .gate.lock does not stop ledger events: USER_DECISION, like DECISION, is recorded.
         sys.path.insert(0, REF_SCRIPTS)
         import _fs as ref_fs  # noqa: E402
         with ref_fs.file_lock(os.path.join(self.tmp, '.gate.lock'), timeout=2.0):
-            r_ud = run_tool(CP_PY, self.tmp, 'event', 'USER_DECISION', 'what=blocked during gate')
-            self.assertNotEqual(r_ud.returncode, 0)
-            self.assertIn('while slots.py gate is running', r_ud.stderr)
+            r_ud = run_tool(CP_PY, self.tmp, 'event', 'USER_DECISION', 'what=recorded during gate')
+            self.assertEqual(r_ud.returncode, 0, r_ud.stderr)
             r_dec = run_tool(CP_PY, self.tmp, 'event', 'DECISION', 'what=allowed during gate')
             self.assertEqual(r_dec.returncode, 0, r_dec.stderr)
+            with open(self.l_path, encoding='utf-8') as f:
+                last = [json.loads(ln) for ln in f if ln.strip()][-2:]
+            self.assertEqual([(r['event'], r['what']) for r in last],
+                             [('USER_DECISION', 'recorded during gate'), ('DECISION', 'allowed during gate')])
 
     def test_11_wrapper_qualified_same_family_review_rejected_as_not_independent(self):
         sha1 = 'a' * 40

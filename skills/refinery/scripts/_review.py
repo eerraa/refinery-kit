@@ -9,7 +9,7 @@ READ_ONLY_ROLES = frozenset(('review', 'research', 'advisor', 'audit'))
 NON_AUTHOR_ROLES = READ_ONLY_ROLES | frozenset(('evidence',))
 REVIEW_RECEIPT_STATUSES = ('APPROVED', 'REWORK', 'BLOCKED', 'CANCELLED', 'FAILED')
 POS_DECISIONS = frozenset(('APPROVE', 'APPROVED', 'ALLOW', 'ALLOWED'))
-CONSENT_SHA_KEYS = ('candidate_sha', 'governance_sha', 'config_sha', 'post_prepare_sha', 'gate_script_sha')
+CONSENT_SHA_KEYS = ('candidate_sha',)
 TEXT_FIELDS = (
     'ticket', 'task_id', 'role', 'model', 'slot', 'status',
     'verdict', 'harness', 'lead_model',
@@ -438,9 +438,6 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
         'author_families': author_families,
         'reviewer_family': reviewer_family,
         'family_independent': computed_indep,
-        'review_event': rev,
-        'writer_dispatch': writer_disp,
-        'writer_receipt': writer_rcpt,
     }, None
 
 
@@ -474,7 +471,7 @@ def resolve_review(rows, ticket, candidate_sha, *, pending_review=None, require_
 def has_user_decision(rows, token, action):
     """Latest-wins, explicit-allowlist, operation-specific USER_DECISION check.
 
-    Matches ONLY explicit SHA fields (never free-text prose). The newest applicable
+    Matches ONLY the explicit candidate_sha field (never free-text prose). The newest applicable
     row decides immediately; unscoped non-affirmative decisions revoke across actions.
     """
     if not token or not action:

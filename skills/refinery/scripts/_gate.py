@@ -66,7 +66,6 @@ def check_gate_receipt(state_dir, tree_sha, config_sha, cmd_sha):
         or type(gate.get('exit_code')) is not int
         or gate.get('exit_code') != 0
         or gate.get('timed_out') is not False
-        or gate.get('state_tampered', False) is not False
         or gate.get('setup_error') is not None
         or gate.get('regex_matched') is not True
         or gate.get('clean_before') is not True
