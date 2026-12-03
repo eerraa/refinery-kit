@@ -194,6 +194,143 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
         self.assertNotEqual(r_topo.returncode, 0)
         self.assertIn('active leases', r_topo.stderr)
 
+    def test_render_drops_staging_slot_and_updates_legacy_config(self):
+        repo = os.path.join(self.tmp, 'nostg-init')
+        init_repo(repo)
+        answers = {
+            'repo_name': 'nostg-init',
+            'mode': 'team',
+            'default_branch': 'main',
+            'integration_branch': 'main',
+            'worktrees_dir': '.refinery/worktrees',
+            'worker_slots': ['w1', 'w2'],
+            'staging_slot': 'staging',
+            'fast_cmd': 'python -B -m unittest',
+            'gate_cmd': 'python -B -m unittest -v',
+        }
+        ans_path = os.path.join(self.tmp, 'nostg-ans.json')
+        with open(ans_path, 'w', encoding='utf-8') as f:
+            json.dump(answers, f)
+
+        r_dry = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--dry-run')
+        self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+        self.assertNotIn('staging_slot', r_dry.stdout)
+        ph = [l.split('=', 1)[1] for l in r_dry.stdout.splitlines() if l.startswith('PLAN_HASH=')][0]
+        r_app = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--apply', '--plan-hash', ph)
+        self.assertEqual(r_app.returncode, 0, r_app.stderr)
+
+        cfg_path = os.path.join(repo, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+        self.assertNotIn('staging_slot', cfg)
+        self.assertEqual(cfg['worker_slots'], ['w1', 'w2'])
+        with open(os.path.join(repo, '.refinery', 'profile.md'), encoding='utf-8') as f:
+            self.assertNotIn('staging', f.read().lower())
+
+        # Legacy 2.0.x / 3.0.0 config containing staging_slot: non-topology --update succeeds even while a worker slot is leased.
+        cfg['staging_slot'] = 'staging'
+        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(cfg, f, indent=2)
+            f.write('\n')
+        git(repo, 'add', '.refinery')
+        git(repo, 'commit', '-m', 'chore: add legacy refinery config')
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'init').returncode, 0)
+        head = git(repo, 'rev-parse', 'HEAD')
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', head, '--ticket', 'T1', '--reserve').returncode, 0)
+
+        answers['fast_cmd'] = 'python -B -m unittest -q'
+        with open(ans_path, 'w', encoding='utf-8') as f:
+            json.dump(answers, f)
+        r_upd = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--dry-run', '--update')
+        self.assertEqual(r_upd.returncode, 0, r_upd.stdout + r_upd.stderr)
+
+    def test_topology_update_ignores_legacy_staging_lease(self):
+        repo = os.path.join(self.tmp, 'legacy-pinned-stg')
+        init_repo(repo)
+        answers = {
+            'repo_name': 'legacy-pinned-stg',
+            'mode': 'team',
+            'default_branch': 'main',
+            'integration_branch': 'main',
+            'worktrees_dir': '.refinery/worktrees',
+            'worker_slots': ['w1', 'w2'],
+            'fast_cmd': 'python -B -m unittest',
+            'gate_cmd': 'python -B -m unittest -v',
+        }
+        ans_path = os.path.join(self.tmp, 'legacy-pinned-stg-ans.json')
+        with open(ans_path, 'w', encoding='utf-8') as f:
+            json.dump(answers, f)
+
+        r_dry = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--dry-run')
+        self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+        ph = [l.split('=', 1)[1] for l in r_dry.stdout.splitlines() if l.startswith('PLAN_HASH=')][0]
+        self.assertEqual(run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--apply', '--plan-hash', ph).returncode, 0)
+
+        cfg_path = os.path.join(repo, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+        cfg['staging_slot'] = 'staging'
+        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(cfg, f, indent=2)
+            f.write('\n')
+        git(repo, 'add', '.refinery')
+        git(repo, 'commit', '-m', 'chore: legacy config with staging_slot')
+
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'init').returncode, 0)
+        q_path = os.path.join(repo, '.refinery', 'state', 'QUEUE.json')
+        with open(q_path, encoding='utf-8') as f:
+            q = json.load(f)
+        staging_entry = {
+            'status': 'PINNED',
+            'ticket_id': 'OLD-WAVE',
+            'pinned_at': '2026-11-29T10:00:00+09:00',
+            'reason': 'legacy staging lease',
+        }
+        q['slots']['staging'] = dict(staging_entry)
+        with open(q_path, 'w', encoding='utf-8') as f:
+            json.dump(q, f, indent=2)
+
+        # All configured worker slots are IDLE: adding w3 succeeds through --apply and leaves the staging entry untouched.
+        answers['worker_slots'] = ['w1', 'w2', 'w3']
+        with open(ans_path, 'w', encoding='utf-8') as f:
+            json.dump(answers, f)
+        r_upd_dry = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--dry-run', '--update')
+        self.assertEqual(r_upd_dry.returncode, 0, r_upd_dry.stdout + r_upd_dry.stderr)
+        uph = [l.split('=', 1)[1] for l in r_upd_dry.stdout.splitlines() if l.startswith('PLAN_HASH=')][0]
+        r_upd_app = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--apply', '--update', '--plan-hash', uph)
+        self.assertEqual(r_upd_app.returncode, 0, r_upd_app.stdout + r_upd_app.stderr)
+
+        with open(cfg_path, encoding='utf-8') as f:
+            updated_cfg = json.load(f)
+        self.assertEqual(updated_cfg['worker_slots'], ['w1', 'w2', 'w3'])
+        with open(q_path, encoding='utf-8') as f:
+            q_after = json.load(f)
+        self.assertEqual(q_after['slots']['staging'], staging_entry)
+
+        # With a configured worker slot IN_PROGRESS, a worker topology change is still refused.
+        head = git(repo, 'rev-parse', 'HEAD')
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', head, '--ticket', 'T1', '--reserve').returncode, 0)
+        answers['worker_slots'] = ['w1', 'w2', 'w3', 'w4']
+        with open(ans_path, 'w', encoding='utf-8') as f:
+            json.dump(answers, f)
+        r_inprog = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--dry-run', '--update')
+        self.assertNotEqual(r_inprog.returncode, 0)
+        self.assertIn('active leases', r_inprog.stderr)
+        self.assertIn('w1=IN_PROGRESS', r_inprog.stderr)
+        self.assertNotIn('staging=', r_inprog.stderr)
+
+        # With a configured worker slot PINNED, the same topology update is still refused.
+        with open(q_path, encoding='utf-8') as f:
+            q_pin = json.load(f)
+        q_pin['slots']['w1'] = {'status': 'PINNED', 'ticket_id': 'T1', 'reason': 'waiting'}
+        with open(q_path, 'w', encoding='utf-8') as f:
+            json.dump(q_pin, f, indent=2)
+        r_pinned = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--dry-run', '--update')
+        self.assertNotEqual(r_pinned.returncode, 0)
+        self.assertIn('active leases', r_pinned.stderr)
+        self.assertIn('w1=PINNED', r_pinned.stderr)
+        self.assertNotIn('staging=', r_pinned.stderr)
+
     def test_render_refuses_todo_placeholders_and_line_cap_overflow_and_custom_nested_ignore(self):
         repo = os.path.join(self.tmp, 'capdemo')
         init_repo(repo)

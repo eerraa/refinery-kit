@@ -20,7 +20,7 @@ PLACEHOLDER_RE = re.compile(r'\b(TODO|TBD|FIXME)\b|<fill-in>', re.I)
 HOME_PATH_RE = re.compile(r'(?:(?i:\b[A-Za-z]:[\\/]Users[\\/][^\\/\s]+)|/Users/(?!\*)[^/\s]+|/home/(?!\*)[^/\s]+)')
 MAX_PROFILE_LINES = 100
 MAX_ENVELOPE_LINES = 40
-TOPOLOGY_KEYS = ('mode', 'default_branch', 'integration_branch', 'worktrees_dir', 'worker_slots', 'staging_slot')
+TOPOLOGY_KEYS = ('mode', 'default_branch', 'integration_branch', 'worktrees_dir', 'worker_slots')
 EXCLUDE_BEGIN = '# >>> refinery-kit private >>>'
 EXCLUDE_END = '# <<< refinery-kit private <<<'
 GITIGNORE_BEGIN = '# >>> refinery-kit >>>'
@@ -58,7 +58,7 @@ def _normalize_answers(answers, primary, existing_cfg=None):
     slots = answers.get('worker_slots') if 'worker_slots' in answers else ex.get('worker_slots', ['w1', 'w2'])
     if not isinstance(slots, list) or not slots:
         fail('worker_slots must be a non-empty list (e.g. ["w1", "w2"])')
-    seen_low = {'staging': 'staging'}
+    seen_low = {}
     for s in slots:
         if not isinstance(s, str) or not re.match(r'^[A-Za-z0-9_-]+$', s):
             fail(f'invalid slot name {s!r}')
@@ -95,7 +95,7 @@ def _normalize_answers(answers, primary, existing_cfg=None):
         'repo_name': str(answers.get('repo_name') or os.path.basename(primary.rstrip('/\\')) or 'repo').strip(),
         'mode': mode, 'default_branch': default_br, 'integration_branch': integ_br,
         'protected_branches': list(pb), 'worktrees_dir': wt_dir,
-        'worker_slots': list(slots), 'staging_slot': 'staging',
+        'worker_slots': list(slots),
         'fast_cmd': fast_cmd, 'gate_cmd': gate_cmd, 'gate_script': gate_script,
         'gate_success_regex': gate_regex,
         'gate_timeout_seconds': int(answers.get('gate_timeout_seconds') or ex_chk.get('gate_timeout_seconds') or 900),
@@ -233,7 +233,7 @@ def _update_marked_block(existing, begin, end, lines):
     return (base + '\n' if base else '') + block + '\n'
 
 
-def _check_active_leases_enforced(state_dir):
+def _check_active_leases_enforced(state_dir, worker_slots=None):
     q_path = os.path.join(state_dir, 'QUEUE.json')
     if not os.path.isfile(q_path):
         return []
@@ -243,10 +243,12 @@ def _check_active_leases_enforced(state_dir):
         fail(f'corrupt {q_path}: {e}')
     if q.get('control_plane') != 'refinery' or type(q.get('schema_version')) is not int or q.get('schema_version') != 1 or not isinstance(q.get('slots'), dict):
         fail(f'refused --update: {q_path} is not a valid Refinery v1 queue')
+    slots_list = worker_slots if isinstance(worker_slots, list) and worker_slots else ['w1', 'w2']
+    allowed = {s.lower() for s in slots_list if isinstance(s, str)}
     return [
         f"{name}={lease['status']}"
         for name, lease in q['slots'].items()
-        if isinstance(lease, dict) and lease.get('status') in ('IN_PROGRESS', 'PINNED')
+        if str(name).lower() in allowed and isinstance(lease, dict) and lease.get('status') in ('IN_PROGRESS', 'PINNED')
     ]
 
 
@@ -266,7 +268,7 @@ def _build_plan(primary, exclude_path, answers, is_update, replace_files):
     if is_update and existing_cfg:
         changed_topo = [k for k in TOPOLOGY_KEYS if existing_cfg.get(k) != cfg.get(k)]
         if changed_topo:
-            active = _check_active_leases_enforced(os.path.join(ref_dir, 'state'))
+            active = _check_active_leases_enforced(os.path.join(ref_dir, 'state'), existing_cfg.get('worker_slots'))
             if active:
                 fail(f'refused topology update ({", ".join(changed_topo)}) while slots have active leases ({", ".join(active)})')
 

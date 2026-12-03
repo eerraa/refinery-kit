@@ -364,7 +364,7 @@ class TestFlow(unittest.TestCase):
             self.assertIn(needle, text)
         self.assertEqual(self.next_fields('C1')['state'], 'BUILDING')
 
-        # --task-id names the writer task; --base is the base; the staging slot is not a worker slot; no envelope, no envelope line.
+        # --task-id names the writer task; --base is the base; unconfigured slot (such as staging) is refused; no envelope, no envelope line.
         self.plan('C2')
         r = self.flow('start', 'C2', '--slot', 'staging', '--base', 'main', '--model', WRITER)
         self.assertNotEqual(r.returncode, 0)
@@ -386,6 +386,45 @@ class TestFlow(unittest.TestCase):
         self.assertIn(f'Base commit: {side}', self.read(brief2))
         self.assertNotIn('Worker envelope', self.read(brief2))
         self.assertIn('Worker envelope', text)
+
+    def test_start_and_fix_accept_only_configured_worker_slots(self):
+        # Legacy staging_slot in config.json is ignored; start and fix accept only configured worker_slots.
+        cfg_path = os.path.join(self.repo, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+        cfg['staging_slot'] = 'staging'
+        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(cfg, f, indent=2)
+            f.write('\n')
+        git(self.repo, 'commit', '-am', 'chore: add legacy staging_slot')
+        self.base = git(self.repo, 'rev-parse', 'HEAD')
+
+        self.plan('C1')
+        before = self.snap()
+        for bad_slot in ('staging', 'w9', 'W1'):
+            r = self.flow('start', 'C1', '--slot', bad_slot, '--base', 'main', '--model', WRITER)
+            self.assertNotEqual(r.returncode, 0, bad_slot)
+            self.assertIn(bad_slot, r.stderr)
+            self.assertIn('configured worker slots', r.stderr)
+        self.assertEqual(self.snap(), before)
+
+        self.ok(self.flow('start', 'C1', '--slot', 'w1', '--base', 'main', '--model', WRITER))
+        sha = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST})
+        self.ok(self.flow('submit', 'C1', '--sha', sha))
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+        self.ok(self.verdict('C1', sha, [('R1', 'fail', 'app.py:1 needs fix'), ('R2', 'pass', ''), ('R3', 'pass', '')]))
+        self.assertEqual(self.next_fields('C1')['state'], 'REWORK')
+
+        before_fix = self.snap()
+        for bad_slot in ('staging', 'w9', 'W1'):
+            r = self.flow('fix', 'C1', '--slot', bad_slot, '--model', WRITER)
+            self.assertNotEqual(r.returncode, 0, bad_slot)
+            self.assertIn(bad_slot, r.stderr)
+            self.assertIn('configured worker slots', r.stderr)
+        self.assertEqual(self.snap(), before_fix)
+
+        self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER))
+        self.assertEqual(self.next_fields('C1')['state'], 'FIXING')
 
     # A3
 

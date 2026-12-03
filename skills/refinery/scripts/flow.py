@@ -42,6 +42,7 @@ from _state import (  # noqa: E402
 )
 from _trust import (  # noqa: E402
     compute_gate_cmd_sha,
+    configured_slots,
     gate_at_submit_enabled,
     load_trusted_governance,
     load_trusted_hooks,
@@ -335,8 +336,11 @@ def writer_round(a, primary, sdir, verb):
         if run is None:
             fail(f'refused: record RUN_START first: cp.py "{sdir}" event RUN_START harness=<host> lead_model=<model>')
         model = writer_model(a, verb, s, run, run_rows)
-        if not text(model) or a.slot == str(cfg.get('staging_slot') or 'staging'):
-            fail('refused: --model must be non-empty and --slot must be a worker slot, not the staging slot')
+        if not text(model):
+            fail('refused: --model must be non-empty')
+        slot_names = configured_slots(cfg)
+        if a.slot not in slot_names:
+            fail(f'refused: slot {a.slot!r} is not in configured worker slots {slot_names}')
         base, branch, extra = (a.base, None, []) if verb == 'start' else (s['sha'], s['first'].get('branch'), fix_lines(sdir, s, c))
         if verb == 'fix' and a.slot != s['first'].get('slot'):
             fail(f"refused: fix runs in slot {s['first'].get('slot')}, the only slot that may hold the change's branch {branch}")
