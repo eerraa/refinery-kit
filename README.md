@@ -44,7 +44,7 @@ Because model quotas and role preferences are personal, `refinery-kit` never har
 
 1. **Shared Platform (`refinery-kit`)**: Domain-neutral topology, 5 harness adapters, modular Python stdlib CLIs, templates.
 2. **Repo-Owned `.refinery/`**:
-   - **Governance** (`config.json`, `profile.md` ≤100 lines, `worker-envelope.md` ≤40 lines, `review-checklist.md`, `.manifest.json`, optional `hooks/*`): tracked in `team` mode, or excluded via `git rev-parse --git-path info/exclude` in `private` mode (pinned by `state/host.json`).
+   - **Governance** (`config.json`, `profile.md` ≤100 lines, `worker-envelope.md` ≤40 lines, `review-checklist.md`, `.manifest.json`, optional `hooks/*`): tracked in `team` mode, or excluded via `git rev-parse --git-path info/exclude` in `private` mode.
    - **Runtime State & Slots** (`.refinery/state/` and configured `worktrees_dir`): always Git-ignored; single enforced v1 control plane (`control_plane: "refinery"`, `schema_version: 1`).
 3. **User Personal Roster**: Single canonical `~/.config/refinery/roster.json` (roster `schema_version: 2`, manual-first — `/refinery` lists enabled models and asks for your priority order before writing if absent; read-only in `refinery-council`).
 

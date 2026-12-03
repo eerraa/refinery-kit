@@ -75,7 +75,7 @@ class TestEnforcedControlPlane(unittest.TestCase):
         self.assertEqual(run_tool(CP_PY, fresh, 'init').returncode, 0)
         with open(os.path.join(fresh, 'QUEUE.json'), encoding='utf-8') as f:
             q = json.load(f)
-        self.assertEqual(q, {'control_plane': 'refinery', 'schema_version': 1, 'integration_head': None, 'slots': {}})
+        self.assertEqual(q, {'control_plane': 'refinery', 'schema_version': 1, 'slots': {}})
         # Re-init refused
         self.assertNotEqual(run_tool(CP_PY, fresh, 'init').returncode, 0)
 
@@ -131,7 +131,7 @@ class TestEnforcedControlPlane(unittest.TestCase):
         # A queue an older release left may hold tickets: no command reads or writes them.
         tickets = [{'id': 'T1', 'title': 'old work', 'status': 'IN_PROGRESS', 'worker_sha': None, 'approved_sha': None}]
         q = self.load_q()
-        q.update(tickets=tickets, integration_head='a' * 40)
+        q.update(tickets=tickets)
         with open(self.q_path, 'w', encoding='utf-8') as f:
             json.dump(q, f, indent=2)
 
@@ -152,10 +152,10 @@ class TestEnforcedControlPlane(unittest.TestCase):
         self.assertEqual(snap(), before)
         self.assertIn('usage: cp.py DIR (init|show|event) ...', run_tool(CP_PY, self.tmp).stderr)
 
-        # show prints the integration head and the slots; show slot:, event and init stay.
+        # show prints the slots; show slot:, event and init stay.
         r = run_tool(CP_PY, self.tmp, 'show')
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.splitlines(), ['control_plane refinery schema_version 1', f"integration_head {'a' * 12}",
+        self.assertEqual(r.stdout.splitlines(), ['control_plane refinery schema_version 1',
                                                  'slot staging: IDLE  init', 'slot w1: IDLE  init', 'slot w2: IDLE  init'])
         q = self.load_q()
         q['slots']['w1'] = {'status': 'PINNED', 'ticket_id': 'T1', 'release_on': 'owner verdict'}
@@ -167,7 +167,7 @@ class TestEnforcedControlPlane(unittest.TestCase):
         self.assertEqual(run_tool(CP_PY, self.tmp, 'event', 'DECISION', 'what=x').returncode, 0)
         self.assertEqual(self.load_q()['tickets'], tickets)
 
-        # Promotion records the PROMOTE row and integration head and writes no ticket status or approved_sha.
+        # Promotion records the PROMOTE row and writes no ticket status, approved_sha, or integration_head.
         sys.path.insert(0, REF_SCRIPTS)
         import _promote as ref_promote  # noqa: E402
         import _state as ref_state  # noqa: E402
@@ -175,7 +175,8 @@ class TestEnforcedControlPlane(unittest.TestCase):
         ref_promote.record_promotion_state_unlocked(self.tmp, {
             'candidate_sha': cand, 'expected_head': 'a' * 40, 'target_branch': 'main', 'is_integration_branch': True,
             'ticket_shas': {'T1': cand}, 'family_independent': True})
-        self.assertEqual((self.load_q()['integration_head'], self.load_q()['tickets']), (cand, tickets))
+        self.assertEqual(self.load_q()['tickets'], tickets)
+        self.assertNotIn('integration_head', self.load_q())
         with open(self.l_path, encoding='utf-8') as f:
             promote = [json.loads(ln) for ln in f if ln.strip()][-1]
         self.assertEqual((promote['event'], promote['candidate_sha'], promote['tickets']), ('PROMOTE', cand, {'T1': cand}))

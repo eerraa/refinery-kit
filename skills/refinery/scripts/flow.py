@@ -47,7 +47,6 @@ from _trust import (  # noqa: E402
     load_trusted_hooks,
     resolve_worktrees_dir,
     state_dir_of,
-    verify_private_trust_anchor,
 )
 
 ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
@@ -211,10 +210,9 @@ def consented(rows, digest):
 
 
 def trusted_cfg(primary, sdir):
-    """Trusted config, with the private-mode trust anchor verified as prepare and receipt verify it."""
-    cfg, cfg_sha, gov_ref = load_trusted_governance(primary)
-    _, pp_sha, _, gs_sha = load_trusted_hooks(primary, cfg, gov_ref, sdir)
-    verify_private_trust_anchor(sdir, gov_ref, cfg_sha, pp_sha, gs_sha)
+    """Trusted config, with the trusted hooks loaded as prepare and receipt load them."""
+    cfg, _, gov_ref = load_trusted_governance(primary)
+    load_trusted_hooks(primary, cfg, gov_ref, sdir)
     return cfg
 
 
@@ -745,7 +743,6 @@ def gate_kept(primary, sdir, cand):
     """True when a passing gate receipt already exists for cand's tree under the current trusted config and gate command."""
     cfg, cfg_sha, gov_ref = load_trusted_governance(primary, allow_uncommitted_team=False)
     _, pp_sha, _, gs_sha = load_trusted_hooks(primary, cfg, gov_ref, sdir)
-    verify_private_trust_anchor(sdir, gov_ref, cfg_sha, pp_sha, gs_sha)
     cmd_sha = compute_gate_cmd_sha(cfg, pp_sha, gs_sha)
     tree_sha = run_git(primary, 'rev-parse', '--verify', f'{cand}^{{tree}}').stdout.strip()
     _, err = check_gate_receipt(sdir, tree_sha, cfg_sha, cmd_sha)
