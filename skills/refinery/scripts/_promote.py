@@ -2,8 +2,9 @@
 """Atomic compare-and-swap promotion, wave merge-tree verification, and state recording."""
 import json
 import os
+import sys
 
-from _fs import fail, now, write_json
+from _fs import fail, write_json
 from _gate import check_gate_receipt, gate_lock, parse_ticket_map
 from _git import (
     MIN_GIT_VERSION,
@@ -55,6 +56,43 @@ def record_promotion_state_unlocked(state_dir, journal):
             ('family_independent', bool(journal.get('family_independent'))),
         ]
         append_event_unlocked(state_dir, 'PROMOTE', fields, _internal=True)
+
+
+def reconcile_journal(primary):
+    """check.py --reconcile: finish, clear or stop on the journal an interrupted promotion left."""
+    sdir = state_dir_of(primary)
+    jpath = os.path.join(sdir, JOURNAL_FILENAME)
+    if not os.path.exists(jpath):
+        print('[reconcile] OK no pending promotion journal')
+        return 0
+    with gate_lock(sdir), locked(sdir):
+        if not os.path.exists(jpath):
+            print('[reconcile] OK no pending promotion journal')
+            return 0
+        load_queue_unlocked(sdir)
+        with open(jpath, encoding='utf-8') as f:
+            journal = json.load(f)
+        target_ref, expected, candidate = journal['target_ref'], journal['expected_head'], journal['candidate_sha']
+        actual = run_git(primary, 'rev-parse', '--verify', f'{target_ref}^{{commit}}').stdout.strip()
+        if actual == expected:
+            os.remove(jpath)
+            print(f'[reconcile] OK pre-CAS journal cleared (ref stayed at {expected[:12]})')
+            return 0
+        if actual != candidate:
+            sys.stderr.write(f'check.py: reconcile STOPPED: {target_ref} drifted to third OID {actual[:12]}\n')
+            return 2
+        target_wt = journal.get('target_worktree')
+        if target_wt and os.path.isdir(target_wt):
+            wt_status = [l for l in run_git(target_wt, 'status', '--porcelain', '--untracked-files=no').stdout.splitlines() if l.strip()]
+            if wt_status:
+                rt = run_git(target_wt, 'read-tree', '-u', '-m', expected, candidate, check=False)
+                if rt.returncode != 0:
+                    sys.stderr.write(f'check.py: reconcile STOPPED: read-tree -u -m failed in {target_wt}\n')
+                    return 2
+        record_promotion_state_unlocked(sdir, journal)
+        os.remove(jpath)
+        print(f'[reconcile] OK finalized promotion {expected[:12]} -> {candidate[:12]} and cleared journal')
+        return 0
 
 
 def _audit_wave_extra_commits(primary, cand_sha, expected_head, ticket_shas):
@@ -164,10 +202,9 @@ def run_promote(args):
 
         jpath = os.path.join(sdir, JOURNAL_FILENAME)
         journal = {
-            'phase': 'PRE_CAS', 'target_branch': target_branch, 'target_ref': target_ref,
+            'target_branch': target_branch, 'target_ref': target_ref,
             'target_worktree': target_wt, 'expected_head': expected_sha, 'candidate_sha': cand_sha,
-            'ticket_shas': ticket_shas, 'is_integration_branch': (target_branch == integ_br),
-            'family_independent': all_indep, 'started_at': now(),
+            'ticket_shas': ticket_shas, 'family_independent': all_indep,
         }
         write_json(jpath, journal)
 

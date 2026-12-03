@@ -20,19 +20,18 @@ from _git import (  # noqa: E402
     resolve_repo_context,
     run_git,
 )
-from _gate import gate_lock  # noqa: E402
-from _state import load_queue_unlocked, locked  # noqa: E402
+from _promote import reconcile_journal  # noqa: E402
+from _state import load_queue_unlocked  # noqa: E402
 from _trust import (  # noqa: E402
     JOURNAL_FILENAME,
+    check_trusted_hooks,
     configured_slots,
     gate_at_submit_enabled,
     load_trusted_governance,
-    load_trusted_hooks,
     resolve_worktrees_dir,
     state_dir_of,
     validate_protected_branches,
 )
-import slots  # noqa: E402
 
 PLACEHOLDER_RE = re.compile(r'\b(TODO|TBD|FIXME)\b|<fill-in>', re.I)
 HOME_PATH_RE = re.compile(r'(?:(?i:\b[A-Za-z]:[\\/]Users[\\/][^\\/\s]+)|/Users/(?!\*)[^/\s]+|/home/(?!\*)[^/\s]+)')
@@ -62,42 +61,6 @@ def _is_inside(parent, child):
         return os.path.commonpath([os.path.realpath(parent), os.path.realpath(child)]) == os.path.realpath(parent)
     except ValueError:
         return False
-
-
-def reconcile_journal(primary):
-    sdir = state_dir_of(primary)
-    jpath = os.path.join(sdir, JOURNAL_FILENAME)
-    if not os.path.exists(jpath):
-        print('[reconcile] OK no pending promotion journal')
-        return 0
-    with gate_lock(sdir), locked(sdir):
-        if not os.path.exists(jpath):
-            print('[reconcile] OK no pending promotion journal')
-            return 0
-        load_queue_unlocked(sdir)
-        with open(jpath, encoding='utf-8') as f:
-            journal = json.load(f)
-        target_ref, expected, candidate = journal['target_ref'], journal['expected_head'], journal['candidate_sha']
-        actual = run_git(primary, 'rev-parse', '--verify', f'{target_ref}^{{commit}}').stdout.strip()
-        if actual == expected:
-            os.remove(jpath)
-            print(f'[reconcile] OK pre-CAS journal cleared (ref stayed at {expected[:12]})')
-            return 0
-        if actual != candidate:
-            sys.stderr.write(f'check.py: reconcile STOPPED: {target_ref} drifted to third OID {actual[:12]}\n')
-            return 2
-        target_wt = journal.get('target_worktree')
-        if target_wt and os.path.isdir(target_wt):
-            wt_status = [l for l in run_git(target_wt, 'status', '--porcelain', '--untracked-files=no').stdout.splitlines() if l.strip()]
-            if wt_status:
-                rt = run_git(target_wt, 'read-tree', '-u', '-m', expected, candidate, check=False)
-                if rt.returncode != 0:
-                    sys.stderr.write(f'check.py: reconcile STOPPED: read-tree -u -m failed in {target_wt}\n')
-                    return 2
-        slots.record_promotion_state_unlocked(sdir, journal)
-        os.remove(jpath)
-        print(f'[reconcile] OK finalized promotion {expected[:12]} -> {candidate[:12]} and cleared journal')
-        return 0
 
 
 def run_checks(repo, explicit_primary, bootstrap=False):
@@ -194,7 +157,7 @@ def run_checks(repo, explicit_primary, bootstrap=False):
 
         if gov_ref == 'private-primary' and not errors:
             try:
-                load_trusted_hooks(primary, cfg, gov_ref, sdir)
+                check_trusted_hooks(primary, cfg, gov_ref)
             except SystemExit:
                 errors.append('private-mode hooks failed trusted hook validation (see the message above)')
 

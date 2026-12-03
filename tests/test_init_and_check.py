@@ -847,6 +847,126 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
             self.assertIn(tool, sc_doc)
         self.assertIn('.refinery', sc_doc)
 
+    def test_check_writes_no_state_and_reports_refused_hooks_as_before(self):
+        # check.py --strict and --bootstrap leave .refinery/state/ unchanged in private and team mode (no hook staging), report a
+        # private-mode hook the trusted-hook checks refuse as the base does (the loader's message on stderr), and no longer fail
+        # on the staging cache .refinery/state/trusted-hooks, so an error such a failure masked is reported.
+        def snap(sdir):
+            out = {}
+            for root, dirs, files in os.walk(sdir):
+                for name in dirs:
+                    out[os.path.relpath(os.path.join(root, name), sdir)] = 'dir'
+                for name in files:
+                    path = os.path.join(root, name)
+                    with open(path, 'rb') as f:
+                        out[os.path.relpath(path, sdir)] = (os.stat(path).st_mtime_ns, f.read())
+            return out
+
+        def assert_report(r, mode, code, errors, stderr=''):
+            self.assertEqual((r.returncode, r.stderr), (code, stderr), r.stdout + r.stderr)
+            lines = r.stdout.splitlines()
+            first = lines[0] if lines else ''
+            self.assertTrue(first.startswith(f'[check:{mode}] {"FAIL" if errors else "PASS"} primary='), r.stdout)
+            self.assertTrue(first.endswith(f' errors={len(errors)} warnings=0'), r.stdout)
+            self.assertEqual(lines[1:], [f'  ERR:  {e}' for e in errors])
+
+        def make_repo(mode):
+            name = f'nowrite-{mode}'
+            repo = os.path.join(self.tmp, name)
+            init_repo(repo)
+            hooks = os.path.join(repo, '.refinery', 'hooks')
+            os.makedirs(hooks)
+            for fname, body in (('post_prepare.py', 'print("pp")\n'), ('gate.py', 'print("GATE_OK")\n'), ('gate.txt', 'not a hook\n')):
+                with open(os.path.join(hooks, fname), 'w', encoding='utf-8') as f:
+                    f.write(body)
+            ans = {
+                'repo_name': name, 'mode': mode, 'default_branch': 'main', 'integration_branch': 'main',
+                'worktrees_dir': '.refinery/worktrees', 'worker_slots': ['w1', 'w2'], 'fast_cmd': 'python -c "print(1)"',
+                'gate_cmd': '', 'gate_script': '.refinery/hooks/gate.py', 'gate_success_regex': 'GATE_OK',
+                'post_prepare': '.refinery/hooks/post_prepare.py',
+            }
+            ans_path = os.path.join(self.tmp, f'{name}-ans.json')
+            with open(ans_path, 'w', encoding='utf-8') as f:
+                json.dump(ans, f)
+            r_dry = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--dry-run')
+            self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+            ph = [l.split('=', 1)[1] for l in r_dry.stdout.splitlines() if l.startswith('PLAN_HASH=')][0]
+            r_app = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--apply', '--plan-hash', ph)
+            self.assertEqual(r_app.returncode, 0, r_app.stderr)
+            if mode == 'team':
+                git(repo, 'add', '-A')
+                git(repo, 'commit', '-m', 'chore: add refinery')
+            r_init = run_py(SLOTS_PY, '--repo', repo, 'init')
+            self.assertEqual(r_init.returncode, 0, r_init.stdout + r_init.stderr)
+            sdir = os.path.join(repo, '.refinery', 'state')
+            trusted = os.path.join(sdir, 'trusted-hooks')
+            self.assertTrue(os.path.isdir(trusted))
+            shutil.rmtree(trusted)  # slots.py init staged the hooks; without that cache a check that stages writes again
+            return repo, sdir, trusted
+
+        # 1) Private and team mode: --strict and --bootstrap pass and change nothing under .refinery/state/.
+        repos = {mode: make_repo(mode) for mode in ('private', 'team')}
+        for mode, (repo, sdir, _) in repos.items():
+            before = snap(sdir)
+            for flag in ('--strict', '--bootstrap'):
+                assert_report(run_py(CHECK_PY, '--repo', repo, flag), flag[2:], 0, [])
+                self.assertEqual(snap(sdir), before, f'{mode} {flag}')
+        priv, sdir, trusted = repos['private']
+
+        # 2) A staging cache that cannot be created (trusted-hooks is a file) no longer fails the check, and an error that
+        #    failure masked in the base (a pending journal) is reported.
+        with open(trusted, 'w', encoding='utf-8') as f:
+            f.write('not a directory\n')
+        before = snap(sdir)
+        assert_report(run_py(CHECK_PY, '--repo', priv, '--strict'), 'strict', 0, [])
+        self.assertEqual(snap(sdir), before)
+        jpath = os.path.join(sdir, '.promote.journal.json')
+        with open(jpath, 'w', encoding='utf-8') as f:
+            json.dump({}, f)
+        before = snap(sdir)
+        assert_report(run_py(CHECK_PY, '--repo', priv, '--strict'), 'strict', 2, ['unresolved .promote.journal.json present; run check.py --reconcile'])
+        self.assertEqual(snap(sdir), before)
+        os.remove(jpath)
+        os.remove(trusted)
+
+        # 3) Private mode: a configured hook the trusted-hook checks refuse (a refused extension; a path that resolves outside
+        #    .refinery/hooks/) is reported as in the base, with the message slots.py's loader gives on stderr, the summary
+        #    and the validation error on stdout and exit 2, and nothing is staged.
+        outside = os.path.join(self.tmp, 'outside-hooks')
+        os.makedirs(outside)
+        with open(os.path.join(outside, 'pp.py'), 'w', encoding='utf-8') as f:
+            f.write('print("outside")\n')
+        link = os.path.join(priv, '.refinery', 'hooks', 'ext')
+        if os.name == 'nt':
+            subprocess.run(['cmd', '/c', 'mklink', '/J', link, outside], check=True, capture_output=True)
+        else:
+            os.symlink(outside, link)
+        cfg_path = os.path.join(priv, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+        for pp_rel, gs_rel, message in (
+            ('.refinery/hooks/post_prepare.py', '.refinery/hooks/gate.txt',
+             "refinery: refused: gate_script '.refinery/hooks/gate.txt' extension must be one of ['.ps1', '.py', '.sh']\n"),
+            ('.refinery/hooks/ext/pp.py', '.refinery/hooks/gate.py',
+             'refinery: configured post_prepare missing or escapes .refinery/hooks/: .refinery/hooks/ext/pp.py\n'),
+        ):
+            cfg['hooks']['post_prepare'] = pp_rel
+            cfg['checks']['gate_script'] = gs_rel
+            with open(cfg_path, 'w', encoding='utf-8') as f:
+                json.dump(cfg, f, indent=2)
+            r_rcpt = run_py(SLOTS_PY, '--repo', priv, 'receipt', 'w1', '--task-id', 't1', '--worker-sha', '0' * 40)
+            self.assertEqual((r_rcpt.returncode, r_rcpt.stderr), (2, message), r_rcpt.stdout + r_rcpt.stderr)
+            if os.path.isdir(trusted):
+                shutil.rmtree(trusted)
+            before = snap(sdir)
+            r_chk = run_py(CHECK_PY, '--repo', priv, '--strict')
+            assert_report(r_chk, 'strict', 2, ['private-mode hooks failed trusted hook validation (see the message above)'], stderr=message)
+            self.assertEqual(snap(sdir), before, pp_rel)
+        if os.name == 'nt':
+            os.rmdir(link)
+        else:
+            os.unlink(link)
+
     def test_probe_git_write_removed(self):
         repo = os.path.join(self.tmp, 'probe-gone')
         init_repo(repo)

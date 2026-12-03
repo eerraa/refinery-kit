@@ -1133,6 +1133,179 @@ class TestSlotsAndPromotion(unittest.TestCase):
             )
             self.assertEqual(r_pr.returncode, 0, r_pr.stdout + r_pr.stderr)
 
+    def test_reconcile_after_interrupted_promotion(self):
+        # check.py --reconcile after a promotion stopped right before or right after its CAS ref move, for journals written by
+        # this version (a real slots.py promote that dies) and by the base version (with phase, is_integration_branch and
+        # started_at): the base's printed lines, streams and exit codes. While a journal is pending, the commands refuse.
+        repo = make_team_repo(self.tmp, name='recon')
+        sdir = self._bootstrap_and_start(repo, harness='t3-code', lead_model='claude-opus')
+        base = git(repo, 'rev-parse', 'refs/heads/main')
+        sha1 = self._approve_t1(repo, sdir, base)
+        self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', sha1, '--base', base, '--ticket', 'T1').returncode, 0)
+        jpath = os.path.join(sdir, '.promote.journal.json')
+        lpath = os.path.join(sdir, 'MERGE_LEDGER.jsonl')
+        w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
+        target_wt = os.path.realpath(repo)
+
+        def reconcile():
+            r = run_py(CHECK_PY, '--repo', repo, '--reconcile')
+            return r.returncode, r.stdout, r.stderr
+
+        def finalized(expected, cand):
+            return 0, f'[reconcile] OK finalized promotion {expected[:12]} -> {cand[:12]} and cleared journal\n', ''
+
+        def promotes(cand, branch='main'):
+            return [r for r in self._read_ledger(sdir) if r.get('event') == 'PROMOTE' and r.get('candidate_sha') == cand and r.get('target_branch') == branch]
+
+        def read_bytes(path):
+            with open(path, 'rb') as f:
+                return f.read()
+
+        def write_journal(expected, cand, ticket, base_version, branch='main', wt=target_wt):
+            journal = {
+                'target_branch': branch, 'target_ref': f'refs/heads/{branch}', 'target_worktree': wt,
+                'expected_head': expected, 'candidate_sha': cand, 'ticket_shas': {ticket: cand}, 'family_independent': True,
+            }
+            if base_version:
+                journal.update({'phase': 'PRE_CAS', 'is_integration_branch': branch == 'main', 'started_at': '2026-01-01T00:00:00+00:00'})
+            with open(jpath, 'w', encoding='utf-8') as f:
+                json.dump(journal, f)
+            return read_bytes(jpath)
+
+        def commit_in_w1(name):
+            with open(os.path.join(w1, name), 'w', encoding='utf-8') as f:
+                f.write(f'{name}\n')
+            git(w1, 'add', name)
+            git(w1, 'commit', '-m', f'feat: {name}')
+            return git(w1, 'rev-parse', 'HEAD')
+
+        def promote_dies(before_cas):
+            # slots.py promote of sha1 as a real process that dies (os._exit) right before or right after its CAS update-ref.
+            code = (
+                'import os, sys\n'
+                f'sys.path.insert(0, {REF_SCRIPTS!r})\n'
+                'import _promote, slots\n'
+                'real_run_git = _promote.run_git\n'
+                'def run_git(cwd, *args, **kw):\n'
+                '    cas = args[:1] == ("update-ref",)\n'
+                f'    if cas and {before_cas}:\n'
+                '        os._exit(17)\n'
+                '    p = real_run_git(cwd, *args, **kw)\n'
+                '    if cas and p.returncode == 0:\n'
+                '        os._exit(17)\n'
+                '    return p\n'
+                '_promote.run_git = run_git\n'
+                f'slots.main(["--repo", {repo!r}, "promote", "--candidate", {sha1!r}, "--expected-head", {base!r}, "--ticket", "T1"])\n'
+            )
+            r = subprocess.run([sys.executable, '-B', '-W', 'error', '-c', code], capture_output=True, text=True, encoding='utf-8')
+            self.assertEqual(r.returncode, 17, r.stdout + r.stderr)
+            with open(jpath, encoding='utf-8') as f:
+                return json.load(f)
+
+        self.assertEqual(reconcile(), (0, '[reconcile] OK no pending promotion journal\n', ''))
+
+        # 1) Stopped before the CAS: the journal, written before the ref move, is cleared and nothing is recorded.
+        promote_dies(before_cas=True)
+        self.assertEqual(git(repo, 'rev-parse', 'refs/heads/main'), base)
+        self.assertEqual(reconcile(), (0, f'[reconcile] OK pre-CAS journal cleared (ref stayed at {base[:12]})\n', ''))
+        self.assertFalse(os.path.exists(jpath))
+        self.assertEqual(promotes(sha1), [])
+
+        # 2) Stopped right after the CAS: this version's journal holds exactly the fields reconcile reads; reconcile syncs the
+        #    checked-out target, appends one PROMOTE row and clears the journal.
+        journal = promote_dies(before_cas=False)
+        self.assertEqual(sorted(journal), ['candidate_sha', 'expected_head', 'family_independent', 'target_branch', 'target_ref', 'target_worktree', 'ticket_shas'])
+        self.assertEqual(
+            (journal['candidate_sha'], journal['expected_head'], journal['target_branch'], journal['target_ref'], journal['ticket_shas'], journal['family_independent']),
+            (sha1, base, 'main', 'refs/heads/main', {'T1': sha1}, True))
+        self.assertTrue(os.path.samefile(journal['target_worktree'], repo))
+        self.assertEqual(git(repo, 'rev-parse', 'refs/heads/main'), sha1)
+        self.assertFalse(os.path.exists(os.path.join(repo, 'mod1.py')))
+        self.assertEqual(reconcile(), finalized(base, sha1))
+        self.assertFalse(os.path.exists(jpath))
+        self.assertTrue(os.path.isfile(os.path.join(repo, 'mod1.py')))
+        self.assertEqual(git(repo, 'status', '--porcelain'), '')
+        self.assertEqual([(r['expected_head'], r['tickets'], r['family_independent']) for r in promotes(sha1)], [(base, {'T1': sha1}, True)])
+
+        # 3) A PROMOTE row with the same candidate_sha and target_branch exists: the journal is cleared without a new row,
+        #    for this version's journal and the base version's.
+        for base_version in (False, True):
+            ledger = read_bytes(lpath)
+            write_journal(base, sha1, 'T1', base_version)
+            self.assertEqual(reconcile(), finalized(base, sha1))
+            self.assertFalse(os.path.exists(jpath))
+            self.assertEqual(read_bytes(lpath), ledger)
+
+        # 4) The base version's journal after the ref moved: the checked-out target is synced, one row appended, journal cleared.
+        sha2 = commit_in_w1('base_journal.txt')
+        git(repo, 'update-ref', 'refs/heads/main', sha2, sha1)
+        write_journal(sha1, sha2, 'T2', base_version=True)
+        self.assertEqual(reconcile(), finalized(sha1, sha2))
+        self.assertFalse(os.path.exists(jpath))
+        self.assertTrue(os.path.isfile(os.path.join(repo, 'base_journal.txt')))
+        self.assertEqual(git(repo, 'status', '--porcelain'), '')
+        self.assertEqual([(r['expected_head'], r['tickets'], r['family_independent']) for r in promotes(sha2)], [(sha1, {'T2': sha2}, True)])
+
+        # 5) The same candidate on another target branch that is not checked out: nothing to sync, a row of its own.
+        git(repo, 'branch', 'side', sha1)
+        git(repo, 'update-ref', 'refs/heads/side', sha2, sha1)
+        write_journal(sha1, sha2, 'T2', base_version=False, branch='side', wt=None)
+        self.assertEqual(reconcile(), finalized(sha1, sha2))
+        self.assertEqual((len(promotes(sha2, 'side')), len(promotes(sha2))), (1, 1))
+
+        # 6) The sync fails (an untracked file in the way): STOPPED on stderr, exit 2, journal kept and no row, for both journal
+        #    versions. While the journal is pending, promote, gate, prepare and receipt refuse and check.py --strict reports it.
+        #    Once the file is gone, a rerun syncs and appends the row before it clears the journal (a ledger it cannot append
+        #    to leaves the journal in place).
+        for base_version in (False, True):
+            head = git(repo, 'rev-parse', 'refs/heads/main')
+            name = f'collide{int(base_version)}.txt'
+            cand = commit_in_w1(name)
+            git(repo, 'update-ref', 'refs/heads/main', cand, head)
+            blocker = os.path.join(repo, name)
+            with open(blocker, 'wb') as f:
+                f.write(b'untracked local file\n')
+            jbytes = write_journal(head, cand, 'T3', base_version)
+            ledger = read_bytes(lpath)
+            self.assertEqual(reconcile(), (2, '', f'check.py: reconcile STOPPED: read-tree -u -m failed in {target_wt}\n'))
+            self.assertEqual((read_bytes(jpath), read_bytes(lpath), read_bytes(blocker)), (jbytes, ledger, b'untracked local file\n'))
+            if not base_version:
+                for args in (
+                    ('promote', '--candidate', cand, '--expected-head', head, '--ticket', 'T3'),
+                    ('gate', '--candidate', cand, '--base', head, '--ticket', 'T3'),
+                    ('prepare', 'w2', '--base', head, '--ticket', 'T4'),
+                    ('receipt', 'w1', '--task-id', 'tw1', '--worker-sha', cand),
+                ):
+                    r = run_py(SLOTS_PY, '--repo', repo, *args)
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertIn('pending promotion journal found in', r.stderr)
+                    self.assertIn('run check.py --reconcile first', r.stderr)
+                r = run_py(CHECK_PY, '--repo', repo, '--strict', '--json')
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertEqual(json.loads(r.stdout)['errors'], ['unresolved .promote.journal.json present; run check.py --reconcile'])
+                self.assertEqual(read_bytes(jpath), jbytes)
+            os.remove(blocker)
+            if not base_version:
+                with open(lpath, 'ab') as f:
+                    f.write(b'not json\n')
+                code, out, err = reconcile()
+                self.assertEqual((code, out), (2, ''), err)
+                self.assertIn('corrupt JSONL', err)
+                self.assertEqual(read_bytes(jpath), jbytes)
+                with open(lpath, 'wb') as f:
+                    f.write(ledger)
+            self.assertEqual(reconcile(), finalized(head, cand))
+            self.assertFalse(os.path.exists(jpath))
+            self.assertTrue(os.path.isfile(blocker))
+            self.assertEqual(git(repo, 'status', '--porcelain'), '')
+            self.assertEqual(len(promotes(cand)), 1)
+
+        # 7) The target moved to a third commit: STOPPED on stderr, exit 2, journal kept.
+        head = git(repo, 'rev-parse', 'refs/heads/main')
+        jbytes = write_journal(base, sha1, 'T1', base_version=False)
+        self.assertEqual(reconcile(), (2, '', f'check.py: reconcile STOPPED: refs/heads/main drifted to third OID {head[:12]}\n'))
+        self.assertEqual(read_bytes(jpath), jbytes)
+
     def test_status_command_is_gone(self):
         repo = make_team_repo(self.tmp, name='nostatus')
         r = run_py(SLOTS_PY, '--repo', repo, 'status')
