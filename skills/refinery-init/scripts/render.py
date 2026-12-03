@@ -233,7 +233,7 @@ def _update_marked_block(existing, begin, end, lines):
     return (base + '\n' if base else '') + block + '\n'
 
 
-def _check_active_leases_enforced(state_dir):
+def _check_active_leases_enforced(state_dir, worker_slots=None):
     q_path = os.path.join(state_dir, 'QUEUE.json')
     if not os.path.isfile(q_path):
         return []
@@ -243,10 +243,12 @@ def _check_active_leases_enforced(state_dir):
         fail(f'corrupt {q_path}: {e}')
     if q.get('control_plane') != 'refinery' or type(q.get('schema_version')) is not int or q.get('schema_version') != 1 or not isinstance(q.get('slots'), dict):
         fail(f'refused --update: {q_path} is not a valid Refinery v1 queue')
+    slots_list = worker_slots if isinstance(worker_slots, list) and worker_slots else ['w1', 'w2']
+    allowed = {s.lower() for s in slots_list if isinstance(s, str)}
     return [
         f"{name}={lease['status']}"
         for name, lease in q['slots'].items()
-        if isinstance(lease, dict) and lease.get('status') in ('IN_PROGRESS', 'PINNED')
+        if str(name).lower() in allowed and isinstance(lease, dict) and lease.get('status') in ('IN_PROGRESS', 'PINNED')
     ]
 
 
@@ -266,7 +268,7 @@ def _build_plan(primary, exclude_path, answers, is_update, replace_files):
     if is_update and existing_cfg:
         changed_topo = [k for k in TOPOLOGY_KEYS if existing_cfg.get(k) != cfg.get(k)]
         if changed_topo:
-            active = _check_active_leases_enforced(os.path.join(ref_dir, 'state'))
+            active = _check_active_leases_enforced(os.path.join(ref_dir, 'state'), existing_cfg.get('worker_slots'))
             if active:
                 fail(f'refused topology update ({", ".join(changed_topo)}) while slots have active leases ({", ".join(active)})')
 
