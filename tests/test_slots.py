@@ -2,6 +2,7 @@
 """Unit tests for slots.py and check.py (prepare, isolated gate, CAS promote, waves, reconcile, lock)."""
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -2291,7 +2292,8 @@ class TestSlotsAndPromotion(unittest.TestCase):
             self.assertEqual(r_g.returncode, 0, r_g.stdout + r_g.stderr)
             toks = [t for t in r_g.stdout.split() if t.startswith('result=')]
             self.assertEqual(len(toks), 1, r_g.stdout)
-            return os.path.basename(toks[0].split('=', 1)[1])
+            # The path runs to the end of the [gate] PASS line, so a path with spaces is read whole.
+            return os.path.basename(re.search(r'\[gate\] PASS .* result=(.+)', r_g.stdout).group(1))
 
         key0 = run_gate_receipt_key()
 
