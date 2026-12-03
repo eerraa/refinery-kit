@@ -30,7 +30,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import slots  # noqa: E402
 from _fs import fail, file_lock, sha256_bytes, write_json  # noqa: E402
-from _gate import check_gate_receipt, execute_gate, gate_lock  # noqa: E402
+from _gate import check_gate_receipt, execute_gate  # noqa: E402
 from _git import git_diff_names_no_renames, glob_match, resolve_repo_context, run_git  # noqa: E402
 from _proc import build_command_argv, run_managed_process, sanitize_gate_env  # noqa: E402
 from _review import FULL_HARNESSES, POS_DECISIONS, active_run_slice, infer_family, resolve_review, sha_eq, writer_families  # noqa: E402
@@ -587,8 +587,7 @@ def check_verdict(v, rules, asked, sha, label):
 
 
 def cmd_verdict(a, primary, sdir):
-    # REVIEW is a gate-sensitive event: take .gate.lock before the state lock, as cp.py does.
-    with gate_lock(sdir, timeout=0.5), locked(sdir):
+    with locked(sdir):
         rows = iter_ledger_unlocked(sdir)
         s = expect(rows, a.change, ('REVIEWING',))
         d, sha, rules = s['review'], s['sha'].lower(), parse_rules(a.rule)
@@ -624,7 +623,7 @@ def cmd_stop(a, primary, sdir):
         fail('--reason must be non-empty text')
     with locked(sdir):
         expect(iter_ledger_unlocked(sdir), a.change, LIVE + ('READY',))
-        q_path, q, seen = load_queue_unlocked(sdir)
+        q_path, q = load_queue_unlocked(sdir)
         freed = [n for n, ls in q['slots'].items() if isinstance(ls, dict) and ls.get('status') == 'IN_PROGRESS'
                  and ls.get('ticket_id') == a.change]
         for n in freed:
@@ -632,7 +631,7 @@ def cmd_stop(a, primary, sdir):
                 q['slots'][n].pop(k, None)
             q['slots'][n].update(status='IDLE', reason=f'flow stop {a.change}')
         if freed:
-            write_json(q_path, q, backup=True, expect=seen)
+            write_json(q_path, q)
         append_event_unlocked(sdir, 'BLOCKED', [('ticket', a.change), ('reason', a.reason), ('flow', 'stop')])
     print(f"[stop] {a.change} STOPPED released={','.join(freed) or 'none'}")
     return 0

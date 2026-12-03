@@ -55,7 +55,7 @@ def main(argv=None):
             path, _ = init_queue_unlocked(d)
         print(f'initialized {path}')
     elif cmd == 'show':
-        _, q, _ = load_queue(d)
+        _, q = load_queue(d)
         _show(q, rest)
     elif cmd == 'event':
         if not rest:

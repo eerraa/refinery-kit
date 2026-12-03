@@ -417,6 +417,23 @@ class TestSlotsAndPromotion(unittest.TestCase):
         self.assertIn('third OID', r.stderr)
         self.assertTrue(os.path.exists(jpath))
 
+    def test_consent_names_only_candidate_sha(self):
+        # Promotion consent (promote-protected, governance-change) is given only through candidate_sha: an approving
+        # USER_DECISION that names the SHA under another key gives none.
+        sys.path.insert(0, REF_SCRIPTS)
+        try:
+            import _review as ref_review  # noqa: E402
+        finally:
+            if REF_SCRIPTS in sys.path:
+                sys.path.remove(REF_SCRIPTS)
+        sha = 'd' * 40
+        for action in ('promote-protected', 'governance-change'):
+            for key in ('governance_sha', 'config_sha', 'post_prepare_sha', 'gate_script_sha'):
+                rows = [{'event': 'USER_DECISION', key: sha, 'decision': 'APPROVE', 'action': action, 'what': 'owner'}]
+                self.assertFalse(ref_review.has_user_decision(rows, sha, action), (action, key))
+            rows = [{'event': 'USER_DECISION', 'candidate_sha': sha.upper(), 'decision': 'APPROVE', 'action': action, 'what': 'owner'}]
+            self.assertTrue(ref_review.has_user_decision(rows, sha, action), action)
+
     def test_lock_timeout_terminates_child_and_grandchild_and_reaps(self):
         repo = make_team_repo(self.tmp, name='lockdemo')
         self._bootstrap_and_start(repo)
@@ -732,19 +749,6 @@ class TestSlotsAndPromotion(unittest.TestCase):
         _, err = ref_gate.check_gate_receipt(sdir, tree_sha, cfg_sha, cmd_sha)
         self.assertIsNone(err)
 
-        # Older passing receipt with state_tampered=False is still accepted; state_tampered=True is still refused.
-        old_pass = dict(rec, state_tampered=False, tampered_reasons=[])
-        with open(gate_json, 'w', encoding='utf-8') as f:
-            json.dump(old_pass, f)
-        _, err_old_pass = ref_gate.check_gate_receipt(sdir, tree_sha, cfg_sha, cmd_sha)
-        self.assertIsNone(err_old_pass)
-
-        old_tampered = dict(rec, state_tampered=True, tampered_reasons=['git/hooks'])
-        with open(gate_json, 'w', encoding='utf-8') as f:
-            json.dump(old_tampered, f)
-        _, err_old_tampered = ref_gate.check_gate_receipt(sdir, tree_sha, cfg_sha, cmd_sha)
-        self.assertIsNotNone(err_old_tampered)
-
         # Non-snapshot refusals (e.g. modifying a tracked file during gate) still refuse and omit tamper fields.
         with open(os.path.join(repo, 'test_app.py'), 'w', encoding='utf-8') as f:
             f.write(
@@ -766,6 +770,33 @@ class TestSlotsAndPromotion(unittest.TestCase):
         self.assertNotIn('state_tampered', dirty_rec)
         self.assertNotIn('tampered_reasons', dirty_rec)
         self.assertFalse(dirty_rec['tracked_clean_after'])
+
+    def test_gate_receipt_judged_without_state_tampered(self):
+        # A tree-keyed receipt is judged on its other fields: state_tampered no longer refuses it, a failing field still does.
+        sys.path.insert(0, REF_SCRIPTS)
+        try:
+            import _gate as ref_gate  # noqa: E402
+        finally:
+            if REF_SCRIPTS in sys.path:
+                sys.path.remove(REF_SCRIPTS)
+        sdir = os.path.join(self.tmp, 'state')
+        tree_sha, cfg_sha, cmd_sha = 'a' * 40, 'b' * 64, 'c' * 64
+        path = ref_gate.gate_receipt_path(sdir, tree_sha, cfg_sha, cmd_sha)
+        os.makedirs(os.path.dirname(path))
+        passing = {'schema_version': 1, 'tree_sha': tree_sha, 'config_sha': cfg_sha, 'cmd_sha': cmd_sha, 'exit_code': 0,
+                   'timed_out': False, 'setup_error': None, 'regex_matched': True, 'clean_before': True,
+                   'tracked_clean_after': True, 'cleanup_error': None}
+        for label, rec, accepted in (
+            ('absent', passing, True),
+            ('false', dict(passing, state_tampered=False, tampered_reasons=[]), True),
+            ('true', dict(passing, state_tampered=True, tampered_reasons=['git/hooks']), True),
+            ('true and failed', dict(passing, state_tampered=True, tampered_reasons=['git/hooks'], exit_code=1), False),
+        ):
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(rec, f)
+            gate_path, err = ref_gate.check_gate_receipt(sdir, tree_sha, cfg_sha, cmd_sha)
+            self.assertEqual(gate_path, path, label)
+            self.assertEqual(err is None, accepted, (label, err))
 
     def test_cleanup_walk_never_follows_links(self):
         from unittest import mock

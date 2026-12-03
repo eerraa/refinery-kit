@@ -3,9 +3,8 @@
 import json
 import os
 
-from _fs import fail, file_lock, file_stat_sig, now, warn, write_json
+from _fs import fail, file_lock, now, warn, write_json
 from _review import (
-    FULL_HARNESSES,
     READ_ONLY_ROLES,
     REVIEW_RECEIPT_STATUSES,
     VALID_HARNESSES,
@@ -20,10 +19,9 @@ from _review import (
 
 CONTROL_PLANE_ID = 'refinery'
 SCHEMA_VERSION = 1
-LEASES = ('IDLE', 'IN_PROGRESS', 'PINNED')
 EVENTS = frozenset((
     'RUN_START', 'DISPATCH', 'RECEIPT', 'REVIEW', 'PROMOTE',
-    'DECISION', 'USER_DECISION', 'BLOCKED', 'ESCALATION', 'SLOT_RESET', 'CORRECTION',
+    'DECISION', 'USER_DECISION', 'BLOCKED',
 ))
 NEEDS = {
     'RUN_START': ('harness', 'lead_model'),
@@ -34,9 +32,6 @@ NEEDS = {
     'DECISION': ('what',),
     'USER_DECISION': ('what',),
     'BLOCKED': ('ticket', 'reason'),
-    'ESCALATION': ('ticket', 'reason'),
-    'SLOT_RESET': ('slot', 'reason'),
-    'CORRECTION': ('what',),
 }
 RESERVED_EVENT_KEYS = frozenset(('event', 'ts'))
 
@@ -75,7 +70,7 @@ def load_queue_unlocked(state_dir):
     except ValueError as e:
         fail(f'corrupt {path}: {e}')
     validate_queue_obj(data, path=path)
-    return path, data, file_stat_sig(path)
+    return path, data
 
 
 def load_queue(state_dir):
@@ -89,7 +84,7 @@ def init_queue_unlocked(state_dir, allow_existing=False):
     if os.path.exists(path):
         if not allow_existing:
             fail(f'{path} already exists; refusing to overwrite')
-        _, existing, _ = load_queue_unlocked(state_dir)
+        _, existing = load_queue_unlocked(state_dir)
         return path, existing
     q = {
         'control_plane': CONTROL_PLANE_ID,
@@ -172,19 +167,7 @@ def is_readonly_slot(slot_val):
 
 
 def append_event_locked(state_dir, event, fields):
-    """Acquire locks in strict hierarchy (.gate.lock -> .cp.lock) and append a ledger event."""
-    ev = str(event or '').strip().upper()
-    if ev in ('REVIEW', 'USER_DECISION', 'RUN_START'):
-        glock = file_lock(os.path.join(state_dir, '.gate.lock'), timeout=0.5)
-        try:
-            glock.__enter__()
-        except SystemExit:
-            fail(f'refused: cannot record {ev} while slots.py gate is running; retry after the gate completes')
-        try:
-            with locked(state_dir):
-                return append_event_unlocked(state_dir, event, fields, _internal=False)
-        finally:
-            glock.__exit__(None, None, None)
+    """Append a ledger event under the state lock (.cp.lock)."""
     with locked(state_dir):
         return append_event_unlocked(state_dir, event, fields, _internal=False)
 
@@ -210,7 +193,7 @@ def append_event_unlocked(state_dir, event, fields, _internal=False):
         fail(f"{ev} requires {', '.join(missing)}")
 
     # Always require valid enforced QUEUE.json before appending any event.
-    q_path, q, q_seen = load_queue_unlocked(state_dir)
+    q_path, q = load_queue_unlocked(state_dir)
     if ev == 'PROMOTE' and not _internal:
         fail('PROMOTE event is reserved; use slots.py promote')
 
@@ -313,7 +296,7 @@ def append_event_unlocked(state_dir, event, fields, _internal=False):
         rec['family_independent'] = info['family_independent']
 
     if q_dirty:
-        write_json(q_path, q, backup=True, expect=q_seen)
+        write_json(q_path, q)
 
     ledger_path = os.path.join(state_dir, 'MERGE_LEDGER.jsonl')
     prefix = ''
