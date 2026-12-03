@@ -1200,7 +1200,9 @@ class TestReviewRecordIntegrity(unittest.TestCase):
                 self.assertIn('forged family_independent=true', err_p)
 
         # Evidence-only family (claude) and other-ticket families (xai, meta) are allowed;
-        # a later writer DISPATCH recorded AFTER the stored REVIEW does not invalidate it.
+        # a later writer DISPATCH recorded AFTER the stored REVIEW in the reviewer's family
+        # makes that approval not family-independent and refuses it on a Full host, while
+        # a post-approval writer DISPATCH in a different known family or on another ticket does not.
         for model in ('claude-opus', 'grok-3', 'llama-3'):
             with self.subTest(allowed_reviewer=model):
                 r_rows = rows + [
@@ -1212,13 +1214,21 @@ class TestReviewRecordIntegrity(unittest.TestCase):
                 self.assertIsNone(err_a)
                 self.assertTrue(info_a['family_independent'])
                 self.assertEqual(info_a['author_families'], ['deepseek', 'google', 'mistral', 'openai'])
-                after_rows = r_rows + [
-                    rev,
+                after_same_fam = r_rows + [
+                    dict(rev, family_independent=True),
                     {'event': 'DISPATCH', 'ticket': 'T', 'task_id': 'w-later', 'role': 'implementation', 'model': model, 'slot': 'w1'},
                 ]
-                info_p, err_p = self.review.resolve_review(after_rows, 'T', sha_y)
-                self.assertIsNone(err_p)
-                self.assertTrue(info_p['family_independent'])
+                info_p, err_p = self.review.resolve_review(after_same_fam, 'T', sha_y)
+                self.assertIsNone(info_p)
+                self.assertIn('T', err_p)
+                self.assertIn('family_independent=true', err_p)
+                after_other_ticket = r_rows + [
+                    dict(rev, family_independent=True),
+                    {'event': 'DISPATCH', 'ticket': 'U', 'task_id': 'w-later', 'role': 'implementation', 'model': model, 'slot': 'w1'},
+                ]
+                info_u, err_u = self.review.resolve_review(after_other_ticket, 'T', sha_y)
+                self.assertIsNone(err_u)
+                self.assertTrue(info_u['family_independent'])
 
         # Degraded-chain rule unchanged: round 1 on Degraded host does not poison round 2 on Full host,
         # while round 1's writer family (openai) is still refused on round 2.
@@ -1297,17 +1307,158 @@ class TestReviewRecordIntegrity(unittest.TestCase):
         self.assertTrue(info_ro['family_independent'])
         self.assertEqual(info_ro['author_families'], ['openai'])
 
-        # A hand-recorded read_only=True DISPATCH paired with a RECEIPT naming candidate_sha still excludes its family (R1).
+        # A hand-recorded read_only=True DISPATCH paired with a RECEIPT naming a full 40-hex worker_sha
+        # is counted as a writing round by both writer_families and candidate-specific writer pairs.
         ro_cand_rows = ro_rows[:3] + [
             {'event': 'DISPATCH', 'ticket': 'TRO', 'task_id': 'ro2', 'role': 'implementation', 'read_only': True, 'model': 'claude-opus', 'slot': 'w1'},
             {'event': 'RECEIPT', 'ticket': 'TRO', 'task_id': 'ro2', 'status': 'READY', 'worker_sha': sha_x},
         ] + ro_rows[5:]
+        self.assertEqual(self.review.writer_families(ro_cand_rows, 'TRO'), {'openai', 'claude'})
         info_rc, err_rc = self.review.resolve_review(
             ro_cand_rows, 'TRO', sha_x,
             pending_review={'event': 'REVIEW', 'ticket': 'TRO', 'task_id': 'r1', 'candidate_sha': sha_x, 'verdict': 'APPROVED'},
         )
         self.assertIsNone(info_rc)
         self.assertIn('claude', err_rc)
+
+    def test_post_approval_writer_round_refused_at_promotion_check(self):
+        sha_x = '1' * 40
+        sha_y = '2' * 40
+        base_rows = [
+            {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'qwen2.5'},
+            {'event': 'DISPATCH', 'ticket': 'TPOST', 'task_id': 'w1', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': 'TPOST', 'task_id': 'w1', 'status': 'READY', 'worker_sha': sha_x},
+            {'event': 'DISPATCH', 'ticket': 'TPOST', 'task_id': 'r1', 'role': 'review', 'model': 'claude-opus', 'slot': 'w1-readonly', 'review_sha': sha_x},
+            {'event': 'RECEIPT', 'ticket': 'TPOST', 'task_id': 'r1', 'status': 'APPROVED'},
+            {'event': 'REVIEW', 'ticket': 'TPOST', 'task_id': 'r1', 'candidate_sha': sha_x, 'verdict': 'APPROVED',
+             'author_family': 'openai', 'reviewer_family': 'claude', 'family_independent': True},
+        ]
+
+        # Post-approval writer DISPATCH in reviewer's family -> refused with ticket name; not family-independent.
+        after_disp = base_rows + [
+            {'event': 'DISPATCH', 'ticket': 'TPOST', 'task_id': 'w2', 'role': 'implementation', 'model': 'claude-sonnet', 'slot': 'w1'},
+        ]
+        info_d, err_d = self.review.resolve_review(after_disp, 'TPOST', sha_x)
+        self.assertIsNone(info_d)
+        self.assertIn('TPOST', err_d)
+        self.assertIn('family_independent=true', err_d)
+        info_d_nr, err_d_nr = self.review.resolve_review(after_disp, 'TPOST', sha_x, require_full_independence=False)
+        self.assertIsNone(err_d_nr)
+        self.assertFalse(info_d_nr['family_independent'])
+        self.assertEqual(info_d_nr['author_families'], ['claude', 'openai'])
+
+        # Post-approval RECEIPT naming reviewer's family paired with a pre-approval writer DISPATCH -> refused.
+        after_rcpt = base_rows + [
+            {'event': 'RECEIPT', 'ticket': 'TPOST', 'task_id': 'w1', 'status': 'READY', 'model': 'claude-sonnet', 'worker_sha': sha_y},
+        ]
+        info_r, err_r = self.review.resolve_review(after_rcpt, 'TPOST', sha_x)
+        self.assertIsNone(info_r)
+        self.assertIn('TPOST', err_r)
+        self.assertIn('claude', err_r)
+
+        # Post-approval writer DISPATCH with blank model -> adds 'unknown' and is refused on Full host.
+        after_unk = base_rows + [
+            {'event': 'DISPATCH', 'ticket': 'TPOST', 'task_id': 'w-unk', 'role': 'implementation', 'model': '   ', 'slot': 'w1'},
+        ]
+        info_u, err_u = self.review.resolve_review(after_unk, 'TPOST', sha_x)
+        self.assertIsNone(info_u)
+        self.assertIn('TPOST', err_u)
+        self.assertIn('unknown', err_u)
+
+        # Post-approval writer DISPATCH in a different known family -> still independent and allowed.
+        after_other_fam = base_rows + [
+            {'event': 'DISPATCH', 'ticket': 'TPOST', 'task_id': 'w-gem', 'role': 'implementation', 'model': 'gemini-pro', 'slot': 'w1'},
+        ]
+        info_g, err_g = self.review.resolve_review(after_other_fam, 'TPOST', sha_x)
+        self.assertIsNone(err_g)
+        self.assertTrue(info_g['family_independent'])
+        self.assertEqual(info_g['author_families'], ['google', 'openai'])
+
+        # Degraded host: post-approval writer DISPATCH in reviewer's family stays allowed (family_independent=False).
+        deg_rows = [
+            {'event': 'RUN_START', 'harness': 'claude-code', 'lead_model': 'claude-opus'},
+            *base_rows[1:5],
+            {'event': 'REVIEW', 'ticket': 'TPOST', 'task_id': 'r1', 'candidate_sha': sha_x, 'verdict': 'APPROVED',
+             'author_family': 'openai', 'reviewer_family': 'claude', 'family_independent': False},
+            {'event': 'DISPATCH', 'ticket': 'TPOST', 'task_id': 'w2', 'role': 'implementation', 'model': 'claude-sonnet', 'slot': 'w1'},
+        ]
+        info_deg, err_deg = self.review.resolve_review(deg_rows, 'TPOST', sha_x)
+        self.assertIsNone(err_deg)
+        self.assertFalse(info_deg['family_independent'])
+
+    def test_readonly_writer_dispatch_with_worker_sha_consistent(self):
+        sha_x = '3' * 40
+        sha_y = '4' * 40
+        # Round 1: read_only=True writer-role DISPATCH + RECEIPT naming full 40-hex worker_sha=sha_x (plus receipt model).
+        # Round 2: normal writer DISPATCH(openai) + RECEIPT(worker_sha=sha_y).
+        rows = [
+            {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'qwen2.5'},
+            {'event': 'DISPATCH', 'ticket': 'TRO2', 'task_id': 'ro1', 'role': 'implementation', 'read_only': True, 'model': 'claude-opus', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': 'TRO2', 'task_id': 'ro1', 'status': 'READY', 'model': 'mistral-large', 'worker_sha': sha_x},
+            {'event': 'DISPATCH', 'ticket': 'TRO2', 'task_id': 'w2', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': 'TRO2', 'task_id': 'w2', 'status': 'READY', 'worker_sha': sha_y},
+        ]
+        self.assertEqual(self.review.writer_families(rows, 'TRO2'), {'claude', 'mistral', 'openai'})
+
+        # Reviewing round 2 (sha_y) with either claude or mistral (from round 1's read_only+worker_sha) is refused.
+        for bad_model in ('claude-sonnet', 'devstral-small'):
+            with self.subTest(bad_model=bad_model):
+                r_rows = rows + [
+                    {'event': 'DISPATCH', 'ticket': 'TRO2', 'task_id': 'r1', 'role': 'review', 'model': bad_model, 'slot': 'w1-readonly', 'review_sha': sha_y},
+                    {'event': 'RECEIPT', 'ticket': 'TRO2', 'task_id': 'r1', 'status': 'APPROVED'},
+                ]
+                rev = {'event': 'REVIEW', 'ticket': 'TRO2', 'task_id': 'r1', 'candidate_sha': sha_y, 'verdict': 'APPROVED'}
+                info, err = self.review.resolve_review(r_rows, 'TRO2', sha_y, pending_review=rev)
+                self.assertIsNone(info)
+                self.assertIn('TRO2', err)
+                self.assertIn('family_independent=true', err)
+
+        # A read_only writer-role DISPATCH whose paired RECEIPT has blank/non-SHA worker_sha stays excluded.
+        non_sha_rows = [
+            {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'qwen2.5'},
+            {'event': 'DISPATCH', 'ticket': 'TRO3', 'task_id': 'ro1', 'role': 'implementation', 'read_only': True, 'model': 'claude-opus', 'slot': 'w1-readonly'},
+            {'event': 'RECEIPT', 'ticket': 'TRO3', 'task_id': 'ro1', 'status': 'OK', 'worker_sha': 'none'},
+            {'event': 'DISPATCH', 'ticket': 'TRO3', 'task_id': 'w1', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': 'TRO3', 'task_id': 'w1', 'status': 'READY', 'worker_sha': sha_x},
+        ]
+        self.assertEqual(self.review.writer_families(non_sha_rows, 'TRO3'), {'openai'})
+
+        # Blank-model read_only writer-role DISPATCH + worker_sha RECEIPT without model -> 'unknown';
+        # with receipt model -> that family only (no 'unknown').
+        ro_blank_no_rcpt_model = [
+            {'event': 'DISPATCH', 'ticket': 'TRO4', 'task_id': 'ro1', 'role': 'implementation', 'read_only': True, 'model': '  ', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': 'TRO4', 'task_id': 'ro1', 'status': 'READY', 'worker_sha': sha_x},
+        ]
+        self.assertEqual(self.review.writer_families(ro_blank_no_rcpt_model, 'TRO4'), {'unknown'})
+        ro_blank_with_rcpt_model = [
+            {'event': 'DISPATCH', 'ticket': 'TRO4', 'task_id': 'ro1', 'role': 'implementation', 'read_only': True, 'model': '  ', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': 'TRO4', 'task_id': 'ro1', 'status': 'READY', 'model': 'claude-opus', 'worker_sha': sha_x},
+        ]
+        self.assertEqual(self.review.writer_families(ro_blank_with_rcpt_model, 'TRO4'), {'claude'})
+
+        # Post-approval read_only writer-role DISPATCH + worker_sha RECEIPT in reviewer's family -> refused at promotion;
+        # without worker_sha -> still allowed.
+        approved = [
+            {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'qwen2.5'},
+            {'event': 'DISPATCH', 'ticket': 'TRO5', 'task_id': 'w1', 'role': 'implementation', 'model': 'openai/gpt-pro', 'slot': 'w1'},
+            {'event': 'RECEIPT', 'ticket': 'TRO5', 'task_id': 'w1', 'status': 'READY', 'worker_sha': sha_x},
+            {'event': 'DISPATCH', 'ticket': 'TRO5', 'task_id': 'r1', 'role': 'review', 'model': 'claude-opus', 'slot': 'w1-readonly', 'review_sha': sha_x},
+            {'event': 'RECEIPT', 'ticket': 'TRO5', 'task_id': 'r1', 'status': 'APPROVED'},
+            {'event': 'REVIEW', 'ticket': 'TRO5', 'task_id': 'r1', 'candidate_sha': sha_x, 'verdict': 'APPROVED',
+             'author_family': 'openai', 'reviewer_family': 'claude', 'family_independent': True},
+            {'event': 'DISPATCH', 'ticket': 'TRO5', 'task_id': 'ro-after', 'role': 'implementation', 'read_only': True, 'model': 'claude-sonnet', 'slot': 'w1-readonly'},
+            {'event': 'RECEIPT', 'ticket': 'TRO5', 'task_id': 'ro-after', 'status': 'OK'},
+        ]
+        info_ok, err_ok = self.review.resolve_review(approved, 'TRO5', sha_x)
+        self.assertIsNone(err_ok)
+        self.assertTrue(info_ok['family_independent'])
+        approved_with_sha = approved + [
+            {'event': 'RECEIPT', 'ticket': 'TRO5', 'task_id': 'ro-after', 'status': 'READY', 'worker_sha': sha_y},
+        ]
+        info_bad, err_bad = self.review.resolve_review(approved_with_sha, 'TRO5', sha_x)
+        self.assertIsNone(info_bad)
+        self.assertIn('TRO5', err_bad)
+        self.assertIn('family_independent=true', err_bad)
 
 
 if __name__ == '__main__':

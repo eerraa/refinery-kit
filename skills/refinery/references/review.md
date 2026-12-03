@@ -17,7 +17,8 @@ A finding blocks only on default git/tool config with Lead input and trusted con
 - One reviewer per review in a fresh read-only session; never reuse prior reviewers.
 
 ## 4. Independence
-- Full (`t3-code`, `paseo`): known reviewer family differing from every writer family across all rounds (Lead too after `--self`); `flow.py review` refuses others and `cp.py`/`slots.py promote` require `family_independent=true`.
+- Full (`t3-code`, `paseo`): known reviewer family differing from every writer family across all rounds recorded up to promotion (Lead too after `--self`, including any writer round recorded for the ticket after the approving `REVIEW`); `flow.py review` refuses others and `cp.py`/`slots.py promote` require `family_independent=true`.
+- Writing rounds: every non-`read_only` writer-role `DISPATCH` (and its paired `RECEIPT`s) counts as a writing round; a `read_only` writer-role `DISPATCH` is excluded unless a paired same-ticket `RECEIPT` names a full 40-hex `worker_sha`, in which case both `writer_families` and candidate-specific writer pairs count it as a writing round.
 - Degraded (`claude-code`, `codex-cli`, `antigravity`): `family_independent=false`; fresh read-only subagent, never Lead or writer.
 
 ## 5. Wave commits
