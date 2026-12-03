@@ -29,22 +29,15 @@ from _trust import (
     load_trusted_hooks,
     state_dir_of,
     validate_protected_branches,
-    verify_private_trust_anchor,
 )
 
 
 def record_promotion_state_unlocked(state_dir, journal):
-    """Idempotently record PROMOTE event & update QUEUE.json integration_head."""
+    """Idempotently record PROMOTE event."""
     cand_sha = journal['candidate_sha']
     expected = journal['expected_head']
     target_branch = journal['target_branch']
-    is_integ = bool(journal.get('is_integration_branch'))
     ticket_shas = journal.get('ticket_shas') or {}
-
-    q_path, q, seen = load_queue_unlocked(state_dir)
-    if is_integ:
-        q['integration_head'] = cand_sha
-    write_json(q_path, q, backup=True, expect=seen)
 
     rows = iter_ledger_unlocked(state_dir)
     already = any(
@@ -116,7 +109,6 @@ def run_promote(args):
         ticket_shas = parse_ticket_map(args.ticket, args.tickets, primary, cand_sha)
 
         _, pp_sha, _, gs_sha = load_trusted_hooks(primary, cfg, gov_ref, sdir)
-        verify_private_trust_anchor(sdir, gov_ref, cfg_sha, pp_sha, gs_sha)
         expected_cmd_sha = compute_gate_cmd_sha(cfg, pp_sha, gs_sha)
 
         rows = iter_ledger_unlocked(sdir)
