@@ -2,7 +2,7 @@
 
 All notable changes to `refinery-kit` are documented in this file.
 
-## [3.0.0] - 2026-12-03
+## [3.0.0] - 2026-12-06
 
 ### Upgrading from 2.0.x
 1. `check.py --repo "<repo>" --strict`.

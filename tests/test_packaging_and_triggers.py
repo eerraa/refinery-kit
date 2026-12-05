@@ -292,7 +292,7 @@ class TestPackagingAndTriggers(unittest.TestCase):
         with open(os.path.join(REPO_ROOT, 'CHANGELOG.md'), encoding='utf-8') as f:
             headings = [line for line in f.read().splitlines() if line.startswith('## [')]
         self.assertTrue(headings, 'CHANGELOG.md has no release heading')
-        self.assertEqual(headings[0], '## [3.0.0] - 2026-12-03')
+        self.assertEqual(headings[0], '## [3.0.0] - 2026-12-06')
         for heading in headings:
             m = re.fullmatch(r'## \[\d+\.\d+\.\d+\] - (\d{4}-\d{2}-\d{2})', heading)
             self.assertIsNotNone(m, f'release heading without a date in the form "## [x.y.z] - YYYY-MM-DD": {heading!r}')
@@ -303,7 +303,7 @@ class TestPackagingAndTriggers(unittest.TestCase):
 
     def test_changelog_has_upgrade_notes(self):
         title = 'Upgrading from 2.0.x'
-        heading = '## [3.0.0] - 2026-12-03'
+        heading = '## [3.0.0] - 2026-12-06'
         with open(os.path.join(REPO_ROOT, 'CHANGELOG.md'), encoding='utf-8') as f:
             lines = f.read().splitlines()
         self.assertTrue(heading in lines, f'CHANGELOG.md has no heading "{heading}"')
