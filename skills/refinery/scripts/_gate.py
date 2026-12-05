@@ -68,6 +68,7 @@ def check_gate_receipt(state_dir, tree_sha, config_sha, cmd_sha):
         or gate.get('timed_out') is not False
         or gate.get('setup_error') is not None
         or gate.get('regex_matched') is not True
+        or gate.get('unittest_zero_tests') is True
         or gate.get('clean_before') is not True
         or gate.get('tracked_clean_after') is not True
         or gate.get('cleanup_error') is not None
@@ -136,6 +137,7 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
             'tree_sha': tree_sha, 'config_sha': cfg_sha, 'cmd_sha': cmd_sha,
             'governance_ref': gov_ref, 'ticket_shas': {},
             'exit_code': 1, 'timed_out': False, 'regex_matched': False,
+            'unittest_zero_tests': None,
             'clean_before': False, 'tracked_clean_after': False,
             'setup_error': 'gate in progress or aborted',
             'cleanup_error': None, 'duration_s': 0.0,
@@ -161,7 +163,7 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
         gate_env = sanitize_gate_env(os.environ, extra_env)
 
         t0 = time.monotonic()
-        rc, out, err, timed_out = 1, '', '', False
+        rc, output, timed_out = 1, '', False
         clean_before = tracked_clean_after = False
         regex_matched = True
         setup_err = None
@@ -196,11 +198,12 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
                         )
                         with lock_ctx:
                             rc, out, err, timed_out = run_managed_process(argv, cwd=tmp_wt, timeout=gate_timeout, capture=True, env=gate_env)
+                        output = out + '\n' + err
 
                         post_tracked = [l for l in run_git(tmp_wt, 'status', '--porcelain', '--untracked-files=no', env=gate_env).stdout.splitlines() if l.strip()]
                         tracked_clean_after = (len(post_tracked) == 0 and run_git(tmp_wt, 'rev-parse', 'HEAD', env=gate_env).stdout.strip() == cand_sha)
                         if gate_regex:
-                            regex_matched = bool(re.search(gate_regex, out + '\n' + err, re.M))
+                            regex_matched = bool(re.search(gate_regex, output, re.M))
         except SystemExit as e:
             setup_err = setup_err or f'gate setup aborted (exit {e.code})'
         except OSError as e:
@@ -213,21 +216,24 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
                     cleanup_err = str(e)
 
         duration_s = round(time.monotonic() - t0, 2)
+        test_counts = re.findall(r'^Ran ([0-9]+) tests? in ', output, re.M)
+        unittest_zero_tests = not test_counts[-1].strip('0') if test_counts else None
         record = {
             'schema_version': 1, 'candidate_sha': cand_sha, 'base_sha': base_sha,
             'tree_sha': tree_sha, 'config_sha': cfg_sha, 'cmd_sha': cmd_sha,
             'governance_ref': gov_ref, 'ticket_shas': ticket_shas,
             'exit_code': rc, 'timed_out': timed_out, 'regex_matched': regex_matched,
+            'unittest_zero_tests': unittest_zero_tests,
             'clean_before': clean_before, 'tracked_clean_after': tracked_clean_after,
             'setup_error': setup_err,
             'cleanup_error': cleanup_err, 'duration_s': duration_s,
-            'recorded_at': now(), 'output_tail': (out + '\n' + err).strip().splitlines()[-20:],
+            'recorded_at': now(), 'output_tail': output.strip().splitlines()[-20:],
         }
         write_json(result_path, record)
 
     passed = (
         setup_err is None and rc == 0 and not timed_out and regex_matched
-        and clean_before and tracked_clean_after and cleanup_err is None
+        and clean_before and tracked_clean_after and cleanup_err is None and not unittest_zero_tests
     )
     reasons = []
     if not passed:
@@ -243,6 +249,8 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
             reasons.append('worktree tracked files modified during gate')
         if cleanup_err:
             reasons.append(f'cleanup_error={cleanup_err}')
+        if unittest_zero_tests:
+            reasons.append('no tests ran')
     return {
         'passed': passed,
         'reasons': reasons,

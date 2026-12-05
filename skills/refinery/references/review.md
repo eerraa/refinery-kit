@@ -14,6 +14,7 @@ A finding blocks only on default git/tool config with Lead input and trusted con
 ## 3. One review, one fix round
 - Review 1 asks every `review` criterion; on `REWORK`, `fix` runs one round in start's slot/mode with failed criteria and blocking findings.
 - Review 2 asks failed criteria and blocking findings on the diff from review 1; `APPROVED` -> READY, else STOPPED.
+- Both briefs list [test changes](flow.md#test-changes-in-review-briefs).
 - One reviewer per review in a fresh read-only session; never reuse reviewers.
 
 ## 4. Independence

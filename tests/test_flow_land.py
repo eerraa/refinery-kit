@@ -311,6 +311,31 @@ class TestFlowLand(unittest.TestCase):
 
     # B5
 
+    def test_land_reruns_and_refuses_a_zero_test_gate_receipt(self):
+        cfg_path = os.path.join(self.repo, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+        cfg['checks']['gate_at_submit'] = False
+        cfg['checks']['gate_cmd'] = 'python -c "print(\'Ran 0 tests in 0s\\nOK\')"'
+        base = self.commit({'.refinery/config.json': json.dumps(cfg)}, wt=self.repo)
+        sha = self.ready('C1', SUB)
+        r = tf.run_py(tf.SLOTS_PY, '--repo', self.repo, 'gate', '--candidate', sha, '--base', base, '--ticket', 'C1')
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('no tests ran', r.stderr)
+        receipt = r.stderr.strip().split('recorded at ', 1)[1]
+        with open(receipt, encoding='utf-8') as f:
+            stored = json.load(f)
+        self.assertEqual(stored['exit_code'], 0)
+        self.assertIs(stored['regex_matched'], True)
+        self.assertIs(stored['unittest_zero_tests'], True)
+
+        before = self.snap()
+        r = self.flow('land', 'C1')
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('no tests ran', r.stderr)
+        self.assertIn('still READY', r.stderr)
+        self.assertEqual((self.snap(), self.head('main')), (before, base))
+
     def test_land_does_not_rerun_a_passed_gate(self):
         cfg_path = os.path.join(self.repo, '.refinery', 'config.json')
         with open(cfg_path, encoding='utf-8') as f:

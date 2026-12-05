@@ -275,6 +275,47 @@ class TestSlotsAndPromotion(unittest.TestCase):
         sib_root = os.path.join(self.tmp, 'sibdemo-refinery-worktrees')
         self.assertEqual([e for e in os.listdir(sib_root) if e.startswith('.g-')], [])
 
+    def test_gate_uses_last_unittest_summary(self):
+        repo = make_team_repo(self.tmp, gate_cmd='python -B gate_output.py')
+        sdir = self._bootstrap_and_start(repo)
+        base = git(repo, 'rev-parse', 'HEAD')
+        for label, script, zero_tests, code, regex_matched, reasons in (
+            ('zero last', "print('Ran 1 test in 0s\\nOK'); print('Ran 0 tests in 0s', file=sys.stderr); print('noise\\n'*21, file=sys.stderr)",
+             True, 0, True, 'no tests ran'),
+            ('positive last', "print('Ran 0 tests in 0s\\nRan 1 test in 0s\\nOK')",
+             False, 0, True, ''),
+            ('no summary', "print('prefix Ran 0 tests in 0s\\nRan 0 tests without timing\\nOK')",
+             None, 0, True, ''),
+            ('exit and regex failure', "print('Ran 0 tests in 0s\\nNO TESTS RAN'); sys.exit(5)",
+             True, 5, False, "exit_code=5; gate_success_regex '\\\\bOK\\\\b' not matched; no tests ran"),
+        ):
+            with self.subTest(label=label):
+                with open(os.path.join(repo, 'gate_output.py'), 'w', encoding='utf-8') as f:
+                    f.write(f'import sys\n{script}\n')
+                git(repo, 'add', 'gate_output.py')
+                git(repo, 'commit', '-m', label)
+                sha = git(repo, 'rev-parse', 'HEAD')
+                r = run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', sha, '--base', base, '--ticket', 'T1')
+                self.assertEqual(r.returncode, 2 if reasons else 0, r.stdout + r.stderr)
+                if reasons:
+                    self.assertIn(f'({reasons}); recorded at ', r.stderr)
+                    path = r.stderr.strip().split('recorded at ', 1)[1]
+                else:
+                    path = r.stdout.strip().split('result=', 1)[1]
+                with open(path, encoding='utf-8') as f:
+                    receipt = json.load(f)
+                self.assertEqual(receipt['exit_code'], code)
+                self.assertIs(receipt['regex_matched'], regex_matched)
+                self.assertIs(receipt['unittest_zero_tests'], zero_tests)
+                self.assertTrue(os.path.samefile(os.path.dirname(path), os.path.join(sdir, 'gates')))
+
+        r = run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', sha, '--base', 'bad-base', '--ticket', 'T1')
+        self.assertNotEqual(r.returncode, 0)
+        with open(path, encoding='utf-8') as f:
+            provisional = json.load(f)
+        self.assertIsNone(provisional['unittest_zero_tests'])
+        self.assertEqual(provisional['setup_error'], 'gate in progress or aborted')
+
     def test_promote_guards_governance_consent_dirty_target_and_wave(self):
         repo = make_team_repo(self.tmp, name='wavedemo', integration_branch='dev')
         sdir = self._bootstrap_and_start(repo, harness='t3-code', lead_model='gemini-pro')
@@ -788,6 +829,9 @@ class TestSlotsAndPromotion(unittest.TestCase):
                    'tracked_clean_after': True, 'cleanup_error': None}
         for label, rec, accepted in (
             ('absent', passing, True),
+            ('no unittest summary', dict(passing, unittest_zero_tests=None), True),
+            ('positive unittest summary', dict(passing, unittest_zero_tests=False), True),
+            ('zero unittest summary', dict(passing, unittest_zero_tests=True), False),
             ('false', dict(passing, state_tampered=False, tampered_reasons=[]), True),
             ('true', dict(passing, state_tampered=True, tampered_reasons=['git/hooks']), True),
             ('true and failed', dict(passing, state_tampered=True, tampered_reasons=['git/hooks'], exit_code=1), False),

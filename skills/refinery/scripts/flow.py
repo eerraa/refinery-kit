@@ -31,7 +31,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import slots  # noqa: E402
 from _fs import fail, file_lock, sha256_bytes, write_json  # noqa: E402
 from _gate import check_gate_receipt, execute_gate  # noqa: E402
-from _git import git_diff_names_no_renames, glob_match, resolve_repo_context, run_git  # noqa: E402
+from _git import (  # noqa: E402
+    git_diff_changed_lines,
+    git_diff_names_no_renames,
+    git_diff_status_no_renames,
+    glob_match,
+    resolve_repo_context,
+    run_git,
+)
 from _proc import build_command_argv, run_managed_process, sanitize_gate_env  # noqa: E402
 from _review import FULL_HARNESSES, POS_DECISIONS, active_run_slice, infer_family, resolve_review, sha_eq, writer_families  # noqa: E402
 from _state import (  # noqa: E402
@@ -470,6 +477,54 @@ def cmd_submit(a, primary, sdir):
     return 0
 
 
+TEST_DEF = re.compile(r'^\s*(?:async[ \t]+)?def[ \t]+(test[^\s(\[]*)')
+SKIP_MARKER = re.compile(r'skip|xfail|expectedfailure', re.I)
+
+
+def is_test_file(path):
+    *dirs, name = path.split('/')
+    stem, _, ext = name.rpartition('.')
+    return ('test' in dirs or 'tests' in dirs or name.startswith('test')
+            or bool(ext and stem.endswith(('_test', '.test', '.spec'))))
+
+
+def review_test_change_lines(primary, base, sha):
+    removed_tests, skip_markers = [], []
+    incomplete = False
+    try:
+        for status, path in git_diff_status_no_renames(primary, base, sha):
+            if not is_test_file(path):
+                continue
+            display_path = path if path.isprintable() else repr(path)
+            if status == 'D':
+                removed_tests.append(display_path)
+                continue
+            added_names, removed_names = set(), []
+            for sign, line in git_diff_changed_lines(primary, base, sha, path):
+                definition = TEST_DEF.match(line)
+                if sign == '+':
+                    if definition:
+                        added_names.add(definition[1])
+                    if SKIP_MARKER.search(line):
+                        skip_markers.append(f'{display_path}: {line.strip()}')
+                elif definition:
+                    removed_names.append(definition[1])
+            removed_tests.extend(f'{display_path}: {name}' for name in removed_names if name not in added_names)
+    except OSError:
+        incomplete = True
+
+    for heading, entries in (('Removed tests', removed_tests), ('New skip markers', skip_markers)):
+        if entries:
+            yield f'{heading}:'
+            yield from (f'- {entry}' for entry in entries[:50])
+            if len(entries) > 50:
+                yield f'and {len(entries) - 50} more'
+        else:
+            yield f'{heading}: none'
+    if incomplete:
+        yield 'Test change lists may be incomplete (git diff failed).'
+
+
 def review_brief(primary, cpath, change, task, sha, base, prev, asked, fpath, invariants):
     return [f'# Review brief: change {change}, task {task}',
             f'Contract (goal, scope, criteria): {cpath}',
@@ -481,6 +536,7 @@ def review_brief(primary, cpath, change, task, sha, base, prev, asked, fpath, in
             *([f'F ids are blocking findings of the first review; pass means closed: {fpath}'] if fpath else []),
             'Read only: do not edit, create or delete files, commit, switch branches or start other agents.',
             f'Read the change with: git -C "{primary}" diff {prev or base} {sha}',
+            *review_test_change_lines(primary, base, sha),
             'Answer each listed id exactly once with pass, fail or uncertain; a fail or uncertain needs',
             'evidence (file:line and why). Ids that are not listed are refused; the Lead rules on each uncertain.',
             'Findings: report a defect outside the listed ids only when, on the default configuration of git and the tools,',

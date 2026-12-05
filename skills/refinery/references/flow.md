@@ -20,6 +20,15 @@ UTF-8 JSON, at most 64 KB, with exactly: `change` (the ledger `ticket`; letters,
 - `next [CHANGE] [--all]`: writes nothing; per contract: state, next verb and awaited task, minutes in state and since `start`, builds, reviews. Without CHANGE: on stderr first the charter's path and first 12 lines (or `charter: none`) and the last five rulings; no PROMOTED or STOPPED change unless `--all`.
 - `report`: writes nothing; per change: minutes from first `start` to READY and PROMOTED, builds, reviews, fix round, state, followed by indented lines for every dismissed finding (`dismissed Fn: <reason>`) and every Lead ruling on an uncertain answer (`ruling ID=pass|fail: <reason>`) when present; totals: changes, model runs (not `--self` builds), median minutes to READY, approved at first review.
 
+## Test changes in review briefs
+
+Every review brief lists test changes from the change's original base to the reviewed commit, immediately after `Read the change with:`. The reviewer weighs the lists when answering the criteria.
+
+- **Removed tests** include deleted test files and removed Python `def test` or `async def test` lines whose name is absent from the added lines in the same file. A rename counts as a deletion and an addition.
+- **New skip markers** include added lines in test files that contain `skip`, `xfail` or `expectedfailure` in any case.
+
+A test file is a path in a `test` or `tests` directory or a filename starting with `test` or ending in `_test.<ext>`, `.test.<ext>` or `.spec.<ext>`. Each list shows `none` when empty or up to 50 entries followed by `and N more` for any remaining entries.
+
 ## `--self`
 
 The Lead writes: `DISPATCH` records the latest `RUN_START` `lead_model` (so the Lead's family is a writer's) and `self: true`; no brief (start prints the contract path, fix the brief's lines). A `--self` start or fix binds the run (rows from the latest `RUN_START`) to its change: other changes' writer rounds are refused, and a `--self` round once the run holds one; record a new `RUN_START` in a fresh session.
@@ -27,6 +36,12 @@ The Lead writes: `DISPATCH` records the latest `RUN_START` `lead_model` (so the 
 ## `land CHANGE... [--target B] [--dry-run] [--allow-governance-change]`
 
 All changes READY. Gate receipts under `<state>/gates/` are keyed by the candidate's tree, the trusted config digest and the gate command digest (not by candidate, base or ticket commits); a failing gate rerun on the same tree, config and command replaces an earlier passing receipt before the command runs. Candidate: the approved commit if one change descends from the target's head; else, for each approved commit in order, a merge commit of the running head (first parent) and that commit with the tree `git merge-tree --write-tree` gives, dated by the inputs so a rerun rebuilds them, writing no checkout, index or ref. Refused, landing nothing, on a conflict (paths printed); stop the conflicting change with `flow.py stop` and plan its work again as a new change based on the target's new head. Then `land` reuses a stored passing gate receipt for the candidate's tree under the current trusted config and gate command (so one READY change descending from the target's head runs no gate command when config and command did not change since `submit`), and otherwise runs `slots.py gate` once on the final candidate tree (when `checks.gate_at_submit` was `false`, config or gate command changed, or `land` built merge commits). Finally `slots.py promote` promotes with the candidate, head, ticket map and options; refusals pass through. Each promoted change gets a `DECISION` (`flow: land`); if `PROMOTE` rows already show all of them on the target, they are only recorded.
+
+## Isolated gate results
+
+`slots.py gate` and the isolated gates run by `flow.py submit` and `flow.py land` check the last `Ran N test(s) in ...` line in the same combined output as `gate_success_regex`. A zero count adds `no tests ran` to the gate's failure reasons even when the command exits successfully and the regex matches. Other summaries and output without a summary follow the usual gate checks.
+
+New gate receipts record `unittest_zero_tests` as `true` for a zero count, `false` for a positive count or `null` when there is no summary or the receipt is provisional. A receipt with `true` cannot be reused. Older receipts without the field still use the usual receipt checks.
 
 ## States
 

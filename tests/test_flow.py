@@ -598,6 +598,67 @@ class TestFlow(unittest.TestCase):
         self.assertIn('Ids to answer: R2, R3', text2)
         self.assertIn(f'diff {sha} {sha2}', text2)
 
+    def test_review_brief_lists_test_changes_from_start_base(self):
+        original = {
+            'test deleted.txt/test old.txt': 'def test_deleted_with_file(): pass\n',
+            'test_renamed.txt': '# XFaIl on windows\n',
+            'case_test.py': ('def test_same(): pass\n'
+                             'async def test_removed(): pass\n'
+                             'def helper(): pass\n'
+                             '# skip removed marker\n'),
+            'z.spec.ts': ''.join(f'def test_bulk_{n}(): pass\n' for n in range(52)),
+        }
+        os.mkdir(os.path.join(self.repo, 'test deleted.txt'))
+        self.base = self.commit(original, wt=self.repo, msg='Add test files to the start base')
+        self.plan(scope=['**'], tests=[])
+        self.start()
+        git(self.w1, 'rm', '--', 'test deleted.txt/test old.txt')
+        git(self.w1, 'mv', '--', 'test_renamed.txt', 'renamed.test.txt')
+        for folder in ('test', 'tests'):
+            os.makedirs(os.path.join(self.w1, folder))
+        sha = self.commit({
+            'case_test.py': 'def test_same(arg): pass\n',
+            'contest.py': '# skip unrelated source\n',
+            'test deleted.txt': '# skip on windows\n',
+            'test/check.js': '// SKIP on windows\n',
+            'test suite.txt': '# expectedFailure for now\n',
+            'tests/check.py': '# skip on windows\n',
+            'z.spec.ts': ''.join(f'// skip bulk marker {n}\n' for n in range(52)),
+        })
+        self.ok(self.flow('submit', 'C1', '--sha', sha))
+        _, brief = self.ok(self.flow('review', 'C1', '--model', REVIEWER)).stdout.splitlines()
+        content = self.read(brief)
+        read_diff, after_diff = content.split(f'diff {self.base} {sha}\n', 1)
+        self.assertTrue(read_diff.endswith('Read the change with: git -C "' + self.repo + '" '))
+        self.assertTrue(after_diff.startswith('Removed tests:\n'))
+        removed, markers = after_diff.split('New skip markers:\n', 1)
+        markers, _ = markers.split('Answer each listed id', 1)
+        self.assertIn('test deleted.txt/test old.txt', removed)
+        self.assertNotIn('test_deleted_with_file', removed)
+        self.assertIn('test_renamed.txt', removed)
+        self.assertIn('case_test.py: test_removed', removed)
+        self.assertNotIn('test_same', removed)
+        self.assertNotIn('helper', removed)
+        self.assertNotIn('renamed.test.txt', removed)
+        for needle in ('renamed.test.txt: # XFaIl', 'test/check.js: // SKIP', 'test deleted.txt: # skip',
+                       'test suite.txt: # expectedFailure', 'tests/check.py: # skip'):
+            self.assertIn(needle, markers)
+        self.assertNotIn('contest.py', markers)
+        self.assertNotIn('removed marker', markers)
+        self.assertEqual(sum(line.startswith('- ') for line in removed.splitlines()), 50)
+        self.assertEqual(sum(line.startswith('- ') for line in markers.splitlines()), 50)
+        self.assertTrue(removed.endswith('and 5 more\n'))
+        self.assertTrue(markers.endswith('and 7 more\n'))
+
+        self.ok(self.verdict('C1', sha, [('R1', 'pass', ''), ('R2', 'pass', ''), ('R3', 'fail', 'fix fixture')]))
+        self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER))
+        sha2 = self.commit({'app.py': APP_SUB})
+        self.ok(self.flow('submit', 'C1', '--sha', sha2))
+        _, brief2 = self.ok(self.flow('review', 'C1', '--model', REVIEWER)).stdout.splitlines()
+        self.assertIn(f'diff {sha} {sha2}\n' + after_diff.split('Answer each listed id', 1)[0], self.read(brief2))
+        self.ok(self.verdict('C1', sha2, [('R3', 'pass', '')]))
+        self.assertEqual(self.next_fields('C1')['state'], 'READY')
+
     # A5
 
     def test_verdict_form_rules(self):
@@ -1058,6 +1119,20 @@ class TestFlow(unittest.TestCase):
         self.assertEqual((fields['state'], fields['next']), ('READY', 'land'))
 
     # G1
+
+    def test_submit_refuses_a_passing_command_that_ran_zero_tests(self):
+        cfg_path = os.path.join(self.repo, '.refinery', 'config.json')
+        cfg = json.loads(self.read(cfg_path))
+        cfg['checks']['gate_cmd'] = 'python -c "print(\'Ran 0 tests in 0s\\nOK\')"'
+        self.commit({'.refinery/config.json': json.dumps(cfg)}, wt=self.repo)
+        self.plan(tests=[])
+        self.start()
+        sha = self.commit({'app.py': APP_SUB})
+        before = self.snap()
+        r = self.flow('submit', 'C1', '--sha', sha)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('FAIL gate: no tests ran', r.stdout)
+        self.assertEqual(self.snap(), before)
 
     def test_submit_runs_gate_and_refuses_failure(self):
         # Make fast_cmd write a marker and exit 99 so any call to fast_cmd is caught immediately.
@@ -1645,6 +1720,8 @@ class TestFlow(unittest.TestCase):
             'Ids to answer: R1, R2, R3',
             'Read only: do not edit, create or delete files, commit, switch branches or start other agents.',
             f'Read the change with: git -C "{self.repo}" diff {self.base} {sha1}',
+            'Removed tests: none',
+            'New skip markers: none',
             'Answer each listed id exactly once with pass, fail or uncertain; a fail or uncertain needs',
             'evidence (file:line and why). Ids that are not listed are refused; the Lead rules on each uncertain.',
         ])
