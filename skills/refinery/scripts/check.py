@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refinery preflight doctor and interrupted-promotion reconciler.
+"""Refinery preflight doctor and crash recovery.
 
   check.py [--repo PATH] [--primary PATH] --bootstrap [--json]
   check.py [--repo PATH] [--primary PATH] [--strict] [--json]
@@ -10,8 +10,10 @@ import json
 import os
 import re
 import sys
+from contextlib import ExitStack
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _gate import cleanup_leftover_gate_worktrees, gate_lock, gate_worktree_entries  # noqa: E402
 from _git import (  # noqa: E402
     MIN_GIT_VERSION,
     find_checked_out_worktree_for_branch,
@@ -20,8 +22,8 @@ from _git import (  # noqa: E402
     resolve_repo_context,
     run_git,
 )
-from _promote import reconcile_journal  # noqa: E402
-from _state import load_queue_unlocked  # noqa: E402
+from _promote import reconcile_journal_unlocked  # noqa: E402
+from _state import load_queue_unlocked, locked, reconcile_torn_ledger_unlocked, torn_ledger_error  # noqa: E402
 from _trust import (  # noqa: E402
     JOURNAL_FILENAME,
     check_trusted_hooks,
@@ -164,6 +166,22 @@ def run_checks(repo, explicit_primary, bootstrap=False):
         if os.path.exists(os.path.join(sdir, JOURNAL_FILENAME)):
             errors.append('unresolved .promote.journal.json present; run check.py --reconcile')
 
+        try:
+            torn = torn_ledger_error(sdir)
+            if torn:
+                errors.append(torn)
+        except OSError as e:
+            errors.append(f'cannot check ledger for a torn last line: {e}')
+
+        try:
+            gate_entries = gate_worktree_entries(wt_root)
+        except OSError as e:
+            gate_entries = []
+            errors.append(f'cannot list gate worktrees in {wt_root}: {e}')
+        for entry in gate_entries:
+            warnings.append(f'gate worktree {entry} is left over unless a gate is running; run check.py --reconcile')
+        gate_paths = {os.path.normcase(entry) for entry in gate_entries}
+
         reg = [e for e in list_worktrees(primary) if not e.get('bare')]
         reg_paths = {os.path.realpath(e['path']) for e in reg}
         managed = {os.path.realpath(primary)}
@@ -177,6 +195,9 @@ def run_checks(repo, explicit_primary, bootstrap=False):
             if spath not in reg_paths or not os.path.isdir(spath):
                 errors.append(f'configured slot {sname!r} missing or unregistered at {spath}; run slots.py init')
         for e in reg:
+            parent, name = os.path.split(e['path'])
+            if os.path.normcase(os.path.join(os.path.realpath(parent), name)) in gate_paths:
+                continue
             ep = os.path.realpath(e['path'])
             if ep not in managed:
                 br = (e.get('branch') or 'detached').replace('refs/heads/', '')
@@ -187,6 +208,34 @@ def run_checks(repo, explicit_primary, bootstrap=False):
         'primary': primary, 'governance': gov_ref, 'config_sha': cfg_sha[:12],
         'errors': errors, 'warnings': warnings,
     }
+
+
+def reconcile(primary):
+    sdir = state_dir_of(primary)
+    with ExitStack() as locks:
+        try:
+            locks.enter_context(gate_lock(sdir))
+            locks.enter_context(locked(sdir))
+            repaired = reconcile_torn_ledger_unlocked(sdir)
+            if repaired is not None:
+                ledger, archive = repaired
+                print(f'[reconcile] saved torn last line from {ledger} to {archive}')
+
+            # Before initialization there is no trusted gate root to clean.
+            local_cfg = os.path.join(primary, '.refinery', 'config.json')
+            if os.path.isfile(local_cfg) or run_git(primary, 'ls-files', '--', '.refinery/config.json').stdout.strip():
+                cfg, _, _ = load_trusted_governance(primary, allow_uncommitted_team=False)
+                removed, errors = cleanup_leftover_gate_worktrees(primary, resolve_worktrees_dir(primary, cfg))
+                for path in removed:
+                    print(f'[reconcile] removed gate worktree {path}')
+                if errors:
+                    for error in errors:
+                        sys.stderr.write(f'check.py: reconcile STOPPED: {error}\n')
+                    return 2
+        except OSError as e:
+            sys.stderr.write(f'check.py: reconcile STOPPED: {e}\n')
+            return 2
+        return reconcile_journal_unlocked(primary)
 
 
 def main(argv=None):
@@ -202,7 +251,7 @@ def main(argv=None):
     args = p.parse_args(argv)
 
     if args.reconcile:
-        return reconcile_journal(resolve_repo_context(args.repo, args.primary)['primary'])
+        return reconcile(resolve_repo_context(args.repo, args.primary)['primary'])
     res = run_checks(args.repo, args.primary, bootstrap=args.bootstrap)
     if args.json:
         print(json.dumps(res, indent=2))

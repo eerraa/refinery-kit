@@ -42,7 +42,7 @@ The first matching row wins; never fall back. Read only the matched adapter.
 9. NEVER use native subagents (`Agent`, `spawn_agent`, `invoke_subagent`) or T3 worktrees (`isolation: "worktree"`, `t3_worktree_handoff`).
 
 ## 3. Start of a run
-1. Preflight: `slots.py --repo "<repo>" init`, then `check.py --repo "<repo>" --strict`; fix errors (pending journal: `check.py --reconcile`).
+1. Run `slots.py --repo "<repo>" init`, then `check.py --repo "<repo>" --strict`. `check.py --reconcile` saves torn ledger tails, removes stale gate worktrees and recovers promotions. Gates also clear leftovers.
 2. Before the first change: `cp.py "<state>" event RUN_START harness=<harness> lead_model="<model>" goal="<goal>"`.
 3. Record the run's charter (goal, limits, priorities; at most 16 KB): `flow.py charter FILE`.
 

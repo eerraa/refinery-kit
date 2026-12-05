@@ -20,4 +20,4 @@ Record only the owner's own decision: `cp.py "<state>" event USER_DECISION decis
 - **Lead handover & retries**: A Lead unable to continue hands over to a new session, recording a new `RUN_START`. A run ending on a usage limit or provider error is dispatched again once the limit lifts.
 
 ## 4. Restart
-Before preparing a slot, run `flow.py next`, `cp.py "<state>" show` (leases) and `check.py --strict` (pending journal: `check.py --reconcile`), and submit commits writers made. Release an unowned lease: `slots.py release SLOT --reason TEXT` (flow change: `flow.py stop`). A new `RUN_START` keeps earlier reviews valid.
+Run `check.py --strict`, then `check.py --reconcile` for torn ledger tails, leftover gate worktrees or pending promotions. Gates remove leftovers. Check `flow.py next` and `cp.py "<state>" show`. Submit writers' commits. Release unowned leases via `slots.py release SLOT --reason TEXT` (`flow.py stop`). `RUN_START` preserves reviews.

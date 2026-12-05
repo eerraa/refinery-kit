@@ -99,23 +99,88 @@ def init_queue_unlocked(state_dir, allow_existing=False):
     return path, q
 
 
+def _torn_ledger_tail(path):
+    """Return the byte offset, bytes and error for an invalid unterminated last line."""
+    if not os.path.isfile(path):
+        return None
+    with open(path, 'rb') as f:
+        end = f.seek(0, os.SEEK_END)
+        offset = end
+        while offset:
+            start = max(0, offset - 4096)
+            f.seek(start)
+            block = f.read(offset - start)
+            boundary = max(block.rfind(b'\r'), block.rfind(b'\n'))
+            if boundary >= 0:
+                offset = start + boundary + 1
+                break
+            offset = start
+        if offset == end:
+            return None
+        f.seek(offset)
+        tail = f.read()
+    try:
+        json.loads(tail.decode('utf-8'))
+    except ValueError as e:
+        return offset, tail, e
+    return None
+
+
+def _torn_ledger_message(path):
+    return f'torn last line in {path}; run check.py --reconcile'
+
+
+def torn_ledger_error(state_dir):
+    path = os.path.join(state_dir, 'MERGE_LEDGER.jsonl')
+    if _torn_ledger_tail(path) is not None:
+        return _torn_ledger_message(path)
+    return None
+
+
+def reconcile_torn_ledger_unlocked(state_dir):
+    path = os.path.join(state_dir, 'MERGE_LEDGER.jsonl')
+    torn = _torn_ledger_tail(path)
+    if torn is None:
+        return None
+    offset, tail, _ = torn
+    archive = os.path.join(state_dir, 'MERGE_LEDGER.torn')
+    with open(archive, 'ab') as f:
+        f.write(tail + b'\n')
+        f.flush()
+        os.fsync(f.fileno())
+    with open(path, 'r+b') as f:
+        f.truncate(offset)
+        os.fsync(f.fileno())
+    return path, archive
+
+
 def iter_ledger_unlocked(state_dir):
     path = os.path.join(state_dir, 'MERGE_LEDGER.jsonl')
     if not os.path.isfile(path):
         return []
     rows = []
-    with open(path, encoding='utf-8') as f:
-        for i, line in enumerate(f, 1):
-            s = line.strip()
-            if not s:
-                continue
-            try:
-                obj = json.loads(s)
-            except ValueError as e:
-                fail(f'corrupt JSONL in {path}:{i}: {e}')
-            if not isinstance(obj, dict):
-                fail(f'non-object JSONL row in {path}:{i}')
-            rows.append(obj)
+    try:
+        with open(path, encoding='utf-8') as f:
+            for i, line in enumerate(f, 1):
+                complete = line.endswith('\n')
+                s = line.strip() if complete else line
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except ValueError as e:
+                    if not complete:
+                        fail(_torn_ledger_message(path))
+                    fail(f'corrupt JSONL in {path}:{i}: {e}')
+                if not isinstance(obj, dict):
+                    fail(f'non-object JSONL row in {path}:{i}')
+                rows.append(obj)
+    except UnicodeDecodeError:
+        # TextIO may decode the last line before yielding any of the preceding lines.
+        torn = _torn_ledger_tail(path)
+        if torn is not None and isinstance(torn[2], UnicodeDecodeError):
+            fail(_torn_ledger_message(path))
+        raise
     return rows
 
 
@@ -295,7 +360,7 @@ def append_event_unlocked(state_dir, event, fields, _internal=False):
         rec['reviewer_family'] = info['reviewer_family']
         rec['family_independent'] = info['family_independent']
 
-    if q_dirty:
+    if q_dirty and ev == 'DISPATCH':
         write_json(q_path, q)
 
     ledger_path = os.path.join(state_dir, 'MERGE_LEDGER.jsonl')
@@ -307,4 +372,10 @@ def append_event_unlocked(state_dir, event, fields, _internal=False):
                 prefix = '\n'
     with open(ledger_path, 'a', encoding='utf-8', newline='\n') as f:
         f.write(prefix + json.dumps(rec, ensure_ascii=False) + '\n')
+        if freed:
+            # Keep the lease available for retry until the receipt is durable.
+            f.flush()
+            os.fsync(f.fileno())
+    if freed:
+        write_json(q_path, q)
     return rec, freed
