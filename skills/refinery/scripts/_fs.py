@@ -122,6 +122,16 @@ def _unlink_reparse_only(path):
         os.unlink(path)
 
 
+def _unlink_file_no_follow(path):
+    try:
+        os.unlink(path)
+    except PermissionError:
+        if is_reparse_or_link(path) or os.lstat(path).st_nlink != 1:
+            raise
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        os.unlink(path)
+
+
 def _remove_tree_no_follow(root_dir):
     """Remove a directory tree in one walk without descending into any link or reparse point."""
     if is_reparse_or_link(root_dir):
@@ -153,16 +163,10 @@ def _remove_tree_no_follow(root_dir):
             elif entry.is_dir(follow_symlinks=False):
                 stack.append((p, False))
             else:
-                try:
-                    os.unlink(p)
-                except PermissionError:
-                    if is_reparse_or_link(p) or os.lstat(p).st_nlink != 1:
-                        raise
-                    os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
-                    os.unlink(p)
+                _unlink_file_no_follow(p)
 
 
-def safe_cleanup_temp_worktree(tmp_parent, tmp_wt, git_prune_fn, expected_stat=None):
+def safe_cleanup_temp_worktree(tmp_parent, tmp_wt, git_prune_fn=None, expected_stat=None):
     """Safely remove an isolated gate worktree without following Windows NTFS junctions."""
     abs_parent = os.path.realpath(tmp_parent)
     abs_wt = os.path.abspath(tmp_wt)
@@ -171,10 +175,13 @@ def safe_cleanup_temp_worktree(tmp_parent, tmp_wt, git_prune_fn, expected_stat=N
     if os.path.lexists(abs_wt):
         if is_reparse_or_link(abs_wt):
             _unlink_reparse_only(abs_wt)
-            git_prune_fn()
-            return
-        st = os.lstat(abs_wt)
-        if expected_stat is not None and (st.st_dev, st.st_ino) != expected_stat:
-            raise RuntimeError(f'refusing temp cleanup: directory identity changed at {abs_wt}')
-        _remove_tree_no_follow(abs_wt)
-    git_prune_fn()
+        else:
+            st = os.lstat(abs_wt)
+            if expected_stat is not None and (st.st_dev, st.st_ino) != expected_stat:
+                raise RuntimeError(f'refusing temp cleanup: directory identity changed at {abs_wt}')
+            if expected_stat is None and not stat.S_ISDIR(st.st_mode):
+                _unlink_file_no_follow(abs_wt)
+            else:
+                _remove_tree_no_follow(abs_wt)
+    if git_prune_fn is not None:
+        git_prune_fn()

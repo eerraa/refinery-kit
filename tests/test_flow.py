@@ -1120,6 +1120,46 @@ class TestFlow(unittest.TestCase):
 
     # G1
 
+    def test_submit_recovers_after_a_torn_receipt(self):
+        from pathlib import Path
+        from unittest import mock
+
+        flow_mod = _load('flow_crash_test', 'flow.py')
+        import _state
+
+        self.plan()
+        self.start()
+        sha = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST})
+        ledger = Path(self.sdir, 'MERGE_LEDGER.jsonl')
+        original = ledger.read_bytes()
+        lease = self.queue()['slots']['w1']
+        torn = b'{"event":"RECEIPT","ticket":"C1"'
+        real_open = open
+
+        def interrupt_receipt(path, mode='r', *args, **kwargs):
+            if path == str(ledger) and mode == 'a':
+                with real_open(path, 'ab') as f:
+                    f.write(torn)
+                raise InterruptedError('interrupted ledger append')
+            return real_open(path, mode, *args, **kwargs)
+
+        with mock.patch.object(_state, 'open', side_effect=interrupt_receipt, create=True):
+            with self.assertRaisesRegex(InterruptedError, 'interrupted ledger append'):
+                flow_mod.main(['--repo', self.repo, 'submit', 'C1', '--sha', sha])
+
+        self.assertEqual(ledger.read_bytes(), original + torn)
+        self.assertEqual(self.queue()['slots']['w1'], lease)
+        r = self.flow('submit', 'C1', '--sha', sha)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('check.py --reconcile', r.stderr)
+        self.ok(run_py(CHECK_PY, '--repo', self.repo, '--reconcile'))
+        self.assertEqual(ledger.read_bytes(), original)
+        self.assertEqual(Path(self.sdir, 'MERGE_LEDGER.torn').read_bytes(), torn + b'\n')
+        self.ok(self.flow('submit', 'C1', '--sha', sha))
+        self.assertEqual(self.queue()['slots']['w1']['status'], 'IDLE')
+        self.assertEqual(self.next_fields('C1')['state'], 'SUBMITTED')
+        self.assertEqual(self.rows()[-1]['worker_sha'], sha)
+
     def test_submit_refuses_a_passing_command_that_ran_zero_tests(self):
         cfg_path = os.path.join(self.repo, '.refinery', 'config.json')
         cfg = json.loads(self.read(cfg_path))

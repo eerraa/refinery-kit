@@ -32,6 +32,39 @@ def gate_lock(state_dir, timeout=60.0):
     return file_lock(os.path.join(state_dir, '.gate.lock'), timeout=timeout)
 
 
+def gate_worktree_entries(wt_root):
+    """List gate entries by name without resolving links at those paths."""
+    try:
+        names = os.listdir(wt_root)
+    except FileNotFoundError:
+        return []
+    return [os.path.join(wt_root, name) for name in sorted(names) if re.fullmatch(r'\.g-[0-9a-f]{8}', name)]
+
+
+def cleanup_leftover_gate_worktrees(primary, wt_root, env=None):
+    """Remove leftovers and prune registrations while the caller holds .gate.lock."""
+    removed, errors = [], []
+    try:
+        entries = gate_worktree_entries(wt_root)
+    except OSError as e:
+        entries = []
+        errors.append(f'cannot list gate worktrees in {wt_root}: {e}')
+    for path in entries:
+        try:
+            safe_cleanup_temp_worktree(wt_root, path)
+        except (OSError, RuntimeError) as e:
+            errors.append(f'cannot remove gate worktree {path}: {e}')
+        else:
+            removed.append(path)
+    try:
+        prune = run_git(primary, 'worktree', 'prune', check=False, env=env)
+        if prune.returncode:
+            errors.append(f'git worktree prune failed in {primary}: {(prune.stderr or prune.stdout).strip()}')
+    except OSError as e:
+        errors.append(f'git worktree prune failed in {primary}: {e}')
+    return removed, errors
+
+
 def gate_receipt_key(tree_sha, config_sha, cmd_sha):
     payload = json.dumps({
         'tree_sha': tree_sha,
@@ -152,15 +185,19 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
         heavy_lock_name = cfg.get('heavy_lock')
 
         wt_root = resolve_worktrees_dir(primary, cfg)
-        tmp_wt = os.path.abspath(os.path.join(wt_root, f'.g-{uuid.uuid4().hex[:8]}'))
+        gate_env = sanitize_gate_env(os.environ)
+        cleanup_leftover_gate_worktrees(primary, wt_root, env=gate_env)
+        while True:
+            tmp_wt = os.path.join(wt_root, f'.g-{uuid.uuid4().hex[:8]}')
+            if not os.path.lexists(tmp_wt):
+                break
 
-        extra_env = {
+        gate_env.update({
             'REFINERY_CANDIDATE_SHA': cand_sha, 'REFINERY_BASE_SHA': base_sha,
             'REFINERY_WORKTREE': tmp_wt, 'REFINERY_PRIMARY': primary,
-        }
+        })
         if gs_path:
-            extra_env['REFINERY_GATE_SCRIPT'] = gs_path
-        gate_env = sanitize_gate_env(os.environ, extra_env)
+            gate_env['REFINERY_GATE_SCRIPT'] = gs_path
 
         t0 = time.monotonic()
         rc, output, timed_out = 1, '', False
