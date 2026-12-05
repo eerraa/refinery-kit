@@ -14,7 +14,7 @@ A finding blocks only on default git/tool config with Lead input and trusted con
 ## 3. One review, one fix round
 - Review 1 asks every `review` criterion; on `REWORK`, `fix` runs one round in start's slot/mode with failed criteria and blocking findings.
 - Review 2 asks failed criteria and blocking findings on the diff from review 1; `APPROVED` -> READY, else STOPPED.
-- Both briefs list test changes from the change's original base to the reviewed commit. Removed tests include deleted files (a rename is a deletion and an addition) and removed Python `def test` or `async def test` lines whose name is absent from the added lines of the same file. New skip markers include added lines containing `skip`, `xfail` or `expectedfailure` in any case. The lists cover paths in `test` or `tests` directories and filenames starting with `test` or ending in `_test.<ext>`, `.test.<ext>` or `.spec.<ext>`. Each list shows up to 50 entries and is for the reviewer's consideration.
+- Both briefs list [test changes](flow.md#test-changes-in-review-briefs).
 - One reviewer per review in a fresh read-only session; never reuse reviewers.
 
 ## 4. Independence

@@ -307,7 +307,7 @@ class TestSlotsAndPromotion(unittest.TestCase):
                 self.assertEqual(receipt['exit_code'], code)
                 self.assertIs(receipt['regex_matched'], regex_matched)
                 self.assertIs(receipt['unittest_zero_tests'], zero_tests)
-                self.assertEqual(os.path.dirname(path), os.path.join(sdir, 'gates'))
+                self.assertTrue(os.path.samefile(os.path.dirname(path), os.path.join(sdir, 'gates')))
 
         r = run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', sha, '--base', 'bad-base', '--ticket', 'T1')
         self.assertNotEqual(r.returncode, 0)

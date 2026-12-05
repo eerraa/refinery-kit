@@ -20,6 +20,15 @@ UTF-8 JSON, at most 64 KB, with exactly: `change` (the ledger `ticket`; letters,
 - `next [CHANGE] [--all]`: writes nothing; per contract: state, next verb and awaited task, minutes in state and since `start`, builds, reviews. Without CHANGE: on stderr first the charter's path and first 12 lines (or `charter: none`) and the last five rulings; no PROMOTED or STOPPED change unless `--all`.
 - `report`: writes nothing; per change: minutes from first `start` to READY and PROMOTED, builds, reviews, fix round, state, followed by indented lines for every dismissed finding (`dismissed Fn: <reason>`) and every Lead ruling on an uncertain answer (`ruling ID=pass|fail: <reason>`) when present; totals: changes, model runs (not `--self` builds), median minutes to READY, approved at first review.
 
+## Test changes in review briefs
+
+Every review brief lists test changes from the change's original base to the reviewed commit, immediately after `Read the change with:`. The reviewer weighs the lists when answering the criteria.
+
+- **Removed tests** include deleted test files and removed Python `def test` or `async def test` lines whose name is absent from the added lines in the same file. A rename counts as a deletion and an addition.
+- **New skip markers** include added lines in test files that contain `skip`, `xfail` or `expectedfailure` in any case.
+
+A test file is a path in a `test` or `tests` directory or a filename starting with `test` or ending in `_test.<ext>`, `.test.<ext>` or `.spec.<ext>`. Each list shows `none` when empty or up to 50 entries followed by `and N more` for any remaining entries.
+
 ## `--self`
 
 The Lead writes: `DISPATCH` records the latest `RUN_START` `lead_model` (so the Lead's family is a writer's) and `self: true`; no brief (start prints the contract path, fix the brief's lines). A `--self` start or fix binds the run (rows from the latest `RUN_START`) to its change: other changes' writer rounds are refused, and a `--self` round once the run holds one; record a new `RUN_START` in a fresh session.

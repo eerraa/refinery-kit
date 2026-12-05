@@ -359,7 +359,6 @@ class TestFlow(unittest.TestCase):
                           'slot': 'w1', 'flow': 'start', 'base_sha': self.base})
         text = self.read(brief)
         self.assertLessEqual(len(text.splitlines()), 30)
-        self.assertIn(f'diff {self.base} {sha}\nRemoved tests: none\nNew skip markers: none\n', text)
         for needle in (os.path.join(self.sdir, 'contracts', 'C1.json'), self.w1, 'Branch: slot/w1', f'Base commit: {self.base}',
                        os.path.join(self.repo, '.refinery', 'worker-envelope.md'), 'status:', 'commit:', 'tests:', 'concerns:'):
             self.assertIn(needle, text)
@@ -1721,6 +1720,8 @@ class TestFlow(unittest.TestCase):
             'Ids to answer: R1, R2, R3',
             'Read only: do not edit, create or delete files, commit, switch branches or start other agents.',
             f'Read the change with: git -C "{self.repo}" diff {self.base} {sha1}',
+            'Removed tests: none',
+            'New skip markers: none',
             'Answer each listed id exactly once with pass, fail or uncertain; a fail or uncertain needs',
             'evidence (file:line and why). Ids that are not listed are refused; the Lead rules on each uncertain.',
         ])
