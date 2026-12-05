@@ -133,6 +133,33 @@ def git_diff_names_no_renames(primary, base_sha, cand_sha):
     return [p.decode('utf-8', errors='replace') for p in raw.split(b'\x00') if p]
 
 
+def git_diff_status_no_renames(primary, base_sha, cand_sha):
+    """Yield (status, path) pairs, with renames treated as deletions and additions."""
+    diff = run_git_bytes(primary, 'diff', '--no-renames', '--ignore-submodules=none', '--name-status', '-z',
+                         base_sha, cand_sha, '--', check=False)
+    if diff.returncode:
+        raise OSError('git diff --name-status failed')
+    fields = diff.stdout.decode('utf-8', errors='surrogateescape').split('\0')
+    yield from zip(fields[::2], fields[1::2])
+
+
+def git_diff_changed_lines(primary, base_sha, cand_sha, path):
+    """Yield (sign, line) for a file that is still present in the candidate."""
+    diff = run_git_bytes(primary, 'diff', '--no-renames', '--ignore-submodules=none', '--no-ext-diff', '--no-textconv',
+                         '--no-color', '--unified=0', '--diff-filter=AMT', base_sha, cand_sha, '--',
+                         f':(top,literal){path}', check=False)
+    if diff.returncode:
+        raise OSError('git diff --patch failed')
+    in_hunk = False
+    for line in diff.stdout.split(b'\n'):
+        if line.startswith(b'@@ '):
+            in_hunk = True
+        elif line.startswith(b'diff --git '):
+            in_hunk = False
+        elif in_hunk and line[:1] in (b'+', b'-'):
+            yield line[:1].decode('ascii'), line[1:].decode('utf-8', errors='replace')
+
+
 def git_untracked_files(worktree):
     raw = run_git_bytes(worktree, 'ls-files', '--others', '--exclude-standard', '-z').stdout
     return [p.decode('utf-8', errors='replace') for p in raw.split(b'\x00') if p]
