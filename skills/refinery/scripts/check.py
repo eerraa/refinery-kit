@@ -22,10 +22,12 @@ from _git import (  # noqa: E402
     resolve_repo_context,
     run_git,
 )
+from _proc import shell_operator_error  # noqa: E402
 from _promote import reconcile_journal_unlocked  # noqa: E402
 from _state import load_queue_unlocked, locked, reconcile_torn_ledger_unlocked, torn_ledger_error  # noqa: E402
 from _trust import (  # noqa: E402
     JOURNAL_FILENAME,
+    check_regex_value,
     check_trusted_hooks,
     compile_check_regex,
     configured_slots,
@@ -192,7 +194,7 @@ def run_checks(repo, explicit_primary, bootstrap=False):
         reg_paths = {os.path.realpath(e['path']) for e in reg}
         managed = {os.path.realpath(primary)}
         integ_br = str(cfg.get('integration_branch') or cfg.get('default_branch') or 'main')
-        if checks_cfg.get('gate_count_regex') is None:
+        if check_regex_value(checks_cfg, 'gate_count_regex') is None:
             cmd_sha = read_gate_cmd_sha(primary, cfg, gov_ref)
             receipt = find_gate_receipt(primary, sdir, f'refs/heads/{integ_br}', cfg_sha, cmd_sha, require_pass=False)
             if receipt is not None and receipt.get('test_count', receipt.get('unittest_zero_tests', False)) is None:
@@ -213,6 +215,16 @@ def run_checks(repo, explicit_primary, bootstrap=False):
             if ep not in managed:
                 br = (e.get('branch') or 'detached').replace('refs/heads/', '')
                 warnings.append(f'unmanaged/external worktree detected (hands-off): {ep} ({br})')
+
+    # Keep the existing diagnostics, including the private trusted-hook check, independent of these errors.
+    for key in ('gate_cmd', 'fast_cmd'):
+        error = shell_operator_error(key, checks_cfg.get(key))
+        if error:
+            errors.append(error)
+    try:
+        compile_check_regex(checks_cfg, 'skip_regex')
+    except ValueError as e:
+        errors.append(str(e))
 
     return {
         'ok': len(errors) == 0, 'mode': 'bootstrap' if bootstrap else 'strict',

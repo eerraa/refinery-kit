@@ -10,6 +10,7 @@ import difflib
 import json
 import os
 import re
+import shlex
 import string
 import sys
 
@@ -50,6 +51,8 @@ def _optional_regex(answers, existing, key):
         return None
     if not isinstance(value, str):
         fail(f'checks.{key} must be a regex string or null')
+    if not value.strip():
+        return None
     try:
         pattern = re.compile(value, re.M)
     except (re.error, OverflowError, RecursionError) as e:
@@ -57,6 +60,21 @@ def _optional_regex(answers, existing, key):
     if key == 'gate_count_regex' and pattern.groups > 1:
         fail(f'checks.{key} must have at most one capture group')
     return value
+
+
+def _validate_command(key, command):
+    # This standalone initializer must match refinery's _proc.py command splitting.
+    if not isinstance(command, str):
+        return
+    try:
+        argv = shlex.split(command.strip(), posix=(os.name != 'nt'))
+    except ValueError:
+        return
+    if os.name == 'nt':
+        argv = [a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in ('"', "'") else a for a in argv]
+    if {'&&', '||', '|', ';', '&', '>', '>>', '<'}.intersection(argv):
+        fail(f'checks.{key} contains a shell operator. Commands run without a shell. '
+             'Use checks.gate_script for a several-step gate (a .py wrapper also runs on Windows).')
 
 
 def _normalize_answers(answers, primary, existing_cfg=None):
@@ -82,9 +100,12 @@ def _normalize_answers(answers, primary, existing_cfg=None):
             fail(f'duplicate/case-colliding slot name {s!r}')
         seen_low[s.lower()] = s
 
-    fast_cmd = str(answers.get('fast_cmd') if 'fast_cmd' in answers else ex_chk.get('fast_cmd') or '').strip()
-    gate_cmd = str(answers.get('gate_cmd') if 'gate_cmd' in answers else ex_chk.get('gate_cmd') or '').strip()
+    fast_value = answers.get('fast_cmd', ex_chk.get('fast_cmd') or '')
+    gate_value = answers.get('gate_cmd', ex_chk.get('gate_cmd') or '')
+    fast_cmd, gate_cmd = str(fast_value).strip(), str(gate_value).strip()
     gate_script = _norm_hook(answers.get('gate_script') if 'gate_script' in answers else ex_chk.get('gate_script'), 'gate_script')
+    _validate_command('gate_cmd', gate_value)
+    _validate_command('fast_cmd', fast_value)
     if not fast_cmd or (not gate_cmd and not gate_script):
         fail('answers must provide non-empty fast_cmd and gate_cmd (or gate_script)')
 

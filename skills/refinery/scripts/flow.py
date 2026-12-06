@@ -29,7 +29,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import slots  # noqa: E402
-from _fs import fail, file_lock, sha256_bytes, write_json  # noqa: E402
+from _fs import fail, file_lock, sha256_bytes, write_bytes, write_json  # noqa: E402
 from _gate import check_gate_receipt, execute_gate, find_gate_receipt  # noqa: E402
 from _git import (  # noqa: E402
     git_diff_changed_lines,
@@ -52,6 +52,7 @@ from _trust import (  # noqa: E402
     compute_gate_cmd_sha,
     configured_slots,
     gate_at_submit_enabled,
+    gate_timeout_seconds,
     load_trusted_governance,
     load_trusted_hooks,
     read_gate_cmd_sha,
@@ -95,14 +96,6 @@ def read_json(path, limit=MAX_BYTES):
         return raw, json.loads(raw.decode('utf-8-sig'), object_pairs_hook=_unique_keys)
     except ValueError as e:
         fail(f'{path} is not UTF-8 JSON: {e}')
-
-
-def write_bytes(path, raw):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f'{path}.{os.getpid()}.tmp'
-    with open(tmp, 'wb') as f:
-        f.write(raw)
-    os.replace(tmp, path)
 
 
 def write_brief(sdir, task, lines):
@@ -401,7 +394,7 @@ def receipt_fails(rargs, record, tracked_only=False):
 def fast_check(cfg, sdir, primary, spath, sha, base, task):
     """Run the trusted checks.fast_cmd in the slot with the gate's environment, timeout and heavy lock; return (log, problem)."""
     checks = cfg.get('checks') or {}
-    cmd, heavy, timeout = checks.get('fast_cmd'), cfg.get('heavy_lock'), int(checks.get('gate_timeout_seconds') or 900)
+    cmd, heavy, timeout = checks.get('fast_cmd'), cfg.get('heavy_lock'), gate_timeout_seconds(checks)
     if not cmd:
         return None, 'the trusted config has no checks.fast_cmd'
     env = sanitize_gate_env(os.environ, {'REFINERY_CANDIDATE_SHA': sha, 'REFINERY_BASE_SHA': base,
@@ -467,6 +460,8 @@ def cmd_submit(a, primary, sdir):
     if fails:
         print(*fails, sep='\n')
         if gate_res is not None and not gate_res['passed']:
+            if gate_res['log_path']:
+                print(f"log: {gate_res['log_path']}")
             print(f"gate: {gate_res['result_path']}", *gate_res['record'].get('output_tail', []), sep='\n')
         elif err and log:
             with open(log, encoding='utf-8', errors='replace') as f:
@@ -497,6 +492,7 @@ def review_test_change_lines(primary, base, sha, cfg):
     try:
         skip_regex = compile_check_regex(checks, 'skip_regex') if isinstance(checks, dict) else None
     except ValueError:
+        yield 'Invalid checks.skip_regex. Using default skip and disable markers.'
         skip_regex = None
     skip_regex = skip_regex or DEFAULT_SKIP_REGEX
     incomplete = False
@@ -949,7 +945,7 @@ def main(argv=None):
             fail(f'invalid change id {change!r}')
     primary = resolve_repo_context(a.repo, a.primary)['primary']
     # land and stop run one at a time, so no change is stopped between land's READY check and its promote.
-    with file_lock(os.path.join(state_dir_of(primary), '.land.lock')) if a.verb in ('land', 'stop') else contextlib.nullcontext():
+    with file_lock(os.path.join(state_dir_of(primary), '.land.lock'), timeout=10800) if a.verb in ('land', 'stop') else contextlib.nullcontext():
         return VERBS[a.verb](a, primary, state_dir_of(primary))
 
 

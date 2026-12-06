@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -31,6 +32,48 @@ STACK_MARKERS = (
     ('zephyr-west', ('west.yml', 'west.lock.json')),
 )
 RUNNER_PATTERN = re.compile(r'(check|test|gate|verify|lint|build|ctl|setup|run)', re.I)
+MAKEFILES = ('GNUmakefile', 'makefile', 'Makefile')
+MAKE_RULE = re.compile(r'^([^\t#:=\n][^#:=\n]*):(?!:*=)', re.M)
+
+
+def _command_arg(value):
+    if os.name != 'nt':
+        return shlex.quote(value)
+    if not value or re.search(r'[\s\'"&|;<>]', value):
+        quote = "'" if '"' in value else '"'
+        return f'{quote}{value}{quote}'
+    return value
+
+
+def _cmake_presets(base_dir, prefix):
+    try:
+        data = json.loads(read_text(os.path.join(base_dir, 'CMakePresets.json'), max_bytes=-1))
+    except (ValueError, RecursionError):
+        return [], None
+    if not isinstance(data, dict):
+        return [], None
+
+    chdir = f'cmake -E chdir {_command_arg(prefix)} ' if prefix else ''
+    steps, workflow = [], None
+    for kind, command, options in (
+        ('configure', 'cmake', ''),
+        ('build', 'cmake --build', ''),
+        ('test', 'ctest', ' --no-tests=error --output-on-failure'),
+        ('workflow', 'cmake --workflow', ''),
+    ):
+        entries = data.get(f'{kind}Presets')
+        if not isinstance(entries, list):
+            continue
+        for preset in entries:
+            name = preset.get('name') if isinstance(preset, dict) else None
+            if isinstance(name, str) and name:
+                step = f'{chdir}{command} --preset {_command_arg(name)}{options}'
+                if kind == 'workflow':
+                    workflow = step
+                else:
+                    steps.append(step)
+                break
+    return steps, workflow
 
 
 def _detect_branches(primary):
@@ -155,7 +198,64 @@ def _scan_dir(base_dir, rel_prefix=''):
 
 
 def _discover_stacks(primary):
-    stacks, fast, gate, runners, gate_defs = _scan_dir(primary, '')
+    build_steps, build_fast, build_gate = [], [], []
+
+    def scan(directory, prefix='', root_tools=()):
+        stacks, fast, gate, runners, gate_defs = _scan_dir(directory, prefix)
+        names = set(os.listdir(directory))
+
+        def file_exists(name):
+            return name in names and os.path.isfile(os.path.join(directory, name))
+
+        def relative(path):
+            return f'{prefix}/{path}' if prefix else path
+
+        def add_steps(tool, steps):
+            build_steps.append({'dir': prefix or '.', 'tool': tool, 'steps': steps})
+
+        if 'make' not in root_tools:
+            makefile = next((name for name in MAKEFILES if file_exists(name)), None)
+            if makefile:
+                stacks.append('make')
+                gate_defs.extend([relative(makefile), relative('**/*.mk')])
+                command = f'make -C {_command_arg(prefix)}' if prefix else 'make'
+                build_fast.append(command)
+                source = read_text(os.path.join(directory, makefile), max_bytes=-1)
+                targets = {name for rule in MAKE_RULE.findall(source.replace('\\\n', ' ')) for name in rule.split()}
+                for target in ('check', 'test'):
+                    if target in targets:
+                        candidate = f'{command} {target}'
+                        build_gate.append(candidate)
+                        add_steps('make', [candidate])
+
+        src, build = _command_arg(prefix or '.'), _command_arg(relative('build'))
+        if 'cmake' in stacks:
+            if 'cmake' in root_tools:
+                stacks.remove('cmake')
+            else:
+                gate_defs.extend([relative('**/CMakeLists.txt'), relative('**/*.cmake')])
+                steps, workflow = [], None
+                if file_exists('CMakePresets.json'):
+                    gate_defs.append(relative('CMakePresets.json'))
+                    steps, workflow = _cmake_presets(directory, prefix)
+                if workflow:
+                    build_gate.append(workflow)
+                if not steps and not workflow:
+                    steps = [f'cmake -S {src} -B {build}', f'cmake --build {build}',
+                             f'ctest --test-dir {build} --no-tests=error --output-on-failure']
+                if steps:
+                    add_steps('cmake', steps)
+
+        if 'meson' not in root_tools and file_exists('meson.build'):
+            stacks.append('meson')
+            gate_defs.append(relative('**/meson.build'))
+            gate_defs.extend(relative(name) for name in ('meson.options', 'meson_options.txt') if file_exists(name))
+            add_steps('meson', [f'meson setup {build} {src}', f'meson compile -C {build}', f'meson test -C {build}'])
+
+        return stacks, fast, gate, runners, gate_defs
+
+    stacks, fast, gate, runners, gate_defs = scan(primary)
+    root_tools = set(stacks)
     subcomponents = []
     for entry in sorted(os.listdir(primary)):
         full = os.path.join(primary, entry)
@@ -163,7 +263,7 @@ def _discover_stacks(primary):
             continue
         if os.path.isfile(os.path.join(full, '.git')):
             continue
-        s, f, g, r, gd = _scan_dir(full, entry)
+        s, f, g, r, gd = scan(full, entry, root_tools)
         if s or r:
             subcomponents.append({'dir': entry, 'stacks': s, 'runners': r})
         stacks.extend(s); fast.extend(f); gate.extend(g); runners.extend(r)
@@ -185,11 +285,13 @@ def _discover_stacks(primary):
     return {
         'stacks': _uniq(stacks) or ['generic'],
         'subcomponents': subcomponents,
-        'fast_candidates': _uniq(fast)[:6],
-        'gate_candidates': _uniq(gate)[:6],
+        'fast_candidates': _uniq(_uniq(fast)[:6] + build_fast),
+        'gate_candidates': _uniq(_uniq(gate)[:6] + build_gate),
         'runner_hints': _uniq(runners)[:20],
         'ci_run_hints': _uniq(ci_hints)[:10],
         'gate_definition_globs': _uniq(gate_defs),
+        'build_steps': build_steps,
+        'submodules': os.path.isfile(os.path.join(primary, '.gitmodules')),
     }
 
 

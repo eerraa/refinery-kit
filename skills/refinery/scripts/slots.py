@@ -37,6 +37,7 @@ from _state import append_event_unlocked, find_lease, init_queue_unlocked, iter_
 from _trust import (  # noqa: E402
     JOURNAL_FILENAME,
     configured_slots,
+    gate_timeout_seconds,
     load_trusted_governance,
     load_trusted_hooks,
     resolve_worktrees_dir,
@@ -101,11 +102,12 @@ def _commit_kept_by_promoted(primary, sha, promoted_shas):
     )
 
 
-def _run_trusted_hook(hook_path, slot_path, env=None):
+def _run_trusted_hook(hook_path, slot_path, cfg):
     if not hook_path:
         return
-    argv = build_script_argv(hook_path, env=env)
-    rc, out, err, timed_out = run_managed_process(argv, cwd=slot_path, timeout=300, capture=True, env=env)
+    argv = build_script_argv(hook_path)
+    timeout = gate_timeout_seconds(cfg.get('checks') or {})
+    rc, out, err, timed_out = run_managed_process(argv, cwd=slot_path, timeout=timeout, capture=True)
     if timed_out or rc != 0:
         fail(f'post_prepare hook failed (exit {rc}) in {slot_path}: {(err or out).strip()[:400]}')
 
@@ -170,7 +172,7 @@ def cmd_init(args):
                     run_git(primary, 'worktree', 'add', spath, branch_name)
                 else:
                     run_git(primary, 'worktree', 'add', '-b', branch_name, spath, integ_head)
-                _run_trusted_hook(pp_path, spath)
+                _run_trusted_hook(pp_path, spath, cfg)
                 created.append(sname)
             _, lease, _ = find_lease(q, sname)
             cur_br = run_git(spath, 'rev-parse', '--abbrev-ref', 'HEAD').stdout.strip()
@@ -272,7 +274,7 @@ def cmd_prepare(args):
             run_git(spath, 'clean', '-fd')
 
         run_git(spath, 'checkout', '-B', target_branch, target_sha)
-        _run_trusted_hook(pp_path, spath)
+        _run_trusted_hook(pp_path, spath, cfg)
 
         if run_git(spath, 'rev-parse', 'HEAD').stdout.strip() != target_sha:
             raise RuntimeError(f'post-reset HEAD mismatch in {slot}')

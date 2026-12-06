@@ -83,6 +83,14 @@ def file_lock(lock_path, timeout=30.0):
         f.close()
 
 
+def write_bytes(path, raw):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f'{path}.{os.getpid()}.tmp'
+    with open(tmp, 'wb') as f:
+        f.write(raw)
+    os.replace(tmp, path)
+
+
 def write_json(path, data):
     """Atomically write JSON with fsync: a temporary file, then os.replace."""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
