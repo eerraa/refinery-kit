@@ -190,6 +190,7 @@ def contract_path(sdir, change):
 
 
 def revision_path(sdir, digest):
+    """Name a revision by the SHA-256 of the exact plan input bytes."""
     if isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest):
         return os.path.join(sdir, 'contract_revisions', f'{digest}.json')
     return None
@@ -315,6 +316,11 @@ def slot_path(primary, cfg, slot):
 
 
 def cmd_plan(a, primary, sdir):
+    """Save exact input bytes in contract_revisions before recording their digest.
+
+    Backfill the preceding revision when the active contract matches its digest.
+    Update contracts/<change>.json only after the DECISION append succeeds.
+    """
     raw, c = read_json(a.file)
     c = check_contract(c, a.file)
     change, digest = c['change'], sha256_bytes(raw)
@@ -364,6 +370,11 @@ def writer_completion(sdir, change, s, c):
 
 
 def writer_rule_lines(spath, scope):
+    """List AGENTS.md, CLAUDE.md and GEMINI.md from the root and scope prefixes.
+
+    Walk existing directories up to the first glob segment with *, ? or [.
+    Drive-qualified globs and fixed prefixes containing .. contribute only the root.
+    """
     directories = {os.path.normcase(''): ''}
     for glob in scope:
         normalized = glob.replace('\\', '/').lstrip('/')
@@ -496,6 +507,7 @@ def writer_round(a, primary, sdir, verb):
         if lease.get('status') != 'IN_PROGRESS' or lease.get('ticket_id') != a.change or lease.get('task_id'):
             fail(f'refused: slot {a.slot} is not reserved for {a.change} by prepare')
         if verb == 'start':
+            # Keep the start contract in start_contract/<task>.json for writer_completion.
             write_bytes(stored(sdir, 'start_contract', task), read_json(cpath, None)[0])
         brief = None if a.self else write_brief(
             sdir, task,
@@ -808,6 +820,12 @@ def check_verdict(v, rules, asked, sha, label):
 
 
 def fix_diff_marks(primary, prev, sha, ids, findings):
+    """Compare finding paths with `git diff --name-only --no-renames --ignore-submodules=none -z prev sha --`.
+
+    Trim the location, cut before the first colon followed by a digit, replace
+    backslashes with slashes and drop a leading ./ before testing membership.
+    Render non-printable paths as JSON strings.
+    """
     if not is_full_sha(prev):
         return ['fix diff unavailable']
     try:
@@ -852,10 +870,12 @@ def cmd_verdict(a, primary, sdir):
         if err:
             fail(f'refused: {err}')
         marks = fix_diff_marks(primary, s['first_review_sha'], sha, ids, found) if s['reviews'] == 2 else []
+        # Preview holds the same state lock and checks queuing and review provenance without writing.
         if a.dry_run:
             load_queue_unlocked(sdir)
             state = derive(with_receipt + [review_row], a.change)['state']
         else:
+            # Store per-task verdicts, rulings and findings (with dismissals) before recording RECEIPT and REVIEW.
             write_bytes(stored(sdir, 'verdicts', task), raw)
             write_json(stored(sdir, 'rulings', task), {i: {'outcome': o, 'reason': w} for i, (o, w) in rules.items()})
             write_json(stored(sdir, 'findings', task), {i: dict(f, dismissed=dismiss.get(i)) for i, f in zip(ids, found)})
@@ -896,7 +916,7 @@ def planned(sdir, rows):
 
 
 def lead_rulings(rows):
-    """Keep global rulings since the last charter and all rulings naming a change."""
+    """Keep global rulings since the last charter and all change rulings, in ledger append order."""
     global_lines, change_lines = [], {}
     for r in rows:
         if r.get('event') != 'DECISION':
@@ -919,6 +939,7 @@ def change_notes(s, rulings):
 
 
 def awaited_handle(rows, change, task):
+    """Use the last DECISION what=handle for the awaited change and task in ledger append order."""
     if task != '-':
         for r in reversed(rows):
             if (r.get('event') == 'DECISION' and r.get('what') == 'handle'
@@ -928,6 +949,7 @@ def awaited_handle(rows, change, task):
 
 
 def direction(sdir, rows, changes):
+    """List verdict paths in review DISPATCH append order, even before the REVIEW row is recorded."""
     path = os.path.join(sdir, 'charter.md')
     out = ['charter: none']
     if os.path.isfile(path):
@@ -989,6 +1011,7 @@ def cmd_charter(a, primary, sdir):
         raw.decode('utf-8')
     except UnicodeDecodeError as e:
         fail(f'{a.file} is not UTF-8 text: {e}')
+    # Record the exact charter bytes in charter.md and the SHA-256 in a charter DECISION.
     path, digest = os.path.join(sdir, 'charter.md'), sha256_bytes(raw)
     with locked(sdir):
         load_queue_unlocked(sdir)
@@ -1005,6 +1028,7 @@ def cmd_rule(a, primary, sdir):
     with locked(sdir):
         if a.change:
             expect(iter_ledger_unlocked(sdir), a.change, LIVE + ('READY',))
+        # Global rulings omit ticket; change rulings record it in the same DECISION type.
         append_event_unlocked(sdir, 'DECISION', [*([('ticket', a.change)] if a.change else []), ('what', 'flow rule'), ('flow', 'rule'),
                                                  ('ruling', ruling)])
     print(f"[rule] {a.change or '-'}: {ruling}")
@@ -1066,6 +1090,7 @@ def cmd_land(a, primary, sdir):
             r.get('event') == 'PROMOTE' and r.get('target_branch') == target and isinstance(r.get('tickets'), dict)
             and sha_eq(r['tickets'].get(ch), sha) for r in rows)
 
+    # Pass the candidate, expected target head, change-to-SHA map and caller options to promote.
     def pargs(dry):
         return argparse.Namespace(repo=a.repo, primary=a.primary, candidate=cand, expected_head=head, ticket=None, tickets=tickets,
                                   target=a.target, allow_governance_change=a.allow_governance_change, dry_run=dry)
@@ -1083,6 +1108,7 @@ def cmd_land(a, primary, sdir):
     if not a.dry_run:
         with locked(sdir):
             for ch, sha in shas.items():
+                # One flow: land DECISION per promoted change, even if promotion was already recorded.
                 append_event_unlocked(sdir, 'DECISION', [('ticket', ch), ('what', f'flow land {ch}'), ('flow', 'land'),
                                                          ('approved_sha', sha), ('candidate_sha', cand), ('target_branch', target)])
     print(f"[land] {','.join(shas)} {'dry-run PASS' if a.dry_run else 'PROMOTED'} target={target} candidate={cand}")
@@ -1112,6 +1138,8 @@ def cmd_report(a, primary, sdir):
             task = rows[i].get('task_id')
             if not task:
                 continue
+            # Measure family overlap before this REVIEW in ledger order, using the last
+            # preceding RUN_START's lead_family or inferring it from lead_model.
             prefix = rows[:i]
             run, _ = active_run_slice(prefix)
             run = run or {}
@@ -1165,6 +1193,7 @@ def main(argv=None):
             sp.add_argument('--task-id', default=None)
         if verb == 'verdict':
             sp.add_argument('--rule', action='append', default=[])
+            # argparse treats --d as ambiguous and still accepts --di for --dismiss.
             sp.add_argument('--dismiss', action='append', default=[])
             sp.add_argument('--dry-run', action='store_true')
     sp = sub.add_parser('rule')

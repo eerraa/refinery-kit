@@ -110,6 +110,7 @@ def check_runtime_records(sdir, rows, q, errors, warnings):
 
 
 def reconcile_contracts(sdir):
+    """Restore plans from revisions matching the ledger and backfill missing revisions from intact plans."""
     rows = read_ledger_for_diagnostics(sdir)
     if rows is None:
         return

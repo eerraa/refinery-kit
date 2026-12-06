@@ -11,12 +11,12 @@ argument-hint: "[goal or change]"
 Run `<skill-dir>/scripts/*.py` with `python3` (`py -3` on Windows). `<state>` is `<repo>/.refinery/state`; keep input files outside the checkout.
 
 ## Hard Invariants (NEVER)
-- **Child role guard**: If invoked as a delegated worker or reviewer, STOP: never run `refinery` or start agents.
+- **Child role guard**: If invoked as a delegated writer or reviewer, stop and never run `refinery` or start agents.
 - **Lead context**: A Lead session spanning several changes holds no per-change detail: never edit tracked files, author commits, or read multi-KB logs or diffs; read the charter, `flow.py next` and short receipts.
 - **Lead builds**: Self-build only with `flow.py start --self`, ending the session when promoted or stopped.
 - **Promotion**: Promote only with `flow.py land` or `slots.py promote`, which load trusted governance (committed in team mode, primary disk in private mode). A protected target needs the owner's `USER_DECISION decision=APPROVE action=promote-protected candidate_sha=<sha>`; a `.refinery/` change needs `action=governance-change` and `--allow-governance-change`.
 - **Degraded-mode honesty**: On single-family (Degraded) hosts reviews record `family_independent=false`: state this at `RUN_START` and close; never review your own work.
-- NEVER invoke `refinery-council` during a run or create harness-managed worktrees.
+- Never invoke `refinery-council` during a run or create harness-managed worktrees.
 
 ## 1. Harness detection (fail-closed)
 The first matching row wins; never fall back. Read only the matched adapter.
@@ -32,14 +32,14 @@ The first matching row wins; never fall back. Read only the matched adapter.
 
 ## 2. T3 Code rules
 1. Call `orchestrator_capabilities` once per thread before the first `delegate_task`; its `models` lists are short (`omittedModels`), so only a `delegate_task` error makes a roster model unavailable.
-2. Roster: `$REFINERY_USER_CONFIG`, else `~/.config/refinery/roster.json` (template `assets/sample-roster.json`); `harnesses.<harness>.roles` lists `workers` and `reviewers` by priority (`reviewers`: checked models from ≥2 families; v1 keys still read). Pass `model` as `--model`; `unknown` family never qualifies.
-3. Writer: first available known-family `workers` entry leaving an eligible reviewer; reviewer: first available `reviewers` entry whose family differs from every writer's. Allocation, waiting and limits: [references/escalation.md](references/escalation.md).
-4. No roster: never pick roles yourself. List every `canRunChildTask: true` provider's models by family with option keys, report `omittedModels` counts, mark `unknown`-family ids ineligible, ask for `workers` and `reviewers` order, show path and JSON, and write only after approval.
-5. `delegate_task` with `mode: "async"`, `isolation: "shared"`, `role` `implementation` or `review`, the entry's `providerInstanceId` and `model`, and `target.options` as an object (`{}` clears; never omit; convert legacy arrays); omit `runtimeMode`. Task names the brief (which names the slot).
+2. Roster: `$REFINERY_USER_CONFIG`, else `~/.config/refinery/roster.json` ([sample roster](assets/sample-roster.json)); schema 2 `harnesses.<harness>.roles` has priority-ordered `workers` and `reviewers` (`reviewers` holds checked models from ≥2 families). Pass `model` verbatim as `--model`; its id determines family. `unknown` never qualifies.
+3. Writer: first available known-family `workers` entry leaving an eligible reviewer; reviewer in `SUBMITTED`: first available `reviewers` entry whose family differs from every writer's. Allocation, waiting and limits: [references/escalation.md](references/escalation.md).
+4. Missing roster or role arrays: never pick roles yourself. List every `canRunChildTask: true` provider's models by family with option keys, report `omittedModels` counts, mark `unknown`-family ids ineligible, ask for `workers` and `reviewers` order, show path and JSON, and write only after approval.
+5. `delegate_task` with `mode: "async"`, `isolation: "shared"`, `role` `implementation` or `review`, the entry's `providerInstanceId` and `model`, and `target.options` as an object (`{}` clears; never omit; convert legacy option arrays to objects); omit `runtimeMode`. Task names the brief (which names the slot).
 6. Every review is a fresh `delegate_task`, never `t3_thread_send`; never `t3_thread_send` to a top-level thread without `t3_thread_read` in the same turn.
 7. Never poll `task_status`; cancel unneeded runs with `task_cancel(taskId)`.
 8. Record each `delegate_task` handle. On resume, including after a `server restart` notice, call `task_status` once per handle from `flow.py next`. See [escalation.md §4](references/escalation.md#4-restart).
-9. NEVER use native subagents (`Agent`, `spawn_agent`, `invoke_subagent`) or T3 worktrees (`isolation: "worktree"`, `t3_worktree_handoff`).
+9. Never use native subagents (`Agent`, `spawn_agent`, `invoke_subagent`) or T3 worktrees (`isolation: "worktree"`, `t3_worktree_handoff`).
 
 ## 3. Start of a run
 1. Preflight: `slots.py --repo "<repo>" init`, then `check.py --repo "<repo>" --strict`; fix errors (torn ledger line, leftover gate worktree or pending journal: `check.py --reconcile`).
@@ -63,7 +63,7 @@ Read [flow.md](references/flow.md). Run `next` for each change's allowed verb an
 
 A finding blocks only on a wrong outcome reviewed commits bring in that the base commit does not already give, breaking a contract criterion or invariant on default configuration with trusted parts behaving; a defect the base already has is a note ([references/review.md](references/review.md)).
 
-On a `land` conflict, `flow.py stop` the conflicting change and re-plan on the target's new head; [references/escalation.md](references/escalation.md) covers allocation, limits, stops, owner decisions and restarts.
+[Escalation](references/escalation.md) covers land conflicts, allocation, limits, stops, owner decisions and restarts.
 
 ## 5. Close
 Run `flow.py report` and report its totals, rulings and dismissals, each stopped change with its reason, and Lead or writer decision lines as risks (never as owner time).
