@@ -428,6 +428,7 @@ class TestPackagingAndTriggers(unittest.TestCase):
             env_tmpl = f.read()
         self.assertIn('Child role guard', env_tmpl)
         self.assertIn('Git-write preflight', env_tmpl)
+        self.assertTrue(env_tmpl.endswith('## Required Answer\nAnswer in the form the writer brief gives.\n'))
 
         # Verify all 5 adapter files exist and contain verified host signatures
         adapters_dir = os.path.join(SKILLS_DIR, 'refinery', 'references', 'adapters')

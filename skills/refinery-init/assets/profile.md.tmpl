@@ -13,7 +13,7 @@ ${extra_never_block}
 - **Bootstrap hook**: `${post_prepare_label}`
 
 ## 2. Checks, Gates & Concurrency
-- **Worker fast check**: `${fast_cmd}`
+- **Worker fast check**: `${fast_cmd_label}`
 - **Promotion gate**: `${gate_cmd}` (timeout `${gate_timeout_seconds}s`; success regex: `${gate_success_regex_label}`)
 - **Heavy / exclusive lock**: `${heavy_lock_label}`
 - **Gate scope**: Single-change landings descending from the target's head gate the approved SHA; multi-change waves build deterministic merges via `flow.py land` and run one gate covering the exact `{ticket: sha}` map.

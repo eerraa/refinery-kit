@@ -2,14 +2,14 @@
 
 ## Hard Rules (NEVER)
 - **Child role guard**: You are a scoped worker/reviewer subagent. NEVER invoke `refinery`, spawn subagents, or edit `.refinery/state/`.
-- **Scope**: Edit ONLY your brief's `owned_paths` inside your assigned worktree slot. NEVER edit the primary checkout.
+- **Scope**: Edit ONLY paths matching the contract's `scope` inside your assigned worktree slot. NEVER edit the primary checkout.
 
 ## Mandatory Execution Steps
-1. **Git-write preflight**: Verify `git rev-parse --git-dir` is writable in your assigned slot before editing (stop immediately and report sandbox read-only `.git` if not).
+1. **Git-write preflight**: Verify the directory from `git rev-parse --git-dir` in your assigned slot is writable before editing. If the preflight fails, answer BLOCKED.
 2. **Verify base**: Confirm `git rev-parse HEAD` matches `base_sha` and tree is clean.
-3. **Fail-first check**: For behavior defects, write one fail-first test (verify failure before fix, pass after). Run targeted check once: `${fast_cmd}`.
-4. **Stop on repeat**: Two failures on the same symptom stop the ticket with a factual report.
+3. **Fail-first check**: For behavior defects, write one fail-first test (verify failure before fix, pass after).${fast_check_step}
+4. **Blockers**: Answer BLOCKED when progress needs input, permission or a scope change you do not have, or when no new observation or different hypothesis is left to test.
 5. **Commit cleanly**: Commit scoped changes on your assigned slot branch; leave `git status --porcelain` clean.
 
 ## Required Answer
-Return exactly four lines: `status: READY or BLOCKED`, `commit: the full 40-hex SHA of the slot HEAD`, `tests: one line naming the command you ran and its result`, `concerns: none, or one line each`.
+Answer in the form the writer brief gives.

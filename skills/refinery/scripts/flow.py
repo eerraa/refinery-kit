@@ -21,6 +21,7 @@ import contextlib
 import datetime
 import io
 import json
+import ntpath
 import os
 import re
 import statistics
@@ -108,12 +109,51 @@ def write_brief(sdir, task, lines):
     return path
 
 
+def check_requirements(requirements, criteria, tests, bad):
+    if not isinstance(requirements, list) or not requirements:
+        bad('requirements must be a non-empty list')
+    criterion_ids = {k['id'] for k in criteria}
+    ids = set()
+    uncited = []
+    criterion_texts = '\n'.join(k['text'] for k in criteria)
+    for requirement in requirements:
+        if not isinstance(requirement, dict) or requirement.keys() != {'id', 'text'}:
+            bad('each requirement needs exactly id and text')
+        rid, statement = requirement['id'], requirement['text']
+        if not isinstance(rid, str) or not ID_RE.fullmatch(rid):
+            bad('requirement id must be an id of at most 64 letters, digits, ".", "_" or "-"')
+        if re.fullmatch(r'[Ff][0-9]+', rid):
+            bad(f'requirement id {rid} is reserved for findings')
+        if rid in ids:
+            bad(f'requirement ids must be unique: {rid}')
+        if rid in criterion_ids:
+            bad(f'requirement id {rid} is also a criterion id')
+        ids.add(rid)
+        if not text(statement) or statement.splitlines() != [statement]:
+            bad(f'requirement {rid} must have non-empty one-line text')
+        try:
+            statement.encode('utf-8')
+        except UnicodeEncodeError:
+            bad(f'requirement {rid} text must encode as UTF-8')
+        citation = rf'(?<![A-Za-z0-9_.-]){re.escape(rid)}(?![A-Za-z0-9_-]|\.[A-Za-z0-9])'
+        if not re.search(citation, criterion_texts):
+            uncited.append(rid)
+    unchecked = [k['id'] for k in criteria if k['by'] == 'check' and not any(t in k['text'] for t in tests)]
+    problems = []
+    if uncited:
+        problems.append(f"uncited requirement ids: {', '.join(uncited)}")
+    if unchecked:
+        problems.append(f"check criterion ids without a tests text: {', '.join(unchecked)}")
+    if problems:
+        bad('. '.join(problems))
+
+
 def check_contract(c, label):
     def bad(msg):
         fail(f'invalid contract {label}: {msg}')
     keys = {'change', 'criteria', 'goal', 'scope', 'tests'}
-    if not isinstance(c, dict) or not keys <= set(c) <= keys | {'invariants'}:
-        bad('keys must be exactly change, goal, scope, criteria, tests and optionally invariants')
+    if not isinstance(c, dict) or not keys <= set(c) <= keys | {'invariants', 'requirements'}:
+        bad('keys must be exactly change, goal, scope, criteria, tests and optionally invariants and requirements')
     if not isinstance(c['change'], str) or not ID_RE.match(c['change']):
         bad('change must be an id of at most 64 letters, digits, ".", "_" or "-"')
     if not text(c['goal']):
@@ -139,6 +179,8 @@ def check_contract(c, label):
         bad('criterion ids made of F (either case) and digits are reserved for findings')
     if all(k['by'] != 'review' for k in crit):
         bad('at least one criterion must be by review')
+    if 'requirements' in c:
+        check_requirements(c['requirements'], crit, c['tests'], bad)
     return c
 
 
@@ -304,48 +346,84 @@ def cmd_plan(a, primary, sdir):
 
 
 def writer_completion(sdir, change, s, c):
-    """True when c keeps the stored change, goal, scope, invariants and start's criteria while BUILDING."""
+    """True when c keeps the latest plan's fixed fields and start's criteria while BUILDING."""
     if s['state'] != 'BUILDING' or not (s['first'] and s['first'].get('task_id')):
         return False
     sp = stored(sdir, 'start_contract', s['first']['task_id'])
     if not os.path.isfile(sp):
         return False
     old = load_contract(sdir, change, s)[1]
-    if (c['change'], c['goal'], c['scope'], c.get('invariants', [])) != (
-            old['change'], old['goal'], old['scope'], old.get('invariants', [])):
+    if (c['change'], c['goal'], c['scope'], c.get('invariants', []), c.get('requirements')) != (
+            old['change'], old['goal'], old['scope'], old.get('invariants', []), old.get('requirements')):
         return False
     by_id = {k['id']: k for k in c['criteria']}
     return all(by_id.get(k['id']) == k for k in read_json(sp, None)[1]['criteria'])
 
 
-def writer_brief(primary, cpath, change, task, spath, lease, extra, gate_at_submit=True, add_criteria=False):
+def writer_rule_lines(spath, scope):
+    directories = {os.path.normcase(''): ''}
+    for glob in scope:
+        normalized = glob.replace('\\', '/').lstrip('/')
+        if ntpath.splitdrive(normalized)[0]:
+            continue
+        fixed = []
+        for part in normalized.split('/'):
+            if any(marker in part for marker in '*?['):
+                break
+            fixed.append(part)
+        if '..' in fixed:
+            continue
+        prefix = []
+        for part in fixed:
+            if part in ('', '.'):
+                continue
+            prefix.append(part)
+            rel = os.sep.join(prefix)
+            if not os.path.isdir(os.path.join(spath, rel)):
+                break
+            directories.setdefault(os.path.normcase(rel), rel)
+
+    files = [os.path.join(rel, name)
+             for rel in directories.values()
+             for name in ('AGENTS.md', 'CLAUDE.md', 'GEMINI.md')
+             if os.path.isfile(os.path.join(spath, rel, name))]
+    if files:
+        yield 'Repository rule files (a nearer file applies to its directory):'
+        for rel in sorted(files, key=lambda path: (path.count(os.sep), path)):
+            yield f'- {os.path.join(spath, rel)}'
+
+
+def writer_brief(primary, cpath, change, task, spath, lease, extra, scope, gate_at_submit=True,
+                 add_criteria=False, start_base=None):
     env = os.path.join(primary, '.refinery', 'worker-envelope.md')
-    check_lines = (
-        ['matches a scope glob, every text under tests occurs in a file of the commit, and the isolated gate passes on it.']
-        if gate_at_submit else
-        ['matches a scope glob, every text under tests occurs in a file of the commit, and checks.fast_cmd exits 0',
-         'in this slot without changing tracked files.']
-    )
+    check = 'the isolated gate' if gate_at_submit else 'checks.fast_cmd'
     return [f'# Writer brief: change {change}, task {task}',
-            f'Contract (goal, scope, criteria, tests): {cpath}',
+            f'Contract (read it in full for the complete statement of the change): {cpath}',
             f'Slot (edit and commit only here): {spath}',
             f"Branch: {lease['branch']}",
             f"Base commit: {lease['base_sha']}",
             *([f'Worker envelope (repository rules): {env}'] if os.path.isfile(env) else []),
+            *writer_rule_lines(spath, scope),
+            *([f"Start's base commit (for comparisons): {start_base}"] if start_base is not None else []),
             *extra,
-            'Commit on this branch and leave the slot clean. The Lead then runs flow.py submit, which refuses unless',
-            'the commit is the slot HEAD on this branch and descends from the base commit, the slot and the primary',
-            'checkout are clean, every path changed since the change started',
-            *check_lines,
-            'Return exactly four lines:',
+            'Before building, read the contract against the base commit. If a decision, requirement, invariant or',
+            'criterion is ambiguous, already broken by the base, or conflicts with another, report it under concerns.',
+            'Answer BLOCKED before building when it blocks the work. For an invariant that keeps base behaviour,',
+            "run the start's base commit and the change on the same inputs and compare.",
+            'Commit on this branch on top of the base commit named above. Change only paths a scope glob matches,',
+            'make each tests text occur in a file of the commit, and leave the slot clean.',
+            f'The Lead then runs flow.py submit, which runs {check} on the commit.',
+            'Return exactly four lines in this form. It takes precedence over any form in an older or customized envelope.',
             'status: READY or BLOCKED',
-            'commit: the full 40-hex SHA of the slot HEAD',
-            'tests: one line naming the command you ran and its result',
-            'concerns: none, or one line each',
+            'commit: for READY, the full 40-hex SHA of the slot HEAD. For BLOCKED, the full SHA of the last commit made this round or none.',
+            'tests: the command and result of the last check you ran. For BLOCKED before any check, give not run.',
+            'concerns: every failing check, unmet criterion or mismatch seen, including those judged acceptable, or none',
+            'For BLOCKED, also give what blocks you and the last step finished in concerns.',
             *([
-                'You may add criteria (by check or review) and tests that cover the goal and invariants, keeping change,',
-                'goal, scope, invariants and the existing criteria exactly. When you added any, return the whole contract JSON',
-                'after the four answer lines so the Lead can plan it before submit.',
+                'Match each goal decision, requirement and invariant to a test or criterion that would show it.',
+                'Add criteria (by check or review) and tests where one is missing. Keep change, goal, scope,',
+                'invariants, requirements and the existing criteria exactly. When you added any, return the whole',
+                'contract JSON after the four answer lines so the Lead can plan it before submit.',
             ] if add_criteria else [])]
 
 
@@ -418,8 +496,9 @@ def writer_round(a, primary, sdir, verb):
             write_bytes(stored(sdir, 'start_contract', task), read_json(cpath, None)[0])
         brief = None if a.self else write_brief(
             sdir, task,
-            writer_brief(primary, cpath, a.change, task, spath, lease, extra,
-                         gate_at_submit=gate_at_submit, add_criteria=(verb == 'start')),
+            writer_brief(primary, cpath, a.change, task, spath, lease, extra, c['scope'],
+                         gate_at_submit=gate_at_submit, add_criteria=(verb == 'start'),
+                         start_base=s['first']['base_sha'] if verb == 'fix' else None),
         )
         append_event_unlocked(sdir, 'DISPATCH', [('ticket', a.change), ('task_id', task), ('role', 'implementation'),
                                                  ('model', model.strip()), ('slot', a.slot), ('flow', verb),
@@ -597,7 +676,7 @@ def review_gate_evidence(primary, sdir, base, sha):
     yield from review_test_change_lines(primary, base, sha, cfg)
 
 
-def review_brief(primary, sdir, cpath, change, task, sha, base, prev, asked, fpath, invariants):
+def review_brief(primary, sdir, cpath, change, task, sha, base, prev, asked, fpath, invariants, requirements=()):
     return [f'# Review brief: change {change}, task {task}',
             f'Contract (goal, scope, criteria): {cpath}',
             f'Repository: {primary}',
@@ -617,7 +696,8 @@ def review_brief(primary, sdir, cpath, change, task, sha, base, prev, asked, fpa
             'of its invariants (location, trigger, consequence). Each finding blocks unless the Lead dismisses it. A defect',
             'the base commit already has is a note, which the Lead may plan as a new change; unusual local configuration,',
             'misbehaving trusted parts, more tests, wording and style are also notes: notes never change the verdict.',
-            *(['Invariants of this contract:', *(f'- {t}' for t in invariants)] if invariants
+            *(['Requirements of this contract:', *(f"- {r['id']}: {r['text']}" for r in requirements)] if requirements else []),
+            *(['Invariants of this contract:', *(f'- I{i}: {t}' for i, t in enumerate(invariants, 1))] if invariants
               else ['Invariants of this contract: none stated.']),
             'Return only this JSON object (UTF-8, at most 64 KB; findings may be empty):',
             f'{{"review_sha": "{sha}", "answers": [{{"id": "<listed id>", "answer": "pass|fail|uncertain",',
@@ -643,7 +723,7 @@ def cmd_review(a, primary, sdir):
         prev = s['review']['review_sha'] if s['reviews'] else None
         fpath = stored(sdir, 'findings', s['review']['task_id']) if s['findings'] else None
         brief = write_brief(sdir, task, review_brief(primary, sdir, cpath, a.change, task, s['sha'], s['first']['base_sha'], prev, asked,
-                                                     fpath, c.get('invariants', [])))
+                                                     fpath, c.get('invariants', []), c.get('requirements', [])))
         append_event_unlocked(sdir, 'DISPATCH', [('ticket', a.change), ('task_id', task), ('role', 'review'), ('model', a.model.strip()),
                                                  ('slot', f"{s['first']['slot']}-readonly"), ('review_sha', s['sha']),
                                                  ('read_only', True), ('flow', 'review'), ('asked', asked)])

@@ -310,7 +310,8 @@ class TestFlow(unittest.TestCase):
         for label, obj in (('unknown key', dict(good, invariants=[], owner='x')), ('misspelt key', dict(good, invariant=['x']))):
             r = self.flow('plan', self.json_file(obj))
             self.assertNotEqual(r.returncode, 0, label)
-            self.assertIn('keys must be exactly change, goal, scope, criteria, tests and optionally invariants', r.stderr, label)
+            self.assertIn('keys must be exactly change, goal, scope, criteria, tests and optionally invariants and requirements',
+                          r.stderr, label)
         self.assertEqual(self.snap(), before)
         self.assertFalse(os.path.exists(os.path.join(self.sdir, 'contracts')))
 
@@ -325,6 +326,82 @@ class TestFlow(unittest.TestCase):
                 self.assertEqual(f.read(), raw)
             self.assertEqual(self.rows()[-1]['contract_sha256'], hashlib.sha256(raw).hexdigest())
         self.assertEqual(self.next_fields('C1')['state'], 'PLANNED')
+
+    def test_requirements_are_validated_on_plan_and_load(self):
+        import contextlib
+        import io
+        from argparse import Namespace
+
+        legacy = self.contract_obj()  # The check criterion contains no tests text.
+        raw = json.dumps(legacy, indent=2).encode('utf-8')
+        path = self.json_file(legacy)
+        self.ok(self.flow('plan', path))
+        flow = _load('_flow_requirements', 'flow.py')
+        state = flow.derive(self.rows(), 'C1')
+        stored, loaded = flow.load_contract(self.sdir, 'C1', state)
+        self.assertEqual(loaded, legacy)
+        with open(stored, 'rb') as f:
+            self.assertEqual(f.read(), raw)
+
+        requirements = [{'id': i, 'text': f'Task requirement {i}.'} for i in ('Q1', 'Q10', 'Q1.2', 'r1')]
+        criteria = [
+            dict(legacy['criteria'][0], text='Check Q10 and Q1.2 with def test_sub_negative.'),
+            dict(legacy['criteria'][1], text='Review r1 and Q1.'),
+        ]
+        good = dict(legacy, requirements=requirements, criteria=criteria)
+        before = self.snap()
+        revision_dir = os.path.join(self.sdir, 'contract_revisions')
+        revisions = sorted(os.listdir(revision_dir))
+        bad = (
+            (dict(good, requirements=[]), ('requirements', 'non-empty')),
+            (dict(good, requirements=None), ('requirements', 'non-empty')),
+            (dict(good, requirements=[dict(requirements[0], extra=True)]), ('exactly id and text',)),
+            (dict(good, requirements=requirements + requirements[:1]), ('unique', 'Q1')),
+            (dict(good, requirements=[{'id': 'R1', 'text': 'Same as a criterion.'}]), ('criterion', 'R1')),
+            (dict(good, requirements=[{'id': 'f12', 'text': 'A finding id.'}]), ('reserved', 'f12')),
+            (dict(good, requirements=[{'id': 'F2', 'text': 'A finding id.'}]), ('reserved', 'F2')),
+            (dict(good, requirements=[{'id': 'Q1\n', 'text': 'Trailing newline in id.'}]), ('id', '64')),
+            (dict(good, requirements=[{'id': '\ud800', 'text': 'Lone surrogate in id.'}]), ('id',)),
+            (dict(good, requirements=[{'id': 'Q1', 'text': '\ud800'}]), ('Q1', 'UTF-8')),
+            (dict(good, requirements=[{'id': 'Q1', 'text': 'First\u2028second'}]), ('Q1', 'one-line')),
+            (dict(good, requirements=[{'id': 'Q1', 'text': ' \t'}]), ('Q1', 'one-line')),
+            (dict(good, criteria=[dict(criteria[0], text='Check Q10 and Q1.2.'), criteria[1],
+                                  {'id': 'K2', 'by': 'check', 'text': 'Other check.'}]),
+             ('K1', 'K2', 'tests text')),
+            (dict(good, criteria=[criteria[0], dict(criteria[1], text='Q10 Q1.2 .Q1 aQ1 _Q1 -Q1 Q1_ Q1- Q1.a')]),
+             ('uncited', 'Q1, r1')),
+            (dict(good, criteria=[criteria[0], dict(criteria[1], text='R1 only.')], tests=[]),
+             ('uncited', 'Q1, r1', 'K1', 'tests text')),
+        )
+        for obj, messages in bad:
+            with self.subTest(messages=messages):
+                args = Namespace(file=self.json_file(obj))
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as result:
+                    flow.cmd_plan(args, self.repo, self.sdir)
+                self.assertEqual(result.exception.code, 2)
+                for message in messages:
+                    self.assertIn(message, err.getvalue())
+                self.assertEqual(out.getvalue(), '')
+        self.assertEqual(self.snap(), before)
+        self.assertEqual(sorted(os.listdir(revision_dir)), revisions)
+        with open(stored, 'rb') as f:
+            self.assertEqual(f.read(), raw)
+
+        # A digest-matched stored contract with invalid links is still refused at load.
+        invalid = json.dumps(bad[-1][0]).encode('utf-8')
+        with open(stored, 'wb') as f:
+            f.write(invalid)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            flow.load_contract(self.sdir, 'C1', {'plan': {'contract_sha256': hashlib.sha256(invalid).hexdigest()}})
+        self.assertIn('uncited', err.getvalue())
+
+        punctuation = dict(good, requirements=requirements + [{'id': 'Q-4_x.5', 'text': 'Use a literal id.'}],
+                           criteria=[criteria[0], dict(criteria[1], text='Review (r1), Q-4_x.5, and Q1.')])
+        self.ok(self.flow('plan', self.json_file(punctuation)))
+        self.assertEqual(flow.load_contract(self.sdir, 'C1', flow.derive(self.rows(), 'C1'))[1], punctuation)
+        self.start()
 
     # A2
 
@@ -386,6 +463,8 @@ class TestFlow(unittest.TestCase):
         self.assertIn(f'Base commit: {side}', self.read(brief2))
         self.assertNotIn('Worker envelope', self.read(brief2))
         self.assertIn('Worker envelope', text)
+        self.assertNotIn('Repository rule files', text)
+        self.assertNotIn('Repository rule files', self.read(brief2))
 
     def test_start_and_fix_accept_only_configured_worker_slots(self):
         # Legacy staging_slot in config.json is ignored; start and fix accept only configured worker_slots.
@@ -968,26 +1047,32 @@ class TestFlow(unittest.TestCase):
         old = ('Report a concrete defect outside the listed ids', 'each finding blocks unless the Lead dismisses it')
         invariants = ['app.py imports nothing.', 'sub(a, b) never prints.']
 
-        def brief(change, inv):
+        def brief(change, inv, requirements=()):
             lines = self.read(self.ok(self.flow('review', change, '--model', REVIEWER)).stdout.splitlines()[1]).splitlines()
-            self.assertLessEqual(len(lines), 33 + len(inv))
+            self.assertLessEqual(len(lines), 33 + len(inv) + (1 + len(requirements) if requirements else 0))
             self.assertEqual([ln for ln in lines if ln.startswith(old)], [])
             self.assertIn(standard[0], lines)
-            # The standard and the invariants stand where the two replaced lines stood.
             at = lines.index(standard[0])
-            want = standard + (['Invariants of this contract:', *(f'- {t}' for t in inv)] if inv
-                               else ['Invariants of this contract: none stated.'])
+            req = (['Requirements of this contract:', *(f"- {r['id']}: {r['text']}" for r in requirements)]
+                   if requirements else [])
+            want = standard + req + (['Invariants of this contract:', *(f'- I{i}: {t}' for i, t in enumerate(inv, 1))]
+                                     if inv else ['Invariants of this contract: none stated.'])
             self.assertEqual(lines[at:at + len(want)], want)
             self.assertTrue(lines[at - 1].startswith('evidence (file:line and why).'), lines[at - 1])
             self.assertTrue(lines[at + len(want)].startswith('Return only this JSON object'), lines[at + len(want)])
             return lines
 
         # First review of a change with invariants, then its second review, whose brief also names the first's findings.
-        self.plan('C1', invariants=invariants)
+        requirements = [{'id': 'Q10', 'text': 'Subtract the second input.'},
+                        {'id': 'Q1', 'text': 'Keep negative results.'}]
+        criteria = self.contract_obj()['criteria']
+        criteria[0]['text'] = 'Check Q10 with def test_sub.'
+        criteria[1]['text'] += ' See Q1.'
+        self.plan('C1', invariants=invariants, requirements=requirements, criteria=criteria)
         self.start()
         sha = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST})
         self.ok(self.flow('submit', 'C1', '--sha', sha))
-        brief('C1', invariants)
+        brief('C1', invariants, requirements)
         finding = {'location': 'app.py:5', 'trigger': 'sub(1, True)', 'consequence': 'returns 0 instead of refusing a bool'}
         path = self.json_file({'review_sha': sha, 'notes': [], 'findings': [finding],
                                'answers': [{'id': 'R1', 'answer': 'pass', 'evidence': ''},
@@ -997,7 +1082,7 @@ class TestFlow(unittest.TestCase):
         self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER))
         sha2 = self.commit({'test_app.py': TESTS + SUB_TEST + NEG_TEST})
         self.ok(self.flow('submit', 'C1', '--sha', sha2))
-        lines = brief('C1', invariants)
+        lines = brief('C1', invariants, requirements)
         self.assertIn('Ids to answer: R2, F1', lines)
         self.assertEqual(len([ln for ln in lines if ln.startswith((f'The first review read {sha}', 'F ids are blocking findings'))]), 2)
 
@@ -1454,6 +1539,16 @@ class TestFlow(unittest.TestCase):
 
         # 2) Valid checks.gate_at_submit: false passes check.py --strict, runs fast_cmd at submit (no gate), and runs gate at land.
         cfg['checks']['gate_at_submit'] = False
+        missing = dict(cfg, checks=dict(cfg['checks'], fast_cmd=None))
+        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(missing, f, indent=2)
+        git(self.repo, 'commit', '-am', 'chore: gate_at_submit false without a fast command')
+        before = self.snap()
+        r_sub = self.flow('submit', 'C1', '--sha', sha1)
+        self.assertEqual(r_sub.returncode, 1, r_sub.stdout + r_sub.stderr)
+        self.assertIn('FAIL fast_cmd: the trusted config has no checks.fast_cmd', r_sub.stdout)
+        self.assertEqual(self.snap(), before)
+
         cfg['checks']['fast_cmd'] = (
             f'python -c "import pathlib, unittest; pathlib.Path({fast_marker!r}).write_text(\'fast\'); '
             f'r = unittest.main(module=\'test_app\', exit=False); raise SystemExit(0 if r.result.wasSuccessful() else 1)"'
@@ -1832,37 +1927,102 @@ class TestFlow(unittest.TestCase):
         self.assertEqual(rc, 0, out_buf2.getvalue() + err_buf2.getvalue())
         self.assertEqual(self.next_fields('C_RACE')['state'], 'SUBMITTED')
 
+    def test_writer_completion_keeps_latest_planned_requirements(self):
+        legacy = self.contract_obj()
+        criteria = [dict(legacy['criteria'][0], text='Check Q1 with def test_sub.'),
+                    dict(legacy['criteria'][1], text='Review Q2.'), *legacy['criteria'][2:]]
+        legacy['criteria'] = criteria
+        requirements = [{'id': 'Q1', 'text': 'Keep subtraction.'}, {'id': 'Q2', 'text': 'Review subtraction.'}]
+        enriched = dict(legacy, requirements=requirements)
+        self.ok(self.flow('plan', self.json_file(legacy)))
+        self.start()
+
+        def refuse(obj):
+            path = self.json_file(obj)
+            before = self.snap()
+            result = self.flow('plan', path)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn('contract change after start needs the owner', result.stderr)
+            self.assertEqual(self.snap(), before)
+            return path
+
+        path = refuse(enriched)
+        with open(path, 'rb') as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        self.ok(run_py(CP_PY, self.sdir, 'event', 'USER_DECISION', f'contract_sha256={digest}', 'decision=APPROVE',
+                       'action=contract-change', 'what=owner approves adding requirements'))
+        self.ok(self.flow('plan', path))
+        self.ok(self.flow('plan', self.json_file(dict(
+            enriched, criteria=criteria + [{'id': 'R4', 'by': 'review', 'text': 'Check an extra case.'}],
+            tests=['def test_sub', 'def test_sub_negative'],
+        ))))
+        refuse(legacy)
+        refuse(dict(enriched, requirements=requirements[::-1]))
+        refuse(dict(enriched, requirements=[dict(requirements[0], text='Change subtraction.'), requirements[1]]))
+
     def test_briefs_offer_writer_criteria_and_base_defects_as_notes(self):
         invariants = ['app.py imports nothing.']
-        self.plan('C1', invariants=invariants)
+        rules = ('AGENTS.md', 'GEMINI.md', 'literal/CLAUDE.md', 'nest/AGENTS.md', 'slash/GEMINI.md',
+                 'nest/inner/CLAUDE.md', 'punct/GEMINI.md', 'question/AGENTS.md')
+        excluded = ('elsewhere/AGENTS.md', 'dotdot/AGENTS.md', 'nest/other/GEMINI.md',
+                    'punct/br[ack]et/AGENTS.md', 'question/step1/AGENTS.md', 'drive/CLAUDE.md')
+        if os.name != 'nt':
+            excluded += ('Z:drive/CLAUDE.md',)
+        for path in (*rules, *excluded, 'literal/one.txt', 'nest/inner/two.txt'):
+            os.makedirs(os.path.dirname(os.path.join(self.repo, path)), exist_ok=True)
+        self.base = self.commit(dict.fromkeys((*rules, *excluded, 'literal/one.txt', 'nest/inner/two.txt'), 'fixture\n'),
+                                wt=self.repo, msg='test: install scoped rule files')
+        scope = ['app.py', 'test_app.py', '**/AGENTS.md', 'literal/one.txt', 'literal/one.txt/not-a-dir',
+                 r'\nest\inner\two.txt', 'nest/inner/missing/deeper/**', 'slash/', 'punct/br[ack]et/**',
+                 'question/step?/**', 'Z:drive/**', 'dotdot/../elsewhere/**', 'nest/inner/**']
+        if os.name == 'nt':
+            scope.append('NEST/INNER/**')
+        self.plan('C1', invariants=invariants, scope=scope)
         _, start_brief_path, _ = self.start('C1').stdout.splitlines()
         start_text = self.read(start_brief_path)
         start_lines = start_text.splitlines()
-        self.assertLessEqual(len(start_lines), 30)
+        self.assertLessEqual(len(start_lines), 30 + 1 + len(rules))
         cpath = os.path.join(self.sdir, 'contracts', 'C1.json')
         env_path = os.path.join(self.repo, '.refinery', 'worker-envelope.md')
-        self.assertEqual(start_lines[:-3], [
+        rule_lines = [
+            'Repository rule files (a nearer file applies to its directory):',
+            *(f"- {os.path.join(self.w1, *p.split('/'))}"
+              for p in sorted(rules, key=lambda p: (p.count('/'), p))),
+        ]
+        writer_lines = [
+            'Before building, read the contract against the base commit. If a decision, requirement, invariant or',
+            'criterion is ambiguous, already broken by the base, or conflicts with another, report it under concerns.',
+            'Answer BLOCKED before building when it blocks the work. For an invariant that keeps base behaviour,',
+            "run the start's base commit and the change on the same inputs and compare.",
+            'Commit on this branch on top of the base commit named above. Change only paths a scope glob matches,',
+            'make each tests text occur in a file of the commit, and leave the slot clean.',
+            'The Lead then runs flow.py submit, which runs the isolated gate on the commit.',
+            'Return exactly four lines in this form. It takes precedence over any form in an older or customized envelope.',
+            'status: READY or BLOCKED',
+            'commit: for READY, the full 40-hex SHA of the slot HEAD. For BLOCKED, the full SHA of the last commit made this round or none.',
+            'tests: the command and result of the last check you ran. For BLOCKED before any check, give not run.',
+            'concerns: every failing check, unmet criterion or mismatch seen, including those judged acceptable, or none',
+            'For BLOCKED, also give what blocks you and the last step finished in concerns.',
+        ]
+        self.assertEqual(start_lines[:-4], [
             '# Writer brief: change C1, task C1-w1',
-            f'Contract (goal, scope, criteria, tests): {cpath}',
+            f'Contract (read it in full for the complete statement of the change): {cpath}',
             f'Slot (edit and commit only here): {self.w1}',
             'Branch: slot/w1',
             f'Base commit: {self.base}',
             f'Worker envelope (repository rules): {env_path}',
-            'Commit on this branch and leave the slot clean. The Lead then runs flow.py submit, which refuses unless',
-            'the commit is the slot HEAD on this branch and descends from the base commit, the slot and the primary',
-            'checkout are clean, every path changed since the change started',
-            'matches a scope glob, every text under tests occurs in a file of the commit, and the isolated gate passes on it.',
-            'Return exactly four lines:',
-            'status: READY or BLOCKED',
-            'commit: the full 40-hex SHA of the slot HEAD',
-            'tests: one line naming the command you ran and its result',
-            'concerns: none, or one line each',
+            *rule_lines,
+            *writer_lines,
         ])
-        added_lines = '\n'.join(start_lines[-3:])
+        flow = _load('_flow_writer_rules', 'flow.py')
+        no_envelope = flow.writer_brief(self.tmp, cpath, 'C1', 'C1-w1', self.w1,
+                                       {'branch': 'slot/w1', 'base_sha': self.base}, [], scope, add_criteria=True)
+        self.assertEqual(no_envelope, start_lines[:5] + start_lines[6:])
+        added_lines = ' '.join(start_lines[-4:])
         for needle in (
-            'add criteria (by check or review) and tests that cover the goal and invariants',
-            'change,',
-            'goal, scope, invariants and the existing criteria exactly',
+            'Match each goal decision, requirement and invariant to a test or criterion',
+            'Add criteria (by check or review) and tests where one is missing',
+            'change, goal, scope, invariants, requirements and the existing criteria exactly',
             'whole contract JSON',
             'after the four answer lines',
             'plan it before submit',
@@ -1904,7 +2064,7 @@ class TestFlow(unittest.TestCase):
             self.assertIn(needle, findings_block)
         self.assertEqual(rev1_lines[inv_at:], [
             'Invariants of this contract:',
-            '- app.py imports nothing.',
+            '- I1: app.py imports nothing.',
             'Return only this JSON object (UTF-8, at most 64 KB; findings may be empty):',
             f'{{"review_sha": "{sha1}", "answers": [{{"id": "<listed id>", "answer": "pass|fail|uncertain",',
             '  "evidence": "<text>"}], "findings": [{"location": "<file:line>", "trigger": "<input or steps>",',
@@ -1914,27 +2074,21 @@ class TestFlow(unittest.TestCase):
         self.ok(self.verdict('C1', sha1, [('R1', 'fail', 'app.py:5 wrong'), ('R2', 'pass', ''), ('R3', 'pass', '')]))
         _, fix_brief_path, _ = self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER)).stdout.splitlines()
         fix_text = self.read(fix_brief_path)
-        for forbidden in ('add criteria', 'whole contract JSON', 'plan it before submit'):
-            self.assertNotIn(forbidden, fix_text)
+        for forbidden in ('add criteria', 'whole contract json', 'plan it before submit'):
+            self.assertNotIn(forbidden, fix_text.lower())
         self.assertEqual(fix_text.splitlines(), [
             '# Writer brief: change C1, task C1-w2',
-            f'Contract (goal, scope, criteria, tests): {cpath}',
+            f'Contract (read it in full for the complete statement of the change): {cpath}',
             f'Slot (edit and commit only here): {self.w1}',
             'Branch: slot/w1',
             f'Base commit: {sha1}',
             f'Worker envelope (repository rules): {env_path}',
+            *rule_lines,
+            f"Start's base commit (for comparisons): {self.base}",
             f'The base commit is the previous submission {sha1}: add commits on top of it.',
             "Fix each failed criterion (with the reviewer's evidence) and each blocking finding:",
             '- R1: sub(a, b) returns a - b. | evidence: app.py:5 wrong',
-            'Commit on this branch and leave the slot clean. The Lead then runs flow.py submit, which refuses unless',
-            'the commit is the slot HEAD on this branch and descends from the base commit, the slot and the primary',
-            'checkout are clean, every path changed since the change started',
-            'matches a scope glob, every text under tests occurs in a file of the commit, and the isolated gate passes on it.',
-            'Return exactly four lines:',
-            'status: READY or BLOCKED',
-            'commit: the full 40-hex SHA of the slot HEAD',
-            'tests: one line naming the command you ran and its result',
-            'concerns: none, or one line each',
+            *writer_lines,
         ])
 
         sha2 = self.commit({'app.py': APP_SUB + '# fixed\n'})
