@@ -15,7 +15,7 @@ from contextlib import ExitStack, nullcontext, redirect_stderr
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _fs import write_bytes  # noqa: E402
-from _gate import cleanup_leftover_gate_worktrees, find_gate_receipt, gate_lock, gate_worktree_entries  # noqa: E402
+from _gate import cleanup_leftover_gate_worktrees, gate_lock, gate_worktree_entries  # noqa: E402
 from _git import (  # noqa: E402
     MIN_GIT_VERSION,
     find_checked_out_worktree_for_branch,
@@ -29,13 +29,11 @@ from _promote import reconcile_journal_unlocked  # noqa: E402
 from _state import iter_ledger_unlocked, load_queue_unlocked, locked, reconcile_torn_ledger_unlocked, torn_ledger_error  # noqa: E402
 from _trust import (  # noqa: E402
     JOURNAL_FILENAME,
-    check_regex_value,
     check_trusted_hooks,
     compile_check_regex,
     configured_slots,
     gate_at_submit_enabled,
     load_trusted_governance,
-    read_gate_cmd_sha,
     resolve_worktrees_dir,
     state_dir_of,
     validate_protected_branches,
@@ -163,8 +161,9 @@ def run_checks(repo, explicit_primary, bootstrap=False):
             gate_at_submit_enabled(cfg)
         except SystemExit:
             errors.append('config.json checks.gate_at_submit must be a JSON boolean')
+    count_pattern_missing = False
     try:
-        compile_check_regex(checks_cfg, 'gate_count_regex')
+        count_pattern_missing = compile_check_regex(checks_cfg, 'gate_count_regex') is None
     except ValueError as e:
         errors.append(str(e))
     missing_checks = []
@@ -269,11 +268,6 @@ def run_checks(repo, explicit_primary, bootstrap=False):
         reg_paths = {os.path.realpath(e['path']) for e in reg}
         managed = {os.path.realpath(primary)}
         integ_br = str(cfg.get('integration_branch') or cfg.get('default_branch') or 'main')
-        if check_regex_value(checks_cfg, 'gate_count_regex') is None:
-            cmd_sha = read_gate_cmd_sha(primary, cfg, gov_ref)
-            receipt = find_gate_receipt(primary, sdir, f'refs/heads/{integ_br}', cfg_sha, cmd_sha, require_pass=False)
-            if receipt is not None and receipt.get('test_count', receipt.get('unittest_zero_tests', False)) is None:
-                warnings.append('stored gate result for the integration head has no test count; configure checks.gate_count_regex')
         integ_wt = find_checked_out_worktree_for_branch(primary, integ_br)
         if integ_wt:
             managed.add(integ_wt)
@@ -292,6 +286,8 @@ def run_checks(repo, explicit_primary, bootstrap=False):
                 warnings.append(f'unmanaged/external worktree detected (hands-off): {ep} ({br})')
 
     # Keep the existing diagnostics, including the private trusted-hook check, independent of these errors.
+    if count_pattern_missing:
+        errors.append('config.json requires checks.gate_count_regex')
     for key in ('gate_cmd', 'fast_cmd'):
         error = shell_operator_error(key, checks_cfg.get(key))
         if error:

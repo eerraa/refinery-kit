@@ -99,6 +99,7 @@ def make_repo(parent_dir, name='flowdemo'):
         'worktrees_dir': '.refinery/worktrees', 'worker_slots': ['w1', 'w2'],
         'fast_cmd': 'python -B -m unittest test_app.py',
         'gate_cmd': 'python -B -m unittest test_app.py -v', 'gate_success_regex': r'\bOK\b',
+        'gate_count_regex': r'^Ran ([0-9]+) tests? in ',
         'gate_definition_globs': [],
     }
     ans_path = os.path.join(parent_dir, f'{name}-answers.json')
@@ -766,7 +767,7 @@ class TestFlow(unittest.TestCase):
         self.assertEqual(sum(line.startswith('- ') for line in markers.splitlines()), 50)
         self.assertTrue(markers.endswith('and 11 more\n'))
 
-        # Legacy passing receipts establish that the gate ran, but cannot report an exact count.
+        # A legacy receipt with only the summary flag cannot establish a positive count.
         record = json.loads(self.read(base_receipt_path))
         del record['test_count']
         record['unittest_zero_tests'] = False
@@ -1507,6 +1508,20 @@ class TestFlow(unittest.TestCase):
         self.assertEqual(self.queue()['slots']['w1']['status'], 'IDLE')
         self.assertEqual(self.next_fields('C1')['state'], 'SUBMITTED')
         self.assertEqual(self.rows()[-1]['worker_sha'], sha)
+
+    def test_submit_refuses_an_unconfigured_count(self):
+        cfg_path = os.path.join(self.repo, '.refinery', 'config.json')
+        cfg = json.loads(self.read(cfg_path))
+        del cfg['checks']['gate_count_regex']
+        self.commit({'.refinery/config.json': json.dumps(cfg)}, wt=self.repo, msg='Remove count pattern')
+        self.plan(tests=[])
+        self.start()
+        sha = self.commit({'app.py': APP_SUB})
+        before = self.snap()
+        r = self.flow('submit', 'C1', '--sha', sha)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('FAIL gate: test count unknown: set checks.gate_count_regex', r.stdout.splitlines())
+        self.assertEqual(self.snap(), before)
 
     def test_submit_refuses_a_configured_missing_count(self):
         cfg_path = os.path.join(self.repo, '.refinery', 'config.json')

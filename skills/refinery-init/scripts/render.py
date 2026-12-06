@@ -131,6 +131,10 @@ def _normalize_answers(answers, primary, existing_cfg=None):
     heavy_lock = str(heavy_lock).strip() or None if heavy_lock is not None else None
     post_prepare = _norm_hook(answers.get('post_prepare') if 'post_prepare' in answers else ex_hk.get('post_prepare'), 'post_prepare')
 
+    gate_count_regex = _optional_regex(answers, ex_chk, 'gate_count_regex')
+    if gate_count_regex is None:
+        fail('config.json requires checks.gate_count_regex')
+
     return {
         'repo_name': str(answers.get('repo_name') or os.path.basename(primary.rstrip('/\\')) or 'repo').strip(),
         'mode': mode, 'default_branch': default_br, 'integration_branch': integ_br,
@@ -138,7 +142,7 @@ def _normalize_answers(answers, primary, existing_cfg=None):
         'worker_slots': list(slots),
         'fast_cmd': fast_cmd, 'gate_cmd': gate_cmd, 'gate_script': gate_script,
         'gate_success_regex': gate_regex,
-        'gate_count_regex': _optional_regex(answers, ex_chk, 'gate_count_regex'),
+        'gate_count_regex': gate_count_regex,
         'skip_regex': _optional_regex(answers, ex_chk, 'skip_regex'),
         'gate_timeout_seconds': int(answers.get('gate_timeout_seconds') or ex_chk.get('gate_timeout_seconds') or 900),
         'heavy_lock': heavy_lock,

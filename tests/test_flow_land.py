@@ -397,6 +397,46 @@ class TestFlowLand(unittest.TestCase):
         self.assertEqual((self.head('release'), self.head('main')), (cand, release))
         self.assertEqual(self.states('C1', 'C2'), ['PROMOTED', 'PROMOTED'])
 
+    def test_land_requires_a_positive_count_for_legacy_receipt_reuse(self):
+        cfg_path = os.path.join(self.repo, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+        del cfg['checks']['gate_count_regex']
+        cfg['checks']['gate_at_submit'] = False
+        base = self.commit({'.refinery/config.json': json.dumps(cfg)}, wt=self.repo)
+        sha = self.ready('C1', SUB)
+        result = tf.run_py(tf.SLOTS_PY, '--repo', self.repo, 'gate', '--candidate', sha, '--base', base, '--ticket', 'C1')
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        path = result.stderr.strip().split('recorded at ', 1)[1]
+        with open(path, encoding='utf-8') as f:
+            receipt = json.load(f)
+        self.assertIn('Ran 2 tests in ', '\n'.join(receipt['output_tail']))
+        reason = 'test count unknown: set checks.gate_count_regex'
+        self.assertEqual(receipt.pop('test_count_error'), reason)
+        self.assertIsNone(receipt['test_count'])
+        # Model otherwise passing receipts under the original config and command digests.
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(receipt, f)
+        before = self.snap()
+        result = self.flow('land', 'C1')
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn(f'({reason}); recorded at {path}', result.stderr)
+        self.assertIn('still READY', result.stderr)
+        self.assertEqual((self.snap(), self.head()), (before, base))
+        with open(path, encoding='utf-8') as f:
+            self.assertEqual(json.load(f)['test_count_error'], reason)
+
+        # The former summary parser would have recorded a positive count for this output.
+        receipt['test_count'] = 2
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(receipt, f)
+        result = self.ok(self.flow('land', 'C1'))
+        self.assertNotIn('[gate]', result.stdout)
+        self.assertIn(f'[land] C1 PROMOTED target=main candidate={sha}', result.stdout)
+        self.assertEqual(self.head(), sha)
+        with open(path, encoding='utf-8') as f:
+            self.assertEqual(json.load(f), receipt)
+
     # B6
 
     def test_promoted_state_and_next_listing(self):
@@ -909,6 +949,7 @@ class TestFlowLand(unittest.TestCase):
             cfg = json.load(f)
         cfg['checks']['fast_cmd'] = 'python -B -c "print(\'OK\')"'
         cfg['checks']['gate_cmd'] = 'python -B -c "print(\'OK\')"'
+        cfg['checks']['gate_count_regex'] = r'^OK$'
         with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
             json.dump(cfg, f, indent=2)
         tf.git(self.repo, 'commit', '-am', 'chore: trivial gate for unrelated-history test')
