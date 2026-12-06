@@ -3,7 +3,7 @@
 import json
 import os
 
-from _fs import fail, file_lock, now, warn, write_json
+from _fs import fail, file_lock, now, sync_directory, warn, write_json
 from _review import (
     READ_ONLY_ROLES,
     REVIEW_RECEIPT_STATUSES,
@@ -78,7 +78,7 @@ def load_queue(state_dir):
         return load_queue_unlocked(state_dir)
 
 
-def init_queue_unlocked(state_dir, allow_existing=False):
+def init_queue_unlocked(state_dir, allow_existing=False, *, sync_ledger=False):
     os.makedirs(state_dir, exist_ok=True)
     path = os.path.join(state_dir, 'QUEUE.json')
     if os.path.exists(path):
@@ -96,6 +96,8 @@ def init_queue_unlocked(state_dir, allow_existing=False):
     if not os.path.exists(ledger):
         with open(ledger, 'a', encoding='utf-8'):
             pass
+        if sync_ledger:
+            sync_directory(state_dir)
     return path, q
 
 
@@ -365,17 +367,19 @@ def append_event_unlocked(state_dir, event, fields, _internal=False):
 
     ledger_path = os.path.join(state_dir, 'MERGE_LEDGER.jsonl')
     prefix = ''
-    if os.path.exists(ledger_path) and os.path.getsize(ledger_path) > 0:
+    ledger_exists = os.path.exists(ledger_path)
+    if ledger_exists and os.path.getsize(ledger_path) > 0:
         with open(ledger_path, 'rb') as f:
             f.seek(-1, os.SEEK_END)
             if f.read(1) != b'\n':
                 prefix = '\n'
     with open(ledger_path, 'a', encoding='utf-8', newline='\n') as f:
         f.write(prefix + json.dumps(rec, ensure_ascii=False) + '\n')
-        if freed:
-            # Keep the lease available for retry until the receipt is durable.
-            f.flush()
-            os.fsync(f.fileno())
+        f.flush()
+        os.fsync(f.fileno())
+    if not ledger_exists:
+        sync_directory(state_dir)
     if freed:
+        # Keep the lease available for retry until the receipt is durable.
         write_json(q_path, q)
     return rec, freed

@@ -92,8 +92,12 @@ def read_json(path, limit=MAX_BYTES):
         fail(f'cannot read {path}: {e}')
     if limit is not None and len(raw) > limit:
         fail(f'{path} is larger than 64 KB')
+    return raw, decode_json(raw, path)
+
+
+def decode_json(raw, path):
     try:
-        return raw, json.loads(raw.decode('utf-8-sig'), object_pairs_hook=_unique_keys)
+        return json.loads(raw.decode('utf-8-sig'), object_pairs_hook=_unique_keys)
     except ValueError as e:
         fail(f'{path} is not UTF-8 JSON: {e}')
 
@@ -142,6 +146,23 @@ def contract_path(sdir, change):
     return os.path.join(sdir, 'contracts', f'{change}.json')
 
 
+def revision_path(sdir, digest):
+    if isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest):
+        return os.path.join(sdir, 'contract_revisions', f'{digest}.json')
+    return None
+
+
+def matching_bytes(path, digest):
+    if path is None:
+        return None
+    try:
+        with open(path, 'rb') as f:
+            raw = f.read()
+    except OSError:
+        return None
+    return raw if sha256_bytes(raw) == digest else None
+
+
 def stored(sdir, kind, task):
     """One directory per kind of stored file, named by task id, so no two tasks share a path."""
     return os.path.join(sdir, kind, f'{task}.json')
@@ -149,8 +170,24 @@ def stored(sdir, kind, task):
 
 def load_contract(sdir, change, s):
     path = contract_path(sdir, change)
-    raw, c = read_json(path, None)
-    if sha256_bytes(raw) != (s['plan'] or {}).get('contract_sha256'):
+    digest = (s['plan'] or {}).get('contract_sha256')
+
+    def refuse_for_reconcile():
+        if matching_bytes(revision_path(sdir, digest), digest) is not None:
+            fail(f'refused: {path} is missing or differs from the contract recorded by plan. To restore it, run check.py --reconcile.')
+
+    try:
+        with open(path, 'rb') as f:
+            raw = f.read()
+    except OSError as e:
+        if isinstance(e, FileNotFoundError):
+            refuse_for_reconcile()
+        fail(f'cannot read {path}: {e}')
+    matches = sha256_bytes(raw) == digest
+    if not matches:
+        refuse_for_reconcile()
+    c = decode_json(raw, path)
+    if not matches:
         fail(f'refused: {path} differs from the contract recorded by plan; plan it again')
     return path, check_contract(c, path)
 
@@ -192,6 +229,12 @@ def expect(rows, change, states):
     if s['state'] not in states:
         fail(f"refused: {change} is {s['state'] or 'UNPLANNED'}; allowed: {ALLOWED[s['state']]}")
     return s
+
+
+def recorded_changes(rows):
+    # derive always accepts the first plan for a change, even if it ignores a later plan in a terminal state.
+    return {r['ticket'] for r in rows if r.get('event') == 'DECISION' and r.get('flow') == 'plan'
+            and isinstance(r.get('ticket'), str) and ID_RE.match(r['ticket'])}
 
 
 def new_task(rows, task):
@@ -238,12 +281,21 @@ def cmd_plan(a, primary, sdir):
             fail(f"refused: {change} is {state}; a contract change after start needs the owner's decision: cp.py \"{sdir}\" event "
                  f"USER_DECISION decision=APPROVE action=contract-change contract_sha256={digest} what=\"<the owner's words>\"")
         cdir = os.path.dirname(path)
-        if any(n.lower() == f'{change}.json'.lower() and n != f'{change}.json' for n in (os.listdir(cdir) if os.path.isdir(cdir) else [])):
+        files = os.listdir(cdir) if os.path.isdir(cdir) else []
+        if (any(n.lower() == f'{change}.json'.lower() and n != f'{change}.json' for n in files)
+                or any(n.lower() == change.lower() and n != change for n in recorded_changes(rows))):
             fail(f'refused: a planned change id differs from {change} only in case')
         load_queue_unlocked(sdir)
-        write_bytes(path, raw)
+        prior_digest = (s['plan'] or {}).get('contract_sha256')
+        prior_revision = revision_path(sdir, prior_digest)
+        if prior_revision is not None and not os.path.exists(prior_revision):
+            prior_raw = matching_bytes(path, prior_digest)
+            if prior_raw is not None:
+                write_bytes(prior_revision, prior_raw)
+        write_bytes(revision_path(sdir, digest), raw)
         append_event_unlocked(sdir, 'DECISION', [('ticket', change), ('what', f'flow plan {change}'), ('flow', 'plan'),
                                                  ('contract_sha256', digest)])
+        write_bytes(path, raw)
     print(f"[plan] {change} {state or 'PLANNED'} contract={path} sha256={digest}")
     return 0
 
@@ -710,9 +762,10 @@ def cmd_stop(a, primary, sdir):
     return 0
 
 
-def planned(sdir):
+def planned(sdir, rows):
     cdir = os.path.join(sdir, 'contracts')
-    return sorted(n[:-5] for n in (os.listdir(cdir) if os.path.isdir(cdir) else []) if n.endswith('.json') and ID_RE.match(n[:-5]))
+    files = {n[:-5] for n in (os.listdir(cdir) if os.path.isdir(cdir) else []) if n.endswith('.json') and ID_RE.match(n[:-5])}
+    return sorted(files | recorded_changes(rows))
 
 
 def direction(sdir, rows):
@@ -728,7 +781,8 @@ def direction(sdir, rows):
 
 
 def cmd_next(a, primary, sdir):
-    rows, names = iter_ledger_unlocked(sdir), planned(sdir)
+    rows = iter_ledger_unlocked(sdir)
+    names = planned(sdir, rows)
     if a.change:
         if a.change not in names:
             fail(f'no contract for {a.change}')
@@ -870,7 +924,8 @@ def when(ts):
 
 
 def cmd_report(a, primary, sdir):
-    rows, names, ready, first, runs = iter_ledger_unlocked(sdir), planned(sdir), [], 0, 0
+    rows = iter_ledger_unlocked(sdir)
+    names, ready, first, runs = planned(sdir, rows), [], 0, 0
     for n in names:
         s = derive(rows, n)
         t0 = (s['first'] or {}).get('ts')

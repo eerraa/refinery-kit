@@ -83,24 +83,44 @@ def file_lock(lock_path, timeout=30.0):
         f.close()
 
 
+def sync_directory(path):
+    """Best-effort persistence of directory entries on POSIX."""
+    if os.name != 'posix':
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
 def write_bytes(path, raw):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    directory = os.path.dirname(os.path.abspath(path))
+    parents = []
+    if os.name == 'posix':
+        missing = directory
+        while not os.path.isdir(missing):
+            missing = os.path.dirname(missing)
+            parents.append(missing)
+    os.makedirs(directory, exist_ok=True)
     tmp = f'{path}.{os.getpid()}.tmp'
-    with open(tmp, 'wb') as f:
-        f.write(raw)
-    os.replace(tmp, path)
-
-
-def write_json(path, data):
-    """Atomically write JSON with fsync: a temporary file, then os.replace."""
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    tmp = f'{path}.{os.getpid()}.tmp'
-    raw = (json.dumps(data, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
     with open(tmp, 'wb') as f:
         f.write(raw)
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
+    sync_directory(directory)
+    for parent in parents:
+        sync_directory(parent)
+
+
+def write_json(path, data):
+    """Atomically write JSON with the same durability as write_bytes."""
+    raw = (json.dumps(data, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
+    write_bytes(path, raw)
 
 
 def is_reparse_or_link(path):

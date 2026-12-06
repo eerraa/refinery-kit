@@ -6,13 +6,15 @@
   check.py [--repo PATH] [--primary PATH] --reconcile
 """
 import argparse
+import io
 import json
 import os
 import re
 import sys
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext, redirect_stderr
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _fs import write_bytes  # noqa: E402
 from _gate import cleanup_leftover_gate_worktrees, find_gate_receipt, gate_lock, gate_worktree_entries  # noqa: E402
 from _git import (  # noqa: E402
     MIN_GIT_VERSION,
@@ -24,7 +26,7 @@ from _git import (  # noqa: E402
 )
 from _proc import shell_operator_error  # noqa: E402
 from _promote import reconcile_journal_unlocked  # noqa: E402
-from _state import load_queue_unlocked, locked, reconcile_torn_ledger_unlocked, torn_ledger_error  # noqa: E402
+from _state import iter_ledger_unlocked, load_queue_unlocked, locked, reconcile_torn_ledger_unlocked, torn_ledger_error  # noqa: E402
 from _trust import (  # noqa: E402
     JOURNAL_FILENAME,
     check_regex_value,
@@ -38,6 +40,7 @@ from _trust import (  # noqa: E402
     state_dir_of,
     validate_protected_branches,
 )
+from flow import contract_path, derive, matching_bytes, recorded_changes, revision_path  # noqa: E402
 
 PLACEHOLDER_RE = re.compile(r'\b(TODO|TBD|FIXME)\b|<fill-in>', re.I)
 HOME_PATH_RE = re.compile(r'(?:(?i:\b[A-Za-z]:[\\/]Users[\\/][^\\/\s]+)|/Users/(?!\*)[^/\s]+|/home/(?!\*)[^/\s]+)')
@@ -67,6 +70,62 @@ def _is_inside(parent, child):
         return os.path.commonpath([os.path.realpath(parent), os.path.realpath(child)]) == os.path.realpath(parent)
     except ValueError:
         return False
+
+
+def read_ledger_for_diagnostics(sdir):
+    # A partial ledger cannot establish a missing DISPATCH or the latest plan.
+    with redirect_stderr(io.StringIO()):
+        try:
+            return iter_ledger_unlocked(sdir)
+        except (SystemExit, OSError, UnicodeDecodeError):
+            return None
+
+
+def contract_records(sdir, rows):
+    for change in sorted(recorded_changes(rows)):
+        digest = derive(rows, change)['plan'].get('contract_sha256')
+        yield change, contract_path(sdir, change), revision_path(sdir, digest), digest
+
+
+def check_runtime_records(sdir, rows, q, errors, warnings):
+    if q is not None:
+        tasks = [r.get('task_id') for r in rows if r.get('event') == 'DISPATCH']
+        for slot, lease in q['slots'].items():
+            if not isinstance(lease, dict) or lease.get('status') != 'IN_PROGRESS' or lease.get('dispatch_state') != 'DISPATCHED':
+                continue
+            task = lease.get('task_id')
+            if task and task not in tasks:
+                errors.append(f'slot {slot!r} is bound to task {task!r} with no DISPATCH row. After flow.py start or fix, '
+                              f'run slots.py release {slot} --reason TEXT and retry that verb. After cp.py event DISPATCH, '
+                              'retry the same event.')
+
+    for change, path, revision, digest in contract_records(sdir, rows):
+        if matching_bytes(path, digest) is not None:
+            continue
+        message = f'contract for {change} is missing or differs from the plan recorded in the ledger'
+        if matching_bytes(revision, digest) is not None:
+            errors.append(f'{message}. To restore it, run check.py --reconcile.')
+        else:
+            warnings.append(f'{message}. No matching revision is available.')
+
+
+def reconcile_contracts(sdir):
+    rows = read_ledger_for_diagnostics(sdir)
+    if rows is None:
+        return
+    for change, path, revision, digest in contract_records(sdir, rows):
+        raw = matching_bytes(path, digest)
+        if raw is not None:
+            if not os.path.exists(revision):
+                write_bytes(revision, raw)
+            continue
+        raw = matching_bytes(revision, digest)
+        if raw is not None:
+            write_bytes(path, raw)
+            print(f'[reconcile] restored contract {path} from {revision}')
+        else:
+            print(f'[reconcile] contract for {change} is missing or differs from the recorded plan and has no matching revision',
+                  file=sys.stderr)
 
 
 def run_checks(repo, explicit_primary, bootstrap=False):
@@ -157,13 +216,28 @@ def run_checks(repo, explicit_primary, bootstrap=False):
                 errors.append(f'{label} missing: {rel_val}')
 
     if not bootstrap:
-        if not os.path.isfile(os.path.join(sdir, 'QUEUE.json')):
-            errors.append(f'missing runtime {os.path.join(sdir, "QUEUE.json")}; run slots.py init')
-        else:
-            try:
-                load_queue_unlocked(sdir)
-            except SystemExit:
-                errors.append('QUEUE.json failed enforced Refinery v1 schema validation')
+        queue_path = os.path.join(sdir, 'QUEUE.json')
+        has_runtime = os.path.isfile(queue_path) or os.path.isfile(os.path.join(sdir, 'MERGE_LEDGER.jsonl'))
+        state_errors = []
+        with locked(sdir) if has_runtime else nullcontext():
+            q = None
+            if not has_runtime or not os.path.isfile(queue_path):
+                errors.append(f'missing runtime {queue_path}; run slots.py init')
+            else:
+                try:
+                    _, q = load_queue_unlocked(sdir)
+                except SystemExit:
+                    errors.append('QUEUE.json failed enforced Refinery v1 schema validation')
+            if has_runtime:
+                try:
+                    torn = torn_ledger_error(sdir)
+                    if torn:
+                        state_errors.append(torn)
+                except OSError as e:
+                    state_errors.append(f'cannot check ledger for a torn last line: {e}')
+                rows = read_ledger_for_diagnostics(sdir)
+                if rows is not None:
+                    check_runtime_records(sdir, rows, q, state_errors, warnings)
 
         if gov_ref == 'private-primary' and not errors:
             try:
@@ -174,12 +248,7 @@ def run_checks(repo, explicit_primary, bootstrap=False):
         if os.path.exists(os.path.join(sdir, JOURNAL_FILENAME)):
             errors.append('unresolved .promote.journal.json present; run check.py --reconcile')
 
-        try:
-            torn = torn_ledger_error(sdir)
-            if torn:
-                errors.append(torn)
-        except OSError as e:
-            errors.append(f'cannot check ledger for a torn last line: {e}')
+        errors.extend(state_errors)
 
         try:
             gate_entries = gate_worktree_entries(wt_root)
@@ -243,6 +312,7 @@ def reconcile(primary):
             if repaired is not None:
                 ledger, archive = repaired
                 print(f'[reconcile] saved torn last line from {ledger} to {archive}')
+            reconcile_contracts(sdir)
 
             # Before initialization there is no trusted gate root to clean.
             local_cfg = os.path.join(primary, '.refinery', 'config.json')

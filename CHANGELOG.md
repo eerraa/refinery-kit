@@ -4,6 +4,7 @@ All notable changes to `refinery-kit` are documented in this file.
 
 ## [Unreleased]
 
+- **State durability and contract recovery**. Ledger appends and atomic state file writes fsync their data, with best-effort directory syncs on POSIX. `flow.py plan` stores a revision before recording its digest, so `check.py --reconcile` can restore the recorded contract after an interruption. `check.py --strict` also identifies bound writer leases without a recorded `DISPATCH`.
 - **Gate test evidence**. Configure `checks.gate_count_regex` to verify test counts from any runner. Gate receipts record `test_count` in place of `unittest_zero_tests`. Review briefs show counts for the base and reviewed trees alongside removed test files, changed test and build definitions, and new skip or disable markers. Python `def test` name parsing was removed from review briefs. Configure `checks.skip_regex` to match project-specific markers. Blank count and skip patterns are treated as null, and preflight rejects invalid skip patterns.
 - **C project setup and long gates**. Discovery suggests Make, CMake, and meson build steps and detects submodules. Setup and preflight reject standalone shell operators in check commands. Post-prepare hooks use the configured gate timeout, promotion and reconciliation wait up to three hours for the gate lock, and land and stop wait up to three hours for the land lock. Gate logs preserve the full command output and are linked from gate failures.
 

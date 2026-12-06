@@ -157,7 +157,7 @@ def cmd_init(args):
     slot_names = configured_slots(cfg)
 
     with locked(sdir):
-        init_queue_unlocked(sdir, allow_existing=True)
+        init_queue_unlocked(sdir, allow_existing=True, sync_ledger=True)
         q_path, q = load_queue_unlocked(sdir)
         existing_wt = {os.path.realpath(e['path']): e for e in list_worktrees(primary) if not e.get('bare')}
         created, pinned_existing = [], []
