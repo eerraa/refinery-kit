@@ -4,6 +4,8 @@ All notable changes to `refinery-kit` are documented in this file.
 
 ## [Unreleased]
 
+- **Contract requirements and writer briefs**. Contracts can tie numbered task requirements to criteria, and review briefs list them before numbered invariants. Writer briefs name applicable slot rule files, ask writers to compare base behaviour and give the answer form used by the worker envelope. Setup and preflight require a fast command only when the isolated gate is disabled at submit.
+
 - **Resume and handover**. `flow.py next` shows the awaited task's recorded host handle. Use `next --direction` for the charter, rulings, slots, submitted commits, stop reasons and stored verdict paths. `flow.py report` includes stop reasons and Lead rulings and labels its whole-ledger totals. All hosts follow the same resume rule for recovering answers and deciding when to dispatch again.
 
 - **State durability and contract recovery**. Ledger appends and atomic state file writes fsync their data, with best-effort directory syncs on POSIX. `flow.py plan` stores a revision before recording its digest, so `check.py --reconcile` can restore the recorded contract after an interruption. `check.py --strict` also identifies bound writer leases without a recorded `DISPATCH`.

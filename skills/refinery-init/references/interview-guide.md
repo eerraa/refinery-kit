@@ -10,7 +10,7 @@ Keep the interview to **one concise message** covering only unresolved decisions
 | 2 | **Worktree placement** | No `has_primary_node_modules` AND zero unproven `scanner_collisions` AND `team` mode | `../<repo>-refinery-worktrees` when `<primary>/node_modules` exists or a scanner collision cannot be excluded; otherwise `.refinery/worktrees` |
 | 3 | **Integration branch** | User specified branch or `--update` keeps current topology | `<default_branch>` for simple repos; dedicated `dev`/`integration` branch for multi-stage milestone repos |
 | 4 | **Worker slots** | User specified count or `--update` keeps current slots | `["w1", "w2"]` |
-| 5 | **Fast check & gate** | User confirmed commands and test evidence | Use discovered commands and confirm how the gate counts tests. See the checks guidance below. |
+| 5 | **Fast check & gate** | User confirmed commands and test evidence | Use a discovered gate command and confirm how it counts tests. The fast command is optional while the gate runs at submit. |
 | 6 | **Exclusive lock** | Small pure-software repo with fast isolated tests (confirm `null` alongside Q5) | `null` (or `"heavy"` for single-GPU, heavy native compiler, or hardware bench) |
 | 7 | **Post-prepare hook** | No setup script or env template discovered | `null` (only configure if fresh worktrees need deterministic bootstrap; ignore linked symlinks/junctions in `.gitignore` without a trailing `/`) |
 
@@ -18,7 +18,7 @@ Keep the interview to **one concise message** covering only unresolved decisions
 
 The kit scripts require Python 3.10 or later on the host for projects of any language. Discovery reads Makefiles, `CMakeLists.txt`, and `meson.build` at the root and one level down. Use `build_steps` for the ordered commands from the repository root, and include the discovered `gate_definition_globs` in the review evidence. A true `submodules` field flags a root `.gitmodules` file. Fresh gate worktrees have no initialized submodules, so initialize any the build needs in the `post_prepare` hook or the gate script.
 
-Confirm the fast command and the gate command or script. Set `gate_timeout_seconds` to about twice the measured time for a cold build and test. Commands run without a shell, and setup rejects standalone operators (`&&`, `||`, `|`, `;`, `&`, `>`, `>>`, `<`), even when quoted. For several steps, set `checks.gate_script` to a `.py` wrapper under `.refinery/hooks/` that runs them in order and propagates failures. This also works on Windows without `sh`.
+Confirm the gate command or script. Supply a fast command when `checks.gate_at_submit` is false, or optionally when the gate runs at submit. Omit `fast_cmd` on update to inherit it, or use null or blank text to clear it when the gate runs at submit. Set `gate_timeout_seconds` to about twice the measured time for a cold build and test. Commands run without a shell, and setup rejects standalone operators (`&&`, `||`, `|`, `;`, `&`, `>`, `>>`, `<`), even when quoted. For several steps, set `checks.gate_script` to a `.py` wrapper under `.refinery/hooks/` that runs them in order and propagates failures. This also works on Windows without `sh`.
 
 Optional `gate_success_regex` matches a known success line, for example `^(?:OK|PASS)$` when the runner prints one of those lines. Select a `gate_count_regex` by checking one cold run with tests registered (must pass with a positive count) and one run with no tests registered (must fail). Use one capture group for a numeric summary or zero groups to count matching lines.
 

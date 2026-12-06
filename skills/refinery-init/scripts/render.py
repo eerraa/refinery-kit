@@ -100,14 +100,17 @@ def _normalize_answers(answers, primary, existing_cfg=None):
             fail(f'duplicate/case-colliding slot name {s!r}')
         seen_low[s.lower()] = s
 
-    fast_value = answers.get('fast_cmd', ex_chk.get('fast_cmd') or '')
+    fast_value = answers.get('fast_cmd', ex_chk.get('fast_cmd') or None)
     gate_value = answers.get('gate_cmd', ex_chk.get('gate_cmd') or '')
-    fast_cmd, gate_cmd = str(fast_value).strip(), str(gate_value).strip()
+    fast_cmd = str(fast_value).strip() or None if fast_value is not None else None
+    gate_cmd = str(gate_value).strip()
     gate_script = _norm_hook(answers.get('gate_script') if 'gate_script' in answers else ex_chk.get('gate_script'), 'gate_script')
     _validate_command('gate_cmd', gate_value)
     _validate_command('fast_cmd', fast_value)
-    if not fast_cmd or (not gate_cmd and not gate_script):
-        fail('answers must provide non-empty fast_cmd and gate_cmd (or gate_script)')
+    if not gate_cmd and not gate_script:
+        fail('answers must provide non-empty gate_cmd (or gate_script)')
+    if not fast_cmd and ex_chk.get('gate_at_submit') is False:
+        fail('answers must provide non-empty fast_cmd when checks.gate_at_submit is false')
 
     pb = answers.get('protected_branches') if 'protected_branches' in answers else ex.get('protected_branches')
     if pb is None:
@@ -181,6 +184,7 @@ def _render_files(cfg, primary):
     is_sib = cfg['worktrees_dir'].startswith('..') or os.path.isabs(cfg['worktrees_dir'])
     wt_note = 'sibling outside repo — configure harness extra-dir permissions' if is_sib else 'nested inside repo — git-ignored'
     gate_disp = cfg['gate_script'] or cfg['gate_cmd']
+    fast_cmd = cfg['fast_cmd']
 
     subs = {
         'repo_name': cfg['repo_name'], 'mode': cfg['mode'],
@@ -188,7 +192,8 @@ def _render_files(cfg, primary):
         'worktrees_dir': cfg['worktrees_dir'], 'worktree_placement_note': wt_note,
         'worker_slots_csv': csv_list(cfg['worker_slots']),
         'post_prepare_label': cfg['post_prepare'] or 'none',
-        'fast_cmd': cfg['fast_cmd'], 'gate_cmd': gate_disp,
+        'fast_cmd_label': fast_cmd or 'none', 'gate_cmd': gate_disp,
+        'fast_check_step': f' Run the targeted check as often as needed: `{fast_cmd}`.' if fast_cmd else '',
         'gate_timeout_seconds': str(cfg['gate_timeout_seconds']),
         'gate_success_regex_label': cfg['gate_success_regex'] or 'exit-code-0',
         'heavy_lock_label': cfg['heavy_lock'] or 'none',
@@ -202,7 +207,7 @@ def _render_files(cfg, primary):
         'protected_branches_json': json.dumps(cfg['protected_branches']),
         'worktrees_dir_json': json.dumps(cfg['worktrees_dir']),
         'worker_slots_json': json.dumps(cfg['worker_slots']),
-        'fast_cmd_json': json.dumps(cfg['fast_cmd']),
+        'fast_cmd_json': json.dumps(fast_cmd),
         'gate_cmd_json': json.dumps(cfg['gate_cmd'] or None),
         'gate_script_json': json.dumps(cfg['gate_script']),
         'gate_success_regex_json': json.dumps(cfg['gate_success_regex']),

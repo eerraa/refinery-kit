@@ -166,8 +166,13 @@ def run_checks(repo, explicit_primary, bootstrap=False):
         compile_check_regex(checks_cfg, 'gate_count_regex')
     except ValueError as e:
         errors.append(str(e))
-    if not checks_cfg.get('fast_cmd') or (not checks_cfg.get('gate_cmd') and not checks_cfg.get('gate_script')):
-        errors.append('config.json requires checks.fast_cmd and checks.gate_cmd (or checks.gate_script)')
+    missing_checks = []
+    if not checks_cfg.get('gate_cmd') and not checks_cfg.get('gate_script'):
+        missing_checks.append('checks.gate_cmd (or checks.gate_script)')
+    if checks_cfg.get('gate_at_submit') is False and not checks_cfg.get('fast_cmd'):
+        missing_checks.append('checks.fast_cmd when checks.gate_at_submit is false')
+    if missing_checks:
+        errors.append(f"config.json requires {' and '.join(missing_checks)}")
     try:
         slot_names = configured_slots(cfg)
     except SystemExit:

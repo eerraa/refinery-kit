@@ -497,7 +497,7 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
         self.assertGreater(idx, 0)
         self.assertEqual(argv[idx - 1], '-c')
 
-    def test_worker_envelope_four_line_answer_update_and_render_locking(self):
+    def test_worker_envelope_uses_writer_answer_and_preserves_customizations(self):
         import ast
         import contextlib
         import hashlib
@@ -533,22 +533,22 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
         with open(env_path, encoding='utf-8') as f:
             env_txt = f.read()
         env_lines = env_txt.splitlines()
-        # The answer section is a heading and one line, as the 7-field receipt took, so the rendered
-        # envelope keeps the base's 15 lines and the 40-line cap accepts and refuses the same answers.
+        # The answer section still takes two lines and the rendered envelope keeps the base's 15 lines.
         self.assertEqual(len(env_lines), 15)
         self.assertLessEqual(len(env_lines), 40)
         self.assertEqual(env_lines[-2], '## Required Answer')
-        answer_line = env_lines[-1]
-        self.assertTrue(answer_line.startswith('Return exactly four lines: '), answer_line)
-        for line in (
-            '`status: READY or BLOCKED`',
-            '`commit: the full 40-hex SHA of the slot HEAD`',
-            '`tests: one line naming the command you ran and its result`',
-            '`concerns: none, or one line each`',
+        self.assertEqual(env_lines[-1], 'Answer in the form the writer brief gives.')
+        for phrase in (
+            "the contract's `scope`",
+            'If the preflight fails, answer BLOCKED.',
+            'Run the targeted check as often as needed: `python -m unittest`.',
+            'when progress needs input, permission or a scope change you do not have',
+            'when no new observation or different hypothesis is left to test',
         ):
-            self.assertIn(line, answer_line)
+            self.assertIn(phrase, env_txt)
         self.assertEqual(env_txt.count('## '), 3)
-        for retired in ('Required Receipt', 'worker_sha', 'changed_files', 'checks_passed', 'open_risks', 'FAILED'):
+        for retired in ('Required Receipt', 'worker_sha', 'changed_files', 'checks_passed', 'open_risks', 'FAILED',
+                        'owned_paths', 'once', 'Stop on repeat', 'Two failures', 'status:', 'commit:', 'tests:', 'concerns:'):
             self.assertNotIn(retired, env_txt)
 
         # Simulate a 2.0.x / 3.0.0 repo with old 7-field worker-envelope.md:
@@ -632,6 +632,83 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
         self.assertIn('mktemp "$d/', codex_doc)
         self.assertIn('XXXXXX', codex_doc)
         self.assertIn('rm ', codex_doc)
+
+    def test_fast_command_is_optional_when_submit_runs_the_gate(self):
+        import contextlib
+        import importlib.util
+        import io
+
+        spec = importlib.util.spec_from_file_location('_init_render_fast_cmd', RENDER_PY)
+        render = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(render)
+        repo = os.path.join(self.tmp, 'optional-fast')
+        init_repo(repo)
+        exclude = os.path.join(repo, '.git', 'info', 'exclude')
+        answers = {'gate_cmd': 'python -m unittest', 'fast_cmd': 'python -m unittest -q'}
+        _, ops, _, manifest, _ = render._build_plan(repo, exclude, answers, False, [])
+        render._apply(repo, ops, manifest)
+        cfg_path = os.path.join(repo, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+
+        def plan_update(fast_answer, expected):
+            _, ops, preserved, _, _ = render._build_plan(repo, exclude, fast_answer, True, [])
+            self.assertEqual(preserved, [])
+            files = {op['label']: op['new'] for op in ops}
+            for name in ('config.json', 'profile.md', 'worker-envelope.md'):
+                path = os.path.join(repo, '.refinery', name)
+                with open(path, encoding='utf-8') as f:
+                    files.setdefault(f'.refinery/{name}', f.read())
+            self.assertEqual(json.loads(files['.refinery/config.json'])['checks']['fast_cmd'], expected)
+            self.assertIn(f"**Worker fast check**: `{expected or 'none'}`", files['.refinery/profile.md'])
+            env = files['.refinery/worker-envelope.md'].splitlines()
+            self.assertEqual(len(env), 15)
+            step = next(line for line in env if 'Fail-first check' in line)
+            if expected:
+                self.assertIn(f'`{expected}`', step)
+            else:
+                self.assertTrue(step.endswith('verify failure before fix, pass after).'), step)
+            return files
+
+        plan_update({}, answers['fast_cmd'])
+        for fast_answer in (None, '', ' \t'):
+            with self.subTest(fast_answer=fast_answer):
+                plan_update({'fast_cmd': fast_answer}, None)
+        fresh = render._normalize_answers({'gate_cmd': answers['gate_cmd']}, repo)
+        self.assertIsNone(json.loads(render._render_files(fresh, repo)['config.json'])['checks']['fast_cmd'])
+
+        def write_checks(**checks):
+            with open(cfg_path, 'w', encoding='utf-8') as f:
+                json.dump(dict(cfg, checks=dict(gate_cmd=answers['gate_cmd'], **checks)), f)
+
+        write_checks()
+        plan_update({}, None)
+        write_checks(fast_cmd=None)
+        plan_update({}, None)
+        for checks, diagnostic in (
+            ({}, None),
+            ({'gate_at_submit': True, 'fast_cmd': None}, None),
+            ({'gate_at_submit': False, 'fast_cmd': None}, 'requires checks.fast_cmd'),
+            ({'gate_at_submit': False, 'fast_cmd': answers['fast_cmd']}, None),
+            ({'fast_cmd': 'echo one && echo two'}, 'checks.fast_cmd contains a shell operator'),
+        ):
+            with self.subTest(checks=checks):
+                write_checks(**checks)
+                result = run_py(CHECK_PY, '--repo', repo, '--bootstrap')
+                self.assertEqual(result.returncode, 2 if diagnostic else 0, result.stdout + result.stderr)
+                if diagnostic:
+                    self.assertIn(diagnostic, result.stdout + result.stderr)
+
+        write_checks(gate_at_submit=False, fast_cmd=None)
+        for fast_answer in ({}, {'fast_cmd': None}, {'fast_cmd': ''}, {'fast_cmd': ' \t'}):
+            with self.subTest(fast_answer=fast_answer):
+                error = io.StringIO()
+                with contextlib.redirect_stderr(error), self.assertRaises(SystemExit):
+                    render._build_plan(repo, exclude, fast_answer, True, [])
+                self.assertIn('fast_cmd when checks.gate_at_submit is false', error.getvalue())
+        write_checks(gate_at_submit=False, fast_cmd=answers['fast_cmd'])
+        self.assertIs(json.loads(plan_update({}, answers['fast_cmd'])['.refinery/config.json'])['checks']['gate_at_submit'],
+                      False)
 
     def test_nested_node_non_shell_commands_refinery_subdir_gitignore_and_private_home_path(self):
         repo = os.path.join(self.tmp, 'mono-node')

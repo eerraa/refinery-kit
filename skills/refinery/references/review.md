@@ -26,6 +26,6 @@ A finding blocks only on default git/tool config with Lead input and trusted con
 Merge commits matching `git merge-tree --write-tree` need no review. On `flow.py land` conflict, `flow.py stop` and re-plan ([escalation.md](escalation.md)).
 
 ## 6. Contracts and records
-- **Mode B (default)**: Lead writes `change`, `goal` (fixing decisions), `scope`, `invariants` (noting where the base already breaks one) and `criteria`, including a `review` criterion that criteria and tests cover the goal and invariants. Before first `submit`, the writer may add criteria/tests (keeping start's fields/criteria unchanged) and returns the contract; Lead runs `flow.py plan` before `submit` (`BUILDING`, without owner decision), fixed at first `submit`.
+- **Mode B (default)**. Lead writes the [contract](flow.md#contract), noting where the base already breaks an invariant. Include a `review` criterion that criteria and tests cover the goal and invariants. Before first `submit`, the writer may add criteria and tests under those rules. Lead runs `flow.py plan` during `BUILDING` without owner decision.
 - **Mode A (exception)**: Lead writes every criterion only when parallel changes must fit one interface, format or state, stating each item's command boundary (e.g., commands the new state refuses).
 - **Records**: `flow.py rule "mode=A: <reason>" --change <C>`; `flow.py rule "repairs <change>: <item clause>" --change <C>`. Lead/writer decision lines are choices without the owner: name them as risks at close, never as owner time.
