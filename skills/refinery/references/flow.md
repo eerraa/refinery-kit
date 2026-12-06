@@ -22,10 +22,13 @@ UTF-8 JSON, at most 64 KB, with exactly: `change` (the ledger `ticket`; letters,
 
 ## Test changes in review briefs
 
-Every review brief lists test changes from the change's original base to the reviewed commit, immediately after `Read the change with:`. The reviewer weighs the lists when answering the criteria.
+Immediately after `Read the change with:`, both review rounds show the test counts for the reviewed tree and the original base tree. Each count comes from a passing receipt for the tree under the current trusted config and gate command. A missing receipt or missing count (including an older receipt with a summary flag) displays as `unknown`.
 
-- **Removed tests** include deleted test files and removed Python `def test` or `async def test` lines whose name is absent from the added lines in the same file. A rename counts as a deletion and an addition.
-- **New skip markers** include added lines in test files that contain `skip`, `xfail` or `expectedfailure` in any case.
+The lists compare the original base with the reviewed commit. Each shows `none` when empty or up to 50 entries followed by `and N more`. The brief flags lists that may be incomplete after a Git failure. The reviewer weighs this evidence when answering the criteria. The evidence alone cannot change the verdict.
+
+- **Removed test files** are deleted paths in a `test/` or `tests/` directory, with a basename starting with `test`, or with a stem ending in `_test`, `.test` or `.spec`. A rename counts as a deletion and an addition.
+- **Changed test and build definitions** are added, modified or deleted paths matching `gate_definition_globs`, using the same pattern rules as contract scope.
+- **New skip or disable markers** are added lines in test files or changed test and build definitions matching `checks.skip_regex`. The default matches `skip`, `xfail`, `expectedfailure`, `#if 0`, the `DISABLED_` prefix, and the CTest properties `DISABLED` and `WILL_FAIL`, case-insensitively.
 
 A test file is a path in a `test` or `tests` directory or a filename starting with `test` or ending in `_test.<ext>`, `.test.<ext>` or `.spec.<ext>`. Each list shows `none` when empty or up to 50 entries followed by `and N more` for any remaining entries.
 
@@ -39,9 +42,11 @@ All changes READY. Gate receipts under `<state>/gates/` are keyed by the candida
 
 ## Isolated gate results
 
-`slots.py gate` and the isolated gates run by `flow.py submit` and `flow.py land` check the last `Ran N test(s) in ...` line in the same combined output as `gate_success_regex`. A zero count adds `no tests ran` to the gate's failure reasons even when the command exits successfully and the regex matches. Other summaries and output without a summary follow the usual gate checks.
+`slots.py gate` and the isolated gates run by `flow.py submit` and `flow.py land` apply `checks.gate_count_regex` to the same combined output as `gate_success_regex`, with multiline matching. With one capture group the last match must capture a non-negative integer. With no groups the number of matches is the count. Missing captures, invalid patterns, and zero counts fail the gate. Zero adds `no tests ran` to the failure reasons even when the command exits successfully and the success regex matches.
 
-New gate receipts record `unittest_zero_tests` as `true` for a zero count, `false` for a positive count or `null` when there is no summary or the receipt is provisional. A receipt with `true` cannot be reused. Older receipts without the field still use the usual receipt checks.
+With the key absent or null, the last `Ran N test(s) in ...` line provides the count. A zero count still fails. Without a summary the count is unknown and the other gate checks decide. Runtime preflight warns when an integration-head receipt under the current config and command shows no count and `checks.gate_count_regex` is unset.
+
+New receipts record `test_count` as an integer or `null` (unknown or provisional). Receipts for count failures and legacy receipts with `unittest_zero_tests: true` cannot be reused. The command digest includes a configured count regex. Leaving it unset or null preserves the prior command digest.
 
 ## States
 

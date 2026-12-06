@@ -30,7 +30,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import slots  # noqa: E402
 from _fs import fail, file_lock, sha256_bytes, write_json  # noqa: E402
-from _gate import check_gate_receipt, execute_gate  # noqa: E402
+from _gate import check_gate_receipt, execute_gate, find_gate_receipt  # noqa: E402
 from _git import (  # noqa: E402
     git_diff_changed_lines,
     git_diff_names_no_renames,
@@ -48,11 +48,13 @@ from _state import (  # noqa: E402
     locked,
 )
 from _trust import (  # noqa: E402
+    compile_check_regex,
     compute_gate_cmd_sha,
     configured_slots,
     gate_at_submit_enabled,
     load_trusted_governance,
     load_trusted_hooks,
+    read_gate_cmd_sha,
     resolve_worktrees_dir,
     state_dir_of,
 )
@@ -477,8 +479,7 @@ def cmd_submit(a, primary, sdir):
     return 0
 
 
-TEST_DEF = re.compile(r'^\s*(?:async[ \t]+)?def[ \t]+(test[^\s(\[]*)')
-SKIP_MARKER = re.compile(r'skip|xfail|expectedfailure', re.I)
+DEFAULT_SKIP_REGEX = re.compile(r'skip|xfail|expectedfailure|^\s*#\s*if\s+0\b|\bDISABLED_|\b(?:DISABLED|WILL_FAIL)\b', re.I)
 
 
 def is_test_file(path):
@@ -488,32 +489,38 @@ def is_test_file(path):
             or bool(ext and stem.endswith(('_test', '.test', '.spec'))))
 
 
-def review_test_change_lines(primary, base, sha):
-    removed_tests, skip_markers = [], []
+def review_test_change_lines(primary, base, sha, cfg):
+    removed_files, definitions, skip_markers = [], [], []
+    globs = cfg.get('gate_definition_globs')
+    globs = [pattern for pattern in globs if isinstance(pattern, str)] if isinstance(globs, list) else []
+    checks = cfg.get('checks')
+    try:
+        skip_regex = compile_check_regex(checks, 'skip_regex') if isinstance(checks, dict) else None
+    except ValueError:
+        skip_regex = None
+    skip_regex = skip_regex or DEFAULT_SKIP_REGEX
     incomplete = False
     try:
         for status, path in git_diff_status_no_renames(primary, base, sha):
-            if not is_test_file(path):
-                continue
+            test_file = is_test_file(path)
+            definition = any(glob_match(path, pattern) for pattern in globs)
             display_path = path if path.isprintable() else repr(path)
-            if status == 'D':
-                removed_tests.append(display_path)
-                continue
-            added_names, removed_names = set(), []
-            for sign, line in git_diff_changed_lines(primary, base, sha, path):
-                definition = TEST_DEF.match(line)
-                if sign == '+':
-                    if definition:
-                        added_names.add(definition[1])
-                    if SKIP_MARKER.search(line):
+            if test_file and status == 'D':
+                removed_files.append(display_path)
+            if definition:
+                definitions.append(display_path)
+            if status != 'D' and (test_file or definition):
+                for sign, line in git_diff_changed_lines(primary, base, sha, path):
+                    if sign == '+' and skip_regex.search(line):
                         skip_markers.append(f'{display_path}: {line.strip()}')
-                elif definition:
-                    removed_names.append(definition[1])
-            removed_tests.extend(f'{display_path}: {name}' for name in removed_names if name not in added_names)
     except OSError:
         incomplete = True
 
-    for heading, entries in (('Removed tests', removed_tests), ('New skip markers', skip_markers)):
+    for heading, entries in (
+        ('Removed test files', removed_files),
+        ('Changed test and build definitions', definitions),
+        ('New skip or disable markers', skip_markers),
+    ):
         if entries:
             yield f'{heading}:'
             yield from (f'- {entry}' for entry in entries[:50])
@@ -525,7 +532,21 @@ def review_test_change_lines(primary, base, sha):
         yield 'Test change lists may be incomplete (git diff failed).'
 
 
-def review_brief(primary, cpath, change, task, sha, base, prev, asked, fpath, invariants):
+def review_gate_evidence(primary, sdir, base, sha):
+    with contextlib.redirect_stderr(io.StringIO()):
+        try:
+            cfg, cfg_sha, gov_ref = load_trusted_governance(primary)
+        except (AttributeError, OSError, SystemExit):
+            cfg, cfg_sha, gov_ref = {}, None, None
+    cmd_sha = read_gate_cmd_sha(primary, cfg, gov_ref) if cfg_sha is not None else None
+    for label, commit in (('Reviewed tree', sha), ('Base tree', base)):
+        receipt = find_gate_receipt(primary, sdir, commit, cfg_sha, cmd_sha)
+        count = receipt.get('test_count') if receipt is not None else None
+        yield f'{label} test count: {count if type(count) is int else "unknown"}'
+    yield from review_test_change_lines(primary, base, sha, cfg)
+
+
+def review_brief(primary, sdir, cpath, change, task, sha, base, prev, asked, fpath, invariants):
     return [f'# Review brief: change {change}, task {task}',
             f'Contract (goal, scope, criteria): {cpath}',
             f'Repository: {primary}',
@@ -536,7 +557,7 @@ def review_brief(primary, cpath, change, task, sha, base, prev, asked, fpath, in
             *([f'F ids are blocking findings of the first review; pass means closed: {fpath}'] if fpath else []),
             'Read only: do not edit, create or delete files, commit, switch branches or start other agents.',
             f'Read the change with: git -C "{primary}" diff {prev or base} {sha}',
-            *review_test_change_lines(primary, base, sha),
+            *review_gate_evidence(primary, sdir, base, sha),
             'Answer each listed id exactly once with pass, fail or uncertain; a fail or uncertain needs',
             'evidence (file:line and why). Ids that are not listed are refused; the Lead rules on each uncertain.',
             'Findings: report a defect outside the listed ids only when, on the default configuration of git and the tools,',
@@ -570,7 +591,7 @@ def cmd_review(a, primary, sdir):
             fail('refused: --model must be non-empty and the review must have criteria to ask')
         prev = s['review']['review_sha'] if s['reviews'] else None
         fpath = stored(sdir, 'findings', s['review']['task_id']) if s['findings'] else None
-        brief = write_brief(sdir, task, review_brief(primary, cpath, a.change, task, s['sha'], s['first']['base_sha'], prev, asked,
+        brief = write_brief(sdir, task, review_brief(primary, sdir, cpath, a.change, task, s['sha'], s['first']['base_sha'], prev, asked,
                                                      fpath, c.get('invariants', [])))
         append_event_unlocked(sdir, 'DISPATCH', [('ticket', a.change), ('task_id', task), ('role', 'review'), ('model', a.model.strip()),
                                                  ('slot', f"{s['first']['slot']}-readonly"), ('review_sha', s['sha']),

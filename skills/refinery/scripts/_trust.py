@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Trusted governance loader, trusted-hook byte snapshotting, and config helpers."""
+import contextlib
+import io
 import json
 import os
+import re
 
 from _fs import fail, sha256_bytes
 from _git import run_git, run_git_bytes
@@ -53,6 +56,21 @@ def gate_at_submit_enabled(cfg):
     if not isinstance(val, bool):
         fail(f'config.json checks.gate_at_submit must be a JSON boolean (got {val!r})')
     return val
+
+
+def compile_check_regex(checks, key):
+    value = checks.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f'checks.{key} must be a regex string or null')
+    try:
+        pattern = re.compile(value, re.M)
+    except (re.error, OverflowError, RecursionError) as e:
+        raise ValueError(f'invalid checks.{key} {value!r}: {e}') from e
+    if key == 'gate_count_regex' and pattern.groups > 1:
+        raise ValueError(f'checks.{key} must have at most one capture group')
+    return pattern
 
 
 def validate_hook_relpath(rel_path, label='hook'):
@@ -188,18 +206,33 @@ def load_trusted_hooks(primary, cfg, gov_ref, state_dir):
 
 
 def check_trusted_hooks(primary, cfg, gov_ref):
-    """Make load_trusted_hooks' checks and reads, staging nothing (check.py writes nothing under .refinery/state/)."""
-    read_trusted_script(primary, (cfg.get('hooks') or {}).get('post_prepare'), gov_ref, 'post_prepare')
-    read_trusted_script(primary, (cfg.get('checks') or {}).get('gate_script'), gov_ref, 'gate_script')
+    """Check and hash trusted hooks without staging them."""
+    _, pp = read_trusted_script(primary, (cfg.get('hooks') or {}).get('post_prepare'), gov_ref, 'post_prepare')
+    _, gs = read_trusted_script(primary, (cfg.get('checks') or {}).get('gate_script'), gov_ref, 'gate_script')
+    return sha256_bytes(pp) if pp is not None else '', sha256_bytes(gs) if gs is not None else ''
+
+
+def read_gate_cmd_sha(primary, cfg, gov_ref):
+    """Return the digest for an informational receipt lookup, if the trusted hooks are readable."""
+    if any(not isinstance(cfg.get(key) or {}, dict) for key in ('checks', 'hooks')):
+        return None
+    with contextlib.redirect_stderr(io.StringIO()):
+        try:
+            pp_sha, gs_sha = check_trusted_hooks(primary, cfg, gov_ref)
+        except (OSError, SystemExit):
+            return None
+    return compute_gate_cmd_sha(cfg, pp_sha, gs_sha)
 
 
 def compute_gate_cmd_sha(cfg, post_prepare_sha='', gate_script_sha=''):
     checks = cfg.get('checks') or {}
-    payload = json.dumps({
+    payload = {
         'gate_cmd': checks.get('gate_cmd'),
         'gate_script': checks.get('gate_script'),
         'gate_script_sha': gate_script_sha or '',
         'gate_success_regex': checks.get('gate_success_regex'),
         'post_prepare_sha': post_prepare_sha or '',
-    }, sort_keys=True).encode('utf-8')
-    return sha256_bytes(payload)
+    }
+    if checks.get('gate_count_regex') is not None:
+        payload['gate_count_regex'] = checks['gate_count_regex']
+    return sha256_bytes(json.dumps(payload, sort_keys=True).encode('utf-8'))

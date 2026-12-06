@@ -599,65 +599,124 @@ class TestFlow(unittest.TestCase):
         self.assertIn(f'diff {sha} {sha2}', text2)
 
     def test_review_brief_lists_test_changes_from_start_base(self):
-        original = {
+        cfg_path = os.path.join(self.repo, '.refinery', 'config.json')
+        cfg = json.loads(self.read(cfg_path))
+        cfg['gate_definition_globs'] = ['**/CMakeLists.txt', '*.cmake']
+        cfg['checks']['gate_script'] = '.refinery/hooks/gate.py'
+        os.makedirs(os.path.join(self.repo, '.refinery', 'hooks'))
+        os.mkdir(os.path.join(self.repo, 'test deleted.txt'))
+        self.base = self.commit({
+            '.refinery/config.json': json.dumps(cfg),
+            '.refinery/hooks/gate.py': (
+                'from pathlib import Path\n'
+                'count = 2\n'
+                'if Path("tests/case.c").is_file():\n'
+                '    count += 1\n'
+                'if "def sub" in Path("app.py").read_text(encoding="utf-8"):\n'
+                '    count += 1\n'
+                'print(f"Ran {count} tests in 0s\\nOK")\n'
+            ),
             'test deleted.txt/test old.txt': 'def test_deleted_with_file(): pass\n',
             'test_renamed.txt': '# XFaIl on windows\n',
-            'case_test.py': ('def test_same(): pass\n'
-                             'async def test_removed(): pass\n'
-                             'def helper(): pass\n'
-                             '# skip removed marker\n'),
-            'z.spec.ts': ''.join(f'def test_bulk_{n}(): pass\n' for n in range(52)),
-        }
-        os.mkdir(os.path.join(self.repo, 'test deleted.txt'))
-        self.base = self.commit(original, wt=self.repo, msg='Add test files to the start base')
+            'case_test.py': 'def test_removed(): pass\n# skip removed marker\n',
+            'CMakeLists.txt': 'enable_testing()\n',
+            'old.cmake': 'old configuration\n',
+        }, wt=self.repo, msg='Add test and runner definitions to the start base')
+        r = self.ok(run_py(SLOTS_PY, '--repo', self.repo, 'gate', '--candidate', self.base, '--base', self.base, '--ticket', 'C1'))
+        base_receipt_path = r.stdout.strip().split('result=', 1)[1]
         self.plan(scope=['**'], tests=[])
         self.start()
-        git(self.w1, 'rm', '--', 'test deleted.txt/test old.txt')
+        git(self.w1, 'rm', '--', 'test deleted.txt/test old.txt', 'old.cmake')
         git(self.w1, 'mv', '--', 'test_renamed.txt', 'renamed.test.txt')
+        os.mkdir(os.path.join(self.w1, 'checks'))
         for folder in ('test', 'tests'):
             os.makedirs(os.path.join(self.w1, folder))
         sha = self.commit({
-            'case_test.py': 'def test_same(arg): pass\n',
+            'case_test.py': 'def helper(): pass\n',
             'contest.py': '# skip unrelated source\n',
+            'CMakeLists.txt': 'set_tests_properties(example PROPERTIES WILL_FAIL TRUE)\n'
+                              'set_tests_properties(example PROPERTIES DISABLED TRUE)\n',
+            'checks/CMakeLists.txt': 'add_test(NAME example COMMAND example)\n',
             'test deleted.txt': '# skip on windows\n',
             'test/check.js': '// SKIP on windows\n',
             'test suite.txt': '# expectedFailure for now\n',
             'tests/check.py': '# skip on windows\n',
+            'tests/case.c': '  # if 0\nTEST(Group, DISABLED_case) {}\n',
             'z.spec.ts': ''.join(f'// skip bulk marker {n}\n' for n in range(52)),
         })
         self.ok(self.flow('submit', 'C1', '--sha', sha))
+        trusted = os.path.join(self.sdir, 'trusted-hooks')
+        shutil.rmtree(trusted)
         _, brief = self.ok(self.flow('review', 'C1', '--model', REVIEWER)).stdout.splitlines()
+        self.assertFalse(os.path.exists(trusted))
         content = self.read(brief)
         read_diff, after_diff = content.split(f'diff {self.base} {sha}\n', 1)
         self.assertTrue(read_diff.endswith('Read the change with: git -C "' + self.repo + '" '))
-        self.assertTrue(after_diff.startswith('Removed tests:\n'))
-        removed, markers = after_diff.split('New skip markers:\n', 1)
-        markers, _ = markers.split('Answer each listed id', 1)
-        self.assertIn('test deleted.txt/test old.txt', removed)
-        self.assertNotIn('test_deleted_with_file', removed)
-        self.assertIn('test_renamed.txt', removed)
-        self.assertIn('case_test.py: test_removed', removed)
-        self.assertNotIn('test_same', removed)
-        self.assertNotIn('helper', removed)
-        self.assertNotIn('renamed.test.txt', removed)
+        counts, rest = after_diff.split('Removed test files:\n', 1)
+        self.assertEqual(counts.splitlines(), ['Reviewed tree test count: 3', 'Base tree test count: 2'])
+        removed, rest = rest.split('Changed test and build definitions:\n', 1)
+        definitions, rest = rest.split('New skip or disable markers:\n', 1)
+        markers, _ = rest.split('Answer each listed id', 1)
+        self.assertEqual(set(removed.splitlines()), {'- test deleted.txt/test old.txt', '- test_renamed.txt'})
+        self.assertEqual(set(definitions.splitlines()), {'- CMakeLists.txt', '- checks/CMakeLists.txt', '- old.cmake'})
         for needle in ('renamed.test.txt: # XFaIl', 'test/check.js: // SKIP', 'test deleted.txt: # skip',
-                       'test suite.txt: # expectedFailure', 'tests/check.py: # skip'):
+                       'test suite.txt: # expectedFailure', 'tests/check.py: # skip', 'tests/case.c: # if 0',
+                       'tests/case.c: TEST(Group, DISABLED_case)', 'CMakeLists.txt: set_tests_properties'):
             self.assertIn(needle, markers)
+        self.assertIn('PROPERTIES WILL_FAIL TRUE', markers)
+        self.assertIn('PROPERTIES DISABLED TRUE', markers)
         self.assertNotIn('contest.py', markers)
         self.assertNotIn('removed marker', markers)
-        self.assertEqual(sum(line.startswith('- ') for line in removed.splitlines()), 50)
         self.assertEqual(sum(line.startswith('- ') for line in markers.splitlines()), 50)
-        self.assertTrue(removed.endswith('and 5 more\n'))
-        self.assertTrue(markers.endswith('and 7 more\n'))
+        self.assertTrue(markers.endswith('and 11 more\n'))
 
+        # Legacy passing receipts establish that the gate ran, but cannot report an exact count.
+        record = json.loads(self.read(base_receipt_path))
+        del record['test_count']
+        record['unittest_zero_tests'] = False
+        with open(base_receipt_path, 'w', encoding='utf-8') as f:
+            json.dump(record, f)
         self.ok(self.verdict('C1', sha, [('R1', 'pass', ''), ('R2', 'pass', ''), ('R3', 'fail', 'fix fixture')]))
         self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER))
         sha2 = self.commit({'app.py': APP_SUB})
         self.ok(self.flow('submit', 'C1', '--sha', sha2))
         _, brief2 = self.ok(self.flow('review', 'C1', '--model', REVIEWER)).stdout.splitlines()
-        self.assertIn(f'diff {sha} {sha2}\n' + after_diff.split('Answer each listed id', 1)[0], self.read(brief2))
+        self.assertIn(
+            f'diff {sha} {sha2}\nReviewed tree test count: 4\nBase tree test count: unknown\n' +
+            after_diff[len(counts):].split('Answer each listed id', 1)[0],
+            self.read(brief2),
+        )
         self.ok(self.verdict('C1', sha2, [('R3', 'pass', '')]))
         self.assertEqual(self.next_fields('C1')['state'], 'READY')
+
+    def test_review_test_change_lists_cap_and_incomplete_notice(self):
+        from unittest import mock
+
+        flow = _load('flow_test_changes', 'flow.py')
+        deleted = [('D', f'tests/test_{n:02}.txt') for n in range(51)]
+        definitions = [('D', f'build/runner_{n:02}.txt') for n in range(52)]
+
+        def diff_status(*args):
+            yield from deleted + definitions
+            yield 'M', 'build/runner.txt'
+            yield 'M', 'build/bad.txt'
+
+        def diff_lines(primary, base, sha, path):
+            if path == 'build/bad.txt':
+                raise OSError('git diff --patch failed')
+            return [('-', 'OFF: old marker'), ('+', 'skip'), ('+', 'OFF: new marker')]
+
+        cfg = {'gate_definition_globs': ['build/*.txt'], 'checks': {'skip_regex': '^OFF:'}}
+        with mock.patch.object(flow, 'git_diff_status_no_renames', diff_status), \
+                mock.patch.object(flow, 'git_diff_changed_lines', diff_lines):
+            lines = list(flow.review_test_change_lines(self.repo, self.base, self.base, cfg))
+        self.assertEqual(lines[:52], ['Removed test files:', *[f'- {p}' for _, p in deleted[:50]], 'and 1 more'])
+        self.assertEqual(lines[52:104], ['Changed test and build definitions:',
+                                        *[f'- {p}' for _, p in definitions[:50]], 'and 4 more'])
+        self.assertEqual(lines[104:], [
+            'New skip or disable markers:', '- build/runner.txt: OFF: new marker',
+            'Test change lists may be incomplete (git diff failed).',
+        ])
 
     # A5
 
@@ -1160,10 +1219,11 @@ class TestFlow(unittest.TestCase):
         self.assertEqual(self.next_fields('C1')['state'], 'SUBMITTED')
         self.assertEqual(self.rows()[-1]['worker_sha'], sha)
 
-    def test_submit_refuses_a_passing_command_that_ran_zero_tests(self):
+    def test_submit_refuses_a_configured_missing_count(self):
         cfg_path = os.path.join(self.repo, '.refinery', 'config.json')
         cfg = json.loads(self.read(cfg_path))
-        cfg['checks']['gate_cmd'] = 'python -c "print(\'Ran 0 tests in 0s\\nOK\')"'
+        cfg['checks']['gate_cmd'] = 'python -c "print(\'Ran 1 test in 0s\\nOK\')"'
+        cfg['checks']['gate_count_regex'] = r'^Passed: ([0-9]+)$'
         self.commit({'.refinery/config.json': json.dumps(cfg)}, wt=self.repo)
         self.plan(tests=[])
         self.start()
@@ -1171,7 +1231,9 @@ class TestFlow(unittest.TestCase):
         before = self.snap()
         r = self.flow('submit', 'C1', '--sha', sha)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn('FAIL gate: no tests ran', r.stdout)
+        self.assertIn('FAIL gate: no test count was found', r.stdout)
+        self.assertIn('\ngate: ', r.stdout)
+        self.assertIn('Ran 1 test in 0s', r.stdout)
         self.assertEqual(self.snap(), before)
 
     def test_submit_runs_gate_and_refuses_failure(self):
@@ -1749,7 +1811,7 @@ class TestFlow(unittest.TestCase):
 
         _, rev1_path = self.ok(self.flow('review', 'C1', '--model', REVIEWER)).stdout.splitlines()
         rev1_lines = self.read(rev1_path).splitlines()
-        self.assertLessEqual(len(rev1_lines), 30)
+        self.assertLessEqual(len(rev1_lines), 33)
         at = rev1_lines.index('Findings: report a defect outside the listed ids only when, on the default configuration of git and the tools,')
         self.assertEqual(rev1_lines[:at], [
             '# Review brief: change C1, task C1-r1',
@@ -1760,8 +1822,11 @@ class TestFlow(unittest.TestCase):
             'Ids to answer: R1, R2, R3',
             'Read only: do not edit, create or delete files, commit, switch branches or start other agents.',
             f'Read the change with: git -C "{self.repo}" diff {self.base} {sha1}',
-            'Removed tests: none',
-            'New skip markers: none',
+            'Reviewed tree test count: 2',
+            'Base tree test count: unknown',
+            'Removed test files: none',
+            'Changed test and build definitions: none',
+            'New skip or disable markers: none',
             'Answer each listed id exactly once with pass, fail or uncertain; a fail or uncertain needs',
             'evidence (file:line and why). Ids that are not listed are refused; the Lead rules on each uncertain.',
         ])

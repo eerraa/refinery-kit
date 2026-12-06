@@ -37,7 +37,7 @@ Read [references/interview-guide.md](references/interview-guide.md) when clarify
 2. **Worktree placement** *(ask when `has_primary_node_modules` is true, `scanner_collisions` are unproven, or `mode == private` with colliding tools)*: sibling `../<repo>-refinery-worktrees` + harness extra-dir guidance (recommended for JS/TS with `<primary>/node_modules` or unexcludable scanners) vs nested `.refinery/worktrees`.
 3. **Integration branch**: promote directly onto `<default_branch>` or a dedicated integration branch (e.g., `dev`)?
 4. **Worker slot count**: number of parallel worker slots (`w1..wN`, default `2`).
-5. **Checks & gate**: confirm or adjust discovered `fast_cmd`, `gate_cmd`, optional `gate_success_regex` (proving tests ran), and timeout.
+5. **Checks & gate**: confirm `fast_cmd`, the gate command or script, timeout, and optional success, count and skip patterns. Choose `gate_count_regex` from a cold run with registered tests that must pass with a positive count and a run with no tests registered that must fail. For CTest, use `--no-tests=error --output-on-failure` and a no-group pattern that counts passed-test lines. An all-skipped run still prints `out of N`. If the runner prints no usable line, use a project wrapper as `checks.gate_script` (see the interview guide).
 6. **Exclusive heavy/bench lock**: none (default) or a named exclusive lock (e.g., `heavy-build`, `gpu-bench`)?
 7. **Optional bootstrap hook**: none (default) or relative path under `.refinery/hooks/post_prepare.*` for post-checkout slot setup (venv/env link)?
 

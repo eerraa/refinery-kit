@@ -316,7 +316,8 @@ class TestFlowLand(unittest.TestCase):
         with open(cfg_path, encoding='utf-8') as f:
             cfg = json.load(f)
         cfg['checks']['gate_at_submit'] = False
-        cfg['checks']['gate_cmd'] = 'python -c "print(\'Ran 0 tests in 0s\\nOK\')"'
+        cfg['checks']['gate_cmd'] = 'python -c "print(\'Ran 1 test in 0s\\nOK\')"'
+        cfg['checks']['gate_count_regex'] = r'^PASS '
         base = self.commit({'.refinery/config.json': json.dumps(cfg)}, wt=self.repo)
         sha = self.ready('C1', SUB)
         r = tf.run_py(tf.SLOTS_PY, '--repo', self.repo, 'gate', '--candidate', sha, '--base', base, '--ticket', 'C1')
@@ -327,7 +328,7 @@ class TestFlowLand(unittest.TestCase):
             stored = json.load(f)
         self.assertEqual(stored['exit_code'], 0)
         self.assertIs(stored['regex_matched'], True)
-        self.assertIs(stored['unittest_zero_tests'], True)
+        self.assertEqual(stored['test_count'], 0)
 
         before = self.snap()
         r = self.flow('land', 'C1')
