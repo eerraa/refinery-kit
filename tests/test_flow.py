@@ -960,6 +960,9 @@ class TestFlow(unittest.TestCase):
         r = self.ok(self.flow(*first, '--dry-run'))
         self.assertEqual(r.stdout.splitlines(), ['[verdict] (dry run) C1 REWORK -> REWORK findings=F1'])
         self.assertEqual(state_files(), before)
+        r = self.ok(self.flow(*first, '--dismiss', 'F1:not a defect', '--dry-run'))
+        self.assertEqual(r.stdout.splitlines(), ['[verdict] (dry run) C1 APPROVED -> READY'])
+        self.assertEqual(state_files(), before)
         self.assertEqual(self.ok(self.flow(*first)).stdout.splitlines(), ['[verdict] C1 REWORK -> REWORK findings=F1'])
 
         self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER))
@@ -991,12 +994,58 @@ class TestFlow(unittest.TestCase):
         r = self.flow(*second, '--d', 'F2:ambiguous')
         self.assertEqual(r.returncode, 2)
         self.assertIn('ambiguous option: --d could match --dismiss, --dry-run', r.stderr)
+        r = self.flow(*second, *dismissals, '--dry-run')
+        real = self.flow(*second, *dismissals)
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (real.returncode, real.stdout, real.stderr))
+        for mark in marks:
+            self.assertIn(mark, r.stderr)
+            fid = mark.split()[3]
+            self.assertIn(f'flow.py rule "repairs C1: {fid} <what it repairs>" --change <follow-up id>', r.stderr)
+        self.assertIn('flow.py plan FILE', r.stderr)
+        self.assertEqual(state_files(), before)
+
+        queue = Path(self.sdir, 'QUEUE.json')
+        original = queue.read_bytes()
+        try:
+            queue.write_bytes(b'{}')
+            corrupt = state_files()
+            for mode in ([], ['--dry-run']):
+                r = self.flow(*second, *dismissals, *mode)
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (real.returncode, real.stdout, real.stderr))
+                self.assertEqual(state_files(), corrupt)
+        finally:
+            queue.write_bytes(original)
+
+        before = state_files()
+        r = self.ok(self.flow(*second, '--dismiss', 'F2:within the fix diff', '--dry-run'))
+        self.assertIn('findings=F3,F4,F5,F6,F7,F8,F9,F10,F11', r.stdout)
+        self.assertEqual(state_files(), before)
+
+        flow = _load('_flow_fix_diff', 'flow.py')
+        args = argparse.Namespace(change='C1', file=second[-1], rule=[], dismiss=['F2:no diff'], dry_run=True)
+        before = state_files()
+        errors = []
+        with mock.patch.object(flow, 'run_git_bytes', return_value=subprocess.CompletedProcess([], 1)):
+            for args.dry_run in (True, False):
+                err = io.StringIO()
+                with mock.patch.object(sys, 'stderr', err), self.assertRaises(SystemExit) as refused:
+                    flow.cmd_verdict(args, self.repo, self.sdir)
+                self.assertEqual(refused.exception.code, 2)
+                errors.append(err.getvalue())
+                self.assertEqual(state_files(), before)
+        self.assertEqual(errors[0], errors[1])
+        self.assertIn('F2: fix diff unavailable', errors[0])
+
+        self.plan('Follow')
+        for n in range(2, 12):
+            self.ok(self.flow('rule', f'repairs C1: F{n} update the callers', '--change', 'Follow'))
+        before = state_files()
         r = self.ok(self.flow(*second, *dismissals, '--dry-run'))
         self.assertEqual(r.stdout.splitlines(), ['[verdict] (dry run) C1 APPROVED -> READY', *marks])
         self.assertEqual(state_files(), before)
 
-        flow = _load('_flow_fix_diff', 'flow.py')
-        args = argparse.Namespace(change='C1', file=second[-1], rule=[], dismiss=dismissals[1::2], dry_run=True)
+        args.dismiss, args.dry_run = dismissals[1::2], True
         out = io.StringIO()
         with mock.patch.object(flow, 'run_git_bytes', return_value=subprocess.CompletedProcess([], 1)), redirect_stdout(out):
             self.assertEqual(flow.cmd_verdict(args, self.repo, self.sdir), 0)
@@ -1006,6 +1055,59 @@ class TestFlow(unittest.TestCase):
         r = self.ok(self.flow(*second))
         self.assertEqual(r.stdout.splitlines(), [f'[verdict] C1 REWORK -> STOPPED findings={all_findings}', *marks])
         self.assertEqual(self.rows()[-1]['findings'], all_findings.split(','))
+
+    def test_second_verdict_accepts_only_a_link_to_another_live_or_promoted_change(self):
+        sha = self.submitted()
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+        self.ok(self.verdict('C1', sha, [('R1', 'fail', 'missing a test'), ('R2', 'pass', ''), ('R3', 'pass', '')]))
+        self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER))
+        sha = self.commit({'test_app.py': TESTS + SUB_TEST + NEG_TEST})
+        self.ok(self.flow('submit', 'C1', '--sha', sha))
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+        verdict = self.json_file({
+            'review_sha': sha,
+            'answers': [{'id': 'R1', 'answer': 'pass', 'evidence': ''}],
+            'findings': [{'location': 'app.py:2', 'trigger': 'input', 'consequence': 'incorrect'}],
+            'notes': [],
+        })
+        args = ('verdict', 'C1', '--file', verdict, '--dismiss', 'F1:follow-up')
+
+        self.plan('Follow', scope=['app.py'], tests=[])
+        for ruling, target in (
+            ('repairs C1: F1 global ruling', ()),
+            ('repairs C1: F1 same change', ('--change', 'C1')),
+            ('repairs C1: F12 different finding', ('--change', 'Follow')),
+        ):
+            self.ok(self.flow('rule', ruling, *target))
+            before = self.snap()
+            r = self.flow(*args, '--dry-run')
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn('outside fix diff: F1 app.py', r.stderr)
+            self.assertEqual(self.snap(), before)
+
+        self.plan('Stopped')
+        self.ok(self.flow('rule', 'repairs C1: F1 dropped', '--change', 'Stopped'))
+        self.ok(self.flow('stop', 'Stopped', '--reason', 'dropped'))
+        before = self.snap()
+        r = self.flow(*args)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('outside fix diff: F1 app.py', r.stderr)
+        self.assertEqual(self.snap(), before)
+
+        # An exact id at the end of a ruling links the planned change.
+        self.ok(self.flow('rule', 'repairs C1: F1', '--change', 'Follow'))
+        self.assertIn('APPROVED -> READY', self.ok(self.flow(*args, '--dry-run')).stdout)
+        self.start('Follow', slot='w2')
+        w2 = os.path.join(self.repo, '.refinery', 'worktrees', 'w2')
+        follow_sha = self.commit({'app.py': APP + '\n# Follow-up\n'}, wt=w2)
+        self.ok(self.flow('submit', 'Follow', '--sha', follow_sha))
+        self.ok(self.flow('review', 'Follow', '--model', REVIEWER))
+        self.ok(self.verdict('Follow', follow_sha, [(f'R{n}', 'pass', '') for n in range(1, 4)]))
+        self.ok(self.flow('land', 'Follow'))
+        self.assertEqual(self.next_fields('Follow')['state'], 'PROMOTED')
+        r = self.ok(self.flow(*args))
+        self.assertEqual(r.stdout.splitlines(), ['[verdict] C1 APPROVED -> READY', 'outside fix diff: F1 app.py'])
+        self.assertEqual(self.rows()[-1]['dismissed'], ['F1'])
 
     # A6
 
@@ -1058,6 +1160,11 @@ class TestFlow(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('refused: C1 is STOPPED; allowed: next', r.stderr)
         self.assertEqual(self.snap(), before)
+
+        self.plan('C2')
+        self.start('C2')
+        self.assertEqual(git(self.repo, 'rev-parse', f'refs/heads/stopped/C1-{sha2[:12]}'), sha2)
+        self.assertEqual(git(self.w1, 'rev-parse', 'HEAD'), self.base)
 
     # A4, A5, A6: findings
 
@@ -1241,6 +1348,7 @@ class TestFlow(unittest.TestCase):
         b = self.rows()[-1]
         self.assertEqual({k: b.get(k) for k in ('event', 'ticket', 'reason', 'flow')},
                          {'event': 'BLOCKED', 'ticket': 'C1', 'reason': reason, 'flow': 'stop'})
+        self.assertEqual((b['slot'], b['branch'], b['head']), ('w1', 'slot/w1', self.base))
         stopped = self.ok(self.flow('next', 'C1', '--direction')).stdout.splitlines()
         self.assertEqual(stopped[:3], ['charter: none', 'C1 state=STOPPED slot=w1 sha=-',
                                       '  stopped: split into two changes and re-plan'])
@@ -1260,6 +1368,7 @@ class TestFlow(unittest.TestCase):
 
         self.plan('C2')
         self.ok(self.flow('stop', 'C2', '--reason', 'dropped'))
+        self.assertTrue({'slot', 'branch', 'head'}.isdisjoint(self.rows()[-1]))
         self.assertEqual(self.next_fields('C2')['state'], 'STOPPED')
         self.assertEqual(self.queue()['slots']['w1']['ticket_id'], 'OTHER')
 
@@ -1277,6 +1386,191 @@ class TestFlow(unittest.TestCase):
         lease = self.queue()['slots']['w2']
         self.assertEqual((lease['status'], lease.get('ticket_id'), lease.get('task_id')), ('IDLE', None, None))
         self.assertEqual(self.next_fields('C3')['state'], 'STOPPED')
+
+    def test_start_keeps_the_stop_branch_tip_before_submit(self):
+        self.plan()
+        self.start()
+        sha = self.commit({'app.py': APP_SUB})
+        git(self.w1, 'checkout', '--detach', 'main')
+        unowned = self.commit({'app.py': APP + '\n# unrelated\n'})
+        self.ok(self.flow('stop', 'C1', '--reason', 'replace this work'))
+        row = self.rows()[-1]
+        self.assertEqual((row['slot'], row['branch'], row['head']), ('w1', 'slot/w1', sha))
+
+        self.plan('C2')
+        ref = f'refs/heads/stopped/C1-{sha[:12]}'
+        args = ('start', 'C2', '--slot', 'w1', '--base', 'main', '--model', WRITER)
+        r = self.flow(*args)
+        self.assertIn(f'would strand unpromoted commit {unowned[:12]}', r.stderr)
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(git(self.repo, 'rev-parse', ref), sha)
+        self.assertEqual(git(self.w1, 'rev-parse', 'HEAD'), unowned)
+
+        git(self.w1, 'checkout', 'slot/w1')
+        dirty = Path(self.w1, 'dirty.txt')
+        dirty.write_text('uncommitted', encoding='utf-8')
+        ledger = self.snap()[1]
+        r = self.flow(*args)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('has 1 uncommitted entries', r.stderr)
+        lease = self.queue()['slots']['w1']
+        self.assertEqual(lease['status'], 'IDLE')
+        self.assertIn('has 1 uncommitted entries', lease['reason'])
+        self.assertEqual(self.snap()[1], ledger)
+        self.assertEqual(dirty.read_text(encoding='utf-8'), 'uncommitted')
+        self.assertEqual(git(self.repo, 'rev-parse', ref), sha)
+        self.assertEqual(git(self.w1, 'rev-parse', 'HEAD'), sha)
+        dirty.unlink()
+
+        self.ok(self.flow(*args))
+        self.assertEqual(git(self.repo, 'rev-parse', ref), sha)
+        self.assertEqual(git(self.w1, 'rev-parse', 'HEAD'), self.base)
+
+    def test_start_keeps_the_submitted_head_and_the_recorded_stop_tip(self):
+        submitted = self.submitted()
+        git(self.w1, 'checkout', '--detach', 'main')
+        tip = self.commit({'app.py': APP + '\n# different tip\n'})
+        git(self.repo, 'branch', '-f', 'slot/w1', tip)
+        git(self.w1, 'checkout', '--detach', submitted)
+
+        # Both a read-only writer and a non-writer naming this slot are ignored.
+        for task, role, fields in (('observing', 'implementation', ['read_only:=true']),
+                                   ('auditing', 'audit', [])):
+            self.ok(run_py(CP_PY, self.sdir, 'event', 'DISPATCH', 'ticket=Other',
+                           f'task_id={task}', f'role={role}', f'model={WRITER}', 'slot=w1', *fields))
+        self.ok(self.flow('stop', 'C1', '--reason', 'replace this work'))
+        row = self.rows()[-1]
+        self.assertEqual((row['slot'], row['branch'], row['head']), ('w1', 'slot/w1', tip))
+        self.plan('C2')
+        self.start('C2')
+        for sha in (submitted, tip):
+            self.assertEqual(git(self.repo, 'rev-parse', f'refs/heads/stopped/C1-{sha[:12]}'), sha)
+        self.assertEqual(git(self.w1, 'rev-parse', 'HEAD'), self.base)
+
+    def test_stop_omits_slot_fields_after_later_writer_dispatch_or_branch_deletion(self):
+        sha = self.submitted()
+        self.plan('C2')
+        self.ok(self.flow('start', 'C2', '--slot', 'w1', '--base', sha, '--model', WRITER))
+        self.ok(self.flow('stop', 'C1', '--reason', 'slot now belongs to C2'))
+        self.assertTrue({'slot', 'branch', 'head'}.isdisjoint(self.rows()[-1]))
+
+        # A hand-recorded writer counts even without a flow field.
+        self.ok(run_py(CP_PY, self.sdir, 'event', 'DISPATCH', 'ticket=Manual', 'task_id=manual-w1',
+                       'role=implementation', f'model={WRITER}', 'slot=w1'))
+        self.ok(self.flow('stop', 'C2', '--reason', 'manual writer took the slot'))
+        self.assertTrue({'slot', 'branch', 'head'}.isdisjoint(self.rows()[-1]))
+
+        self.plan('C3')
+        self.start('C3', slot='w2')
+        w2 = os.path.join(self.repo, '.refinery', 'worktrees', 'w2')
+        git(w2, 'checkout', '--detach', 'main')
+        git(self.repo, 'branch', '-D', 'slot/w2')
+        self.ok(self.flow('stop', 'C3', '--reason', 'slot branch removed'))
+        self.assertTrue({'slot', 'branch', 'head'}.isdisjoint(self.rows()[-1]))
+
+    def test_start_keeps_each_stopped_change_and_refuses_occupied_names(self):
+        self.plan('A')
+        self.start('A')
+        sha = self.commit({'app.py': APP_SUB})
+        self.ok(self.flow('stop', 'A', '--reason', 'stopped'))
+        self.plan('B')
+        start_b = ('start', 'B', '--slot', 'w1', '--base', sha, '--model', WRITER)
+        a = f'stopped/A-{sha[:12]}'
+        b = f'stopped/B-{sha[:12]}'
+
+        git(self.repo, 'branch', 'stopped', 'main')
+        before = self.snap()
+        r = self.flow(*start_b)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn(f'refs/heads/{a}', r.stderr)
+        self.assertIn("'refs/heads/stopped' exists", r.stderr)
+        self.assertEqual(self.snap(), before)
+        self.assertEqual(git(self.w1, 'rev-parse', 'HEAD'), sha)
+        git(self.repo, 'branch', '-D', 'stopped')
+
+        self.ok(self.flow(*start_b))
+        self.ok(self.flow('stop', 'B', '--reason', 'also stopped'))
+        git(self.repo, 'branch', '-D', a)
+        git(self.repo, 'branch', b, 'main')
+        self.plan('C')
+        before = self.snap()
+        r = self.flow('start', 'C', '--slot', 'w1', '--base', 'main', '--model', WRITER)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn(f'refs/heads/{b} points to {self.base}, expected {sha}', r.stderr)
+        self.assertEqual(self.snap(), before)
+        self.assertEqual(git(self.w1, 'rev-parse', 'HEAD'), sha)
+        self.assertEqual(git(self.repo, 'rev-parse', a), sha)
+        self.assertEqual(git(self.repo, 'rev-parse', b), self.base)
+
+        git(self.repo, 'branch', '-D', b)
+        self.start('C')
+        self.assertEqual(git(self.repo, 'rev-parse', a), sha)
+        self.assertEqual(git(self.repo, 'rev-parse', b), sha)
+        self.assertEqual(git(self.w1, 'rev-parse', 'HEAD'), self.base)
+
+    def test_start_refuses_a_stopped_change_id_git_cannot_use_in_a_branch_name(self):
+        self.plan('invalid..ref')
+        self.start('invalid..ref')
+        sha = self.commit({'app.py': APP_SUB})
+        self.ok(self.flow('stop', 'invalid..ref', '--reason', 'stopped'))
+        self.plan('C2')
+        before = self.snap()
+        r = self.flow('start', 'C2', '--slot', 'w1', '--base', 'main', '--model', WRITER)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn(f'refs/heads/stopped/invalid..ref-{sha[:12]}', r.stderr)
+        self.assertIn('not a valid branch name', r.stderr)
+        self.assertEqual(self.snap(), before)
+        self.assertEqual(git(self.w1, 'rev-parse', 'HEAD'), sha)
+
+    def test_charter_writes_revision_then_row_then_current_file(self):
+        active = Path(self.sdir, 'charter.md')
+        active.write_bytes(b'older charter\n')
+        raw = ('\r\n'.join(f'Charter line {n}' for n in range(1, 15)) + '\r\n').encode()
+        digest = hashlib.sha256(raw).hexdigest()
+        revision = Path(self.sdir, 'charter_revisions', f'{digest}.md')
+        argv = argparse.Namespace(file=self.json_file(None, raw=raw))
+        flow = _load('_flow_charter', 'flow.py')
+        append_event = flow.append_event_unlocked
+
+        def check_append(*args):
+            self.assertEqual(revision.read_bytes(), raw)
+            self.assertEqual(active.read_bytes(), b'older charter\n')
+            append_event(*args)
+
+        before = self.ok(self.flow('next', '--direction')).stdout.splitlines()
+        self.assertEqual(before, [f'charter: {active}', 'older charter'])
+        with mock.patch.object(flow, 'append_event_unlocked', side_effect=check_append) as append, redirect_stdout(io.StringIO()):
+            self.assertEqual(flow.cmd_charter(argv, self.repo, self.sdir), 0)
+        append.assert_called_once()
+        self.assertEqual(self.rows()[-1]['charter_sha256'], digest)
+        self.assertEqual(active.read_bytes(), raw)
+
+        self.ok(self.flow('rule', 'after the current charter'))
+        last = self.rows()[-1]
+        tail = f"rule {last['ts']} -: after the current charter"
+        content = [f'Charter line {n}' for n in range(1, 13)]
+        self.assertEqual(self.ok(self.flow('next', '--direction')).stdout.splitlines(),
+                         [f'charter: {active}', *content, tail])
+        differs = 'charter.md differs from the recorded charter'
+        for current in (b'incorrect charter\n', None):
+            if current is None:
+                active.unlink()
+            else:
+                active.write_bytes(current)
+            self.assertEqual(self.ok(self.flow('next', '--direction')).stdout.splitlines(),
+                             [differs, f'charter: {revision}', *content, tail])
+
+        revision.write_bytes(b'wrong revision\n')
+        self.assertEqual(self.ok(self.flow('next', '--direction')).stdout.splitlines(),
+                         [differs, f'charter: recorded charter {digest} not found', tail])
+
+        # Record a charter as an earlier version would, with no matching revision file.
+        legacy = hashlib.sha256(b'legacy charter\n').hexdigest()
+        self.ok(run_py(CP_PY, self.sdir, 'event', 'DECISION', 'what=flow charter',
+                       'flow=charter', f'charter_sha256={legacy}'))
+        active.write_bytes(raw)
+        self.assertEqual(self.ok(self.flow('next', '--direction')).stdout.splitlines(),
+                         [differs, f'charter: recorded charter {legacy} not found'])
 
     # A8
 
