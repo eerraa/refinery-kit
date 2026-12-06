@@ -26,7 +26,7 @@
   - Never poll `task_status`. Cancel obsolete tasks via `task_cancel(taskId)`.
   - Never call `t3_thread_send` on a top-level thread without `t3_thread_read` in the same turn.
 - **Forbidden**: Native subagents (`Agent`, `spawn_agent`, `invoke_subagent`) and T3-managed worktrees (`isolation: "worktree"`, `t3_worktree_handoff`).
-- **Restart recovery**: On `server restart` notices only, call `task_status` once on in-flight `taskId`s and inspect `git log -1` in slots before re-dispatching.
+- **Restart recovery**: Follow the resume rule in [escalation.md §4](../escalation.md#4-restart).
 
 ## 4. ACP Fallback (When MCP Tools Are Absent but `T3_ACP_MCP_*` Is Set)
 - Windows (PowerShell): `'{}' | & $env:T3_ACP_MCP_CALL orchestrator_capabilities -` (escape non-ASCII as `\uXXXX`).

@@ -175,7 +175,7 @@ class TestEndToEndGitLifecycle(unittest.TestCase):
         report = flow('report').splitlines()
         self.assertTrue(report[0].startswith('E2E-1 '), report)
         self.assertIn('builds=1 reviews=1 fix_round=no state=PROMOTED', report[0])
-        self.assertTrue(report[-1].startswith('total changes=1 model_runs=2 '), report)
+        self.assertTrue(report[-1].startswith('total (whole ledger) changes=1 model_runs=2 '), report)
         self.assertTrue(report[-1].endswith(' approved_at_first_review=1'), report)
 
 

@@ -11,7 +11,7 @@
   flow.py [--repo R] [--primary P] charter FILE
   flow.py [--repo R] [--primary P] rule TEXT [--change CHANGE]
   flow.py [--repo R] [--primary P] land CHANGE [CHANGE ...] [--target BRANCH] [--dry-run] [--allow-governance-change]
-  flow.py [--repo R] [--primary P] next [CHANGE] [--all]
+  flow.py [--repo R] [--primary P] next [CHANGE] [--all] [--direction]
   flow.py [--repo R] [--primary P] report
 
 A change's state is derived only from the ledger rows these verbs append; each carries a `flow` field.
@@ -195,7 +195,7 @@ def load_contract(sdir, change, s):
 def derive(rows, change):
     """Fold the change's rows written by flow.py into its state; rows without a `flow` field never move it."""
     s = dict(state=None, since=None, plan=None, first=None, writer=None, review=None, sha=None, failed=[], findings=[], found=0,
-             builds=0, reviews=0, own=0, at={}, verdicts=[])
+             builds=0, reviews=0, own=0, at={}, verdicts=[], stop_reason=None)
     for r in rows:
         if r.get('ticket') != change or not isinstance(r.get('flow'), str):
             continue
@@ -215,7 +215,10 @@ def derive(rows, change):
             s['found'] += len(s['findings']) + len(r.get('dismissed') or [])  # F ids stay unique within the change
             s['verdicts'].append(r.get('task_id'))
             new = 'READY' if r.get('verdict') == 'APPROVED' else 'REWORK' if s['reviews'] == 1 else 'STOPPED'
+            if new == 'STOPPED':
+                s['stop_reason'] = 'second review did not approve'
         elif (ev, verb) == ('BLOCKED', 'stop') and st in LIVE + ('READY',):
+            s['stop_reason'] = r.get('reason')
             new = 'STOPPED'
         elif (ev, verb, st) == ('DECISION', 'land', 'READY') and sha_eq(r.get('approved_sha'), s['sha']):
             new = 'PROMOTED'
@@ -768,16 +771,56 @@ def planned(sdir, rows):
     return sorted(files | recorded_changes(rows))
 
 
-def direction(sdir, rows):
-    """The charter's path and first 12 lines (or `charter: none`), then the last five rulings; on stderr, as stdout lists changes."""
+def lead_rulings(rows):
+    """Keep global rulings since the last charter and all rulings naming a change."""
+    global_lines, change_lines = [], {}
+    for r in rows:
+        if r.get('event') != 'DECISION':
+            continue
+        if r.get('flow') == 'charter':
+            global_lines.clear()
+        elif r.get('flow') == 'rule':
+            ts, ruling = r.get('ts'), r.get('ruling')
+            if 'ticket' in r:
+                change_lines.setdefault(r['ticket'], []).append(f'  rule {ts}: {ruling}')
+            else:
+                global_lines.append(f'rule {ts} -: {ruling}')
+    return global_lines, change_lines
+
+
+def change_notes(s, rulings):
+    if s['state'] == 'STOPPED':
+        yield f"  stopped: {flat(s['stop_reason'])}"
+    yield from rulings
+
+
+def awaited_handle(rows, change, task):
+    if task != '-':
+        for r in reversed(rows):
+            if (r.get('event') == 'DECISION' and r.get('what') == 'handle'
+                    and r.get('ticket') == change and r.get('task_id') == task):
+                return r.get('handle') or '-'
+    return '-'
+
+
+def direction(sdir, rows, changes):
     path = os.path.join(sdir, 'charter.md')
     out = ['charter: none']
     if os.path.isfile(path):
         with open(path, encoding='utf-8', errors='replace') as f:
             out = [f'charter: {path}', *f.read().splitlines()[:12]]
-    out += [f"rule {r.get('ts')} {r.get('ticket', '-')}: {flat(r.get('ruling'))}" for r in rows
-            if r.get('event') == 'DECISION' and r.get('flow') == 'rule'][-5:]
-    print(*out, sep='\n', file=sys.stderr, flush=True)
+    global_lines, change_lines = lead_rulings(rows)
+    out.extend(global_lines)
+    for n, s in changes.items():
+        slot = (s['first'] or {}).get('slot') or '-'
+        out.append(f"{n} state={s['state'] or 'UNPLANNED'} slot={slot} sha={s['sha'] or '-'}")
+        out.extend(change_notes(s, change_lines.get(n, ())))
+        for r in rows:
+            if r.get('ticket') == n and r.get('event') == 'DISPATCH' and r.get('flow') == 'review':
+                path = stored(sdir, 'verdicts', r['task_id'])
+                if os.path.isfile(path):
+                    out.append(f'  verdict: {path}')
+    print(*out, sep='\n')
 
 
 def cmd_next(a, primary, sdir):
@@ -787,22 +830,26 @@ def cmd_next(a, primary, sdir):
         if a.change not in names:
             fail(f'no contract for {a.change}')
         names = [a.change]
-    else:
-        direction(sdir, rows)
+    changes = {}
+    for n in names:
+        s = derive(rows, n)
+        if s['state'] not in ('PROMOTED', 'STOPPED') or a.change or a.all:
+            changes[n] = s
+    if a.direction:
+        direction(sdir, rows, changes)
     now = datetime.datetime.now().astimezone()
 
     def mins(ts):
         d = datetime.datetime.fromisoformat(ts) if ts else None
         return f'{int((now - (d if d.tzinfo else d.astimezone())).total_seconds() // 60)}m' if d else '-'
-    for n in names:
-        s = derive(rows, n)
+    for n, s in changes.items():
         st = s['state']
-        if st in ('PROMOTED', 'STOPPED') and not (a.change or a.all):
-            continue
         waits = (s['review'] if st == 'REVIEWING' else s['writer'] if st in ('BUILDING', 'FIXING') else None) or {}
+        task = waits.get('task_id', '-')
         step = {'STOPPED': 'none', 'PROMOTED': 'none'}.get(st, ALLOWED[st])
-        print(f"{n} state={st or 'UNPLANNED'} next={step} waits={waits.get('task_id', '-')} in_state={mins(s['since'])} "
-              f"since_start={mins((s['first'] or {}).get('ts'))} builds={s['builds']} reviews={s['reviews']}")
+        print(f"{n} state={st or 'UNPLANNED'} next={step} waits={task} handle={awaited_handle(rows, n, task)} "
+              f"in_state={mins(s['since'])} since_start={mins((s['first'] or {}).get('ts'))} "
+              f"builds={s['builds']} reviews={s['reviews']}")
     return 0
 
 
@@ -926,6 +973,7 @@ def when(ts):
 def cmd_report(a, primary, sdir):
     rows = iter_ledger_unlocked(sdir)
     names, ready, first, runs = planned(sdir, rows), [], 0, 0
+    global_lines, change_lines = lead_rulings(rows)
     for n in names:
         s = derive(rows, n)
         t0 = (s['first'] or {}).get('ts')
@@ -948,8 +996,12 @@ def cmd_report(a, primary, sdir):
             if os.path.isfile(rpath):
                 for cid, info in read_json(rpath, None)[1].items():
                     print(f"  ruling {cid}={info['outcome']}: {flat(info['reason'])}")
+        for line in change_notes(s, change_lines.get(n, ())):
+            print(line)
+    for line in global_lines:
+        print(line)
     median = f'{statistics.median(ready):g}m' if ready else '-'
-    print(f'total changes={len(names)} model_runs={runs} median_to_ready={median} approved_at_first_review={first}')
+    print(f'total (whole ledger) changes={len(names)} model_runs={runs} median_to_ready={median} approved_at_first_review={first}')
     return 0
 
 
@@ -993,6 +1045,7 @@ def main(argv=None):
     sp = sub.add_parser('next')
     sp.add_argument('change', nargs='?')
     sp.add_argument('--all', action='store_true')
+    sp.add_argument('--direction', action='store_true')
     sub.add_parser('report')
     a = p.parse_args(argv)
     for change in [getattr(a, 'change', None), *getattr(a, 'changes', [])]:

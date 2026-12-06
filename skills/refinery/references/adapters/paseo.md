@@ -30,6 +30,6 @@
   ```
 - **In-session wakeups vs. external status checks**:
   - Inside an active Paseo Lead session, rely on `notifyOnFinish: true` completion wakeups — do **not** spin in tight polling loops.
-  - Use `get_agent_status` strictly on wakeup, restart recovery, or external MCP client inspection.
+  - Use `get_agent_status` on completion wakeup or for external MCP client inspection. On resume after a new session, host restart or usage limit, call it once per handle shown by `flow.py next --direction` ([escalation.md §4](../escalation.md#4-restart)).
 - **Cancellation**: Cancel obsolete runs with `cancel_agent`.
 - **Fresh Reviews**: Always launch a new read-only `create_agent` with the read-only guardrail (`Do NOT edit, create, or delete files...`), the review brief path, `.refinery/review-checklist.md` and the writer's concerns for each review and re-review; `flow.py review` records the dispatch with its `review_sha`.
