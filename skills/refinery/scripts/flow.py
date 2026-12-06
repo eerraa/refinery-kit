@@ -42,7 +42,9 @@ from _git import (  # noqa: E402
     run_git_bytes,
 )
 from _proc import build_command_argv, run_managed_process, sanitize_gate_env  # noqa: E402
-from _review import FULL_HARNESSES, POS_DECISIONS, active_run_slice, infer_family, is_full_sha, resolve_review, sha_eq, writer_families  # noqa: E402
+from _review import (  # noqa: E402
+    FULL_HARNESSES, POS_DECISIONS, active_run_slice, infer_family, is_full_sha, resolve_review, role_kind, sha_eq, writer_families,
+)
 from _state import (  # noqa: E402
     append_event_unlocked,
     iter_ledger_unlocked,
@@ -239,7 +241,7 @@ def load_contract(sdir, change, s):
 def derive(rows, change):
     """Fold the change's rows written by flow.py into its state; rows without a `flow` field never move it."""
     s = dict(state=None, since=None, plan=None, first=None, writer=None, review=None, first_review_sha=None, sha=None,
-             failed=[], findings=[], found=0, builds=0, reviews=0, own=0, at={}, verdicts=[], stop_reason=None)
+             failed=[], findings=[], found=0, builds=0, reviews=0, own=0, at={}, verdicts=[], stop_reason=None, stop_head=None)
     for i, r in enumerate(rows):
         if r.get('ticket') != change or not isinstance(r.get('flow'), str):
             continue
@@ -264,7 +266,7 @@ def derive(rows, change):
             if new == 'STOPPED':
                 s['stop_reason'] = 'second review did not approve'
         elif (ev, verb) == ('BLOCKED', 'stop') and st in LIVE + ('READY',):
-            s['stop_reason'] = r.get('reason')
+            s['stop_reason'], s['stop_head'] = r.get('reason'), r.get('head')
             new = 'STOPPED'
         elif (ev, verb, st) == ('DECISION', 'land', 'READY') and sha_eq(r.get('approved_sha'), s['sha']):
             new = 'PROMOTED'
@@ -471,6 +473,30 @@ def writer_model(a, verb, s, run, run_rows):
     return run.get('lead_model') if a.self else a.model
 
 
+def keep_stopped_tips(primary, spath, slot, rows):
+    if not os.path.isdir(spath):
+        return
+    head = run_git(spath, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}', check=False)
+    tip = run_git(primary, 'show-ref', '--verify', '--hash', f'refs/heads/slot/{slot}', check=False)
+    tips = {result.stdout.strip() for result in (head, tip) if result.returncode == 0}
+    for change in sorted(recorded_changes(rows)):
+        s = derive(rows, change)
+        if s['state'] != 'STOPPED':
+            continue
+        owned = {sha.strip().lower() for sha in (s['sha'], s['stop_head']) if isinstance(sha, str)}
+        for sha in sorted(tips & owned):
+            branch = f'stopped/{change}-{sha[:12]}'
+            ref = f'refs/heads/{branch}'
+            old = run_git(primary, 'show-ref', '--verify', '--hash', ref, check=False)
+            if old.returncode == 0:
+                if old.stdout.strip() != sha:
+                    fail(f'refused: {ref} points to {old.stdout.strip()}, expected {sha}')
+            else:
+                created = run_git(primary, 'branch', '--', branch, sha, check=False)
+                if created.returncode != 0:
+                    fail(f"refused: cannot create {ref}: {(created.stderr or created.stdout).strip()}")
+
+
 def writer_round(a, primary, sdir, verb):
     """start and fix: reserve the slot as `slots.py prepare --reserve` does, then record the writer DISPATCH and brief."""
     want = 'PLANNED' if verb == 'start' else 'REWORK'
@@ -493,6 +519,8 @@ def writer_round(a, primary, sdir, verb):
         base, branch, extra = (a.base, None, []) if verb == 'start' else (s['sha'], s['first'].get('branch'), fix_lines(sdir, s, c))
         if verb == 'fix' and a.slot != s['first'].get('slot'):
             fail(f"refused: fix runs in slot {s['first'].get('slot')}, the only slot that may hold the change's branch {branch}")
+        if verb == 'start':
+            keep_stopped_tips(primary, slot_path(primary, cfg, a.slot), a.slot, rows)
     prep = argparse.Namespace(repo=a.repo, primary=a.primary, slot=a.slot, base=base, ticket=a.change, branch=branch,
                               reserve=True, discard_dirty=False, force_reset_unpromoted=False)
     with contextlib.redirect_stdout(sys.stderr):
@@ -846,6 +874,38 @@ def fix_diff_marks(primary, prev, sha, ids, findings):
     return marks
 
 
+def require_dismissal_links(rows, change, marks, dismiss):
+    if marks == ['fix diff unavailable']:
+        missing = {fid: f'{fid}: {marks[0]}' for fid in dismiss}
+    else:
+        missing = {}
+        for mark in marks:
+            fid = mark.removeprefix('outside fix diff: ').partition(' ')[0]
+            if fid in dismiss:
+                missing[fid] = mark
+    if not missing:
+        return
+
+    prefix = f'repairs {change}: '
+    for row in rows:
+        follow, ruling = row.get('ticket'), row.get('ruling')
+        if ((row.get('event'), row.get('flow')) != ('DECISION', 'rule') or not text(follow) or follow == change
+                or not isinstance(ruling, str) or not ruling.startswith(prefix)):
+            continue
+        suffix = ruling[len(prefix):]
+        match = re.match(r'F[0-9]+', suffix)
+        if (match and match[0] in missing and not suffix[match.end():match.end() + 1].isdigit()
+                and derive(rows, follow)['state'] in LIVE + ('READY', 'PROMOTED')):
+            del missing[match[0]]
+            if not missing:
+                return
+    lines = ['refused: marked dismissals require recorded follow-up links']
+    for fid, mark in missing.items():
+        lines.extend((mark, '  flow.py plan FILE',
+                      f'  flow.py rule "repairs {change}: {fid} <what it repairs>" --change <follow-up id>'))
+    fail('\n'.join(lines))
+
+
 def cmd_verdict(a, primary, sdir):
     with locked(sdir):
         rows = iter_ledger_unlocked(sdir)
@@ -870,6 +930,7 @@ def cmd_verdict(a, primary, sdir):
         if err:
             fail(f'refused: {err}')
         marks = fix_diff_marks(primary, s['first_review_sha'], sha, ids, found) if s['reviews'] == 2 else []
+        require_dismissal_links(rows, a.change, marks, dismiss)
         # Preview holds the same state lock and checks queuing and review provenance without writing.
         if a.dry_run:
             load_queue_unlocked(sdir)
@@ -894,8 +955,18 @@ def cmd_stop(a, primary, sdir):
     if not text(a.reason):
         fail('--reason must be non-empty text')
     with locked(sdir):
-        expect(iter_ledger_unlocked(sdir), a.change, LIVE + ('READY',))
+        rows = iter_ledger_unlocked(sdir)
+        s = expect(rows, a.change, LIVE + ('READY',))
         q_path, q = load_queue_unlocked(sdir)
+        fields = [('ticket', a.change), ('reason', a.reason), ('flow', 'stop')]
+        if s['first']:
+            slot, branch = s['first'].get('slot'), s['first'].get('branch')
+            last = next((r for r in reversed(rows) if r.get('event') == 'DISPATCH' and r.get('slot') == slot
+                         and role_kind(r.get('role')) == 'writer' and not r.get('read_only')), {})
+            if text(slot) and text(branch) and last.get('ticket') == a.change:
+                tip = run_git(primary, 'show-ref', '--verify', '--hash', f'refs/heads/{branch}', check=False)
+                if tip.returncode == 0:
+                    fields.extend((('slot', slot), ('branch', branch), ('head', tip.stdout.strip())))
         freed = [n for n, ls in q['slots'].items() if isinstance(ls, dict) and ls.get('status') == 'IN_PROGRESS'
                  and ls.get('ticket_id') == a.change]
         for n in freed:
@@ -904,7 +975,7 @@ def cmd_stop(a, primary, sdir):
             q['slots'][n].update(status='IDLE', reason=f'flow stop {a.change}')
         if freed:
             write_json(q_path, q)
-        append_event_unlocked(sdir, 'BLOCKED', [('ticket', a.change), ('reason', a.reason), ('flow', 'stop')])
+        append_event_unlocked(sdir, 'BLOCKED', fields)
     print(f"[stop] {a.change} STOPPED released={','.join(freed) or 'none'}")
     return 0
 
@@ -948,13 +1019,33 @@ def awaited_handle(rows, change, task):
     return '-'
 
 
+def charter_revision_path(sdir, digest):
+    if isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest):
+        return os.path.join(sdir, 'charter_revisions', f'{digest}.md')
+    return None
+
+
 def direction(sdir, rows, changes):
     """List verdict paths in review DISPATCH append order, even before the REVIEW row is recorded."""
     path = os.path.join(sdir, 'charter.md')
-    out = ['charter: none']
+    charter = next((r for r in reversed(rows) if (r.get('event'), r.get('flow')) == ('DECISION', 'charter')), None)
+    raw = None
     if os.path.isfile(path):
-        with open(path, encoding='utf-8', errors='replace') as f:
-            out = [f'charter: {path}', *f.read().splitlines()[:12]]
+        with open(path, 'rb') as f:
+            raw = f.read()
+    out = []
+    missing = 'charter: none'
+    if charter is not None:
+        digest = charter.get('charter_sha256')
+        if raw is None or sha256_bytes(raw) != digest:
+            out.append('charter.md differs from the recorded charter')
+            path = charter_revision_path(sdir, digest)
+            raw = matching_bytes(path, digest)
+            missing = f'charter: recorded charter {digest} not found'
+    if raw is None:
+        out.append(missing)
+    else:
+        out.extend([f'charter: {path}', *raw.decode('utf-8', errors='replace').splitlines()[:12]])
     global_lines, change_lines = lead_rulings(rows)
     out.extend(global_lines)
     for n, s in changes.items():
@@ -1011,12 +1102,12 @@ def cmd_charter(a, primary, sdir):
         raw.decode('utf-8')
     except UnicodeDecodeError as e:
         fail(f'{a.file} is not UTF-8 text: {e}')
-    # Record the exact charter bytes in charter.md and the SHA-256 in a charter DECISION.
     path, digest = os.path.join(sdir, 'charter.md'), sha256_bytes(raw)
     with locked(sdir):
         load_queue_unlocked(sdir)
-        write_bytes(path, raw)
+        write_bytes(charter_revision_path(sdir, digest), raw)
         append_event_unlocked(sdir, 'DECISION', [('what', 'flow charter'), ('flow', 'charter'), ('charter_sha256', digest)])
+        write_bytes(path, raw)
     print(f'[charter] {path} sha256={digest}')
     return 0
 

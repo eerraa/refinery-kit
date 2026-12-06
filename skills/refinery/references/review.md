@@ -13,7 +13,7 @@ Follow the review brief's blocking standard.
 
 ## 3. One review, one fix round
 - Review 1 asks all review criteria. REWORK allows one fix in start's slot/mode. Review 2 reads the fix diff and revisits failures and blocking findings. Approval gives READY, otherwise STOPPED.
-- Second-review findings may block anywhere in the change. Preview `verdict` marks with `--dry-run`. Dismiss a new defect outside the fix diff only with `--dismiss Fn:REASON` naming a follow-up planned with `flow.py plan`. Otherwise it blocks.
+- Second-review findings may block anywhere in the change. Preview `verdict` marks with `--dry-run`. For a marked dismissal, give `--dismiss Fn:REASON` and record the follow-up link described in [flow.md](flow.md). Otherwise it blocks.
 - Pass a carried F id only when closed. Lead rulings never defer open carried defects.
 - Both briefs list [test changes](flow.md#test-changes-in-review-briefs). Use a fresh read-only reviewer each time.
 
