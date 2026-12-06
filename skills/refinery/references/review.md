@@ -19,8 +19,8 @@ Follow the review brief's blocking standard.
 
 ## 4. Independence
 - Full (`t3-code`, `paseo`): `flow.py review` requires a known family differing from every writer family. `cp.py` and `slots.py promote` require `family_independent=true`, counting writers through promotion, including rounds after the approving `REVIEW` and the Lead after `--self`.
-- A `read_only` writer-role `DISPATCH` counts in both `writer_families` and writer pairs only with a paired `RECEIPT` naming a full 40-hex `worker_sha` ([SECURITY.md](../../../SECURITY.md)).
-- Degraded (`claude-code`, `codex-cli`, `antigravity`): `family_independent=false`, fresh read-only subagent, never Lead or writer.
+- A `read_only` writer-role `DISPATCH` counts in both `writer_families` and writer pairs only with a paired `RECEIPT` naming a full 40-hex `worker_sha` (see `SECURITY.md` at the repository root).
+- Degraded (`claude-code`, `codex-cli`, `antigravity`): `family_independent=false`. Use a fresh read-only subagent, never the Lead or a writer of the change.
 
 ## 5. Wave commits
 Merge commits matching `git merge-tree --write-tree` need no review. See [land conflicts](escalation.md#1-what-stops-a-change).

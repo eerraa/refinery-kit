@@ -533,35 +533,45 @@ class TestPackagingAndTriggers(unittest.TestCase):
             self.assertNotIn(phrase, chk_low, f'review-checklist.md.tmpl still contains {phrase!r}')
 
     def test_documents_state_allocation_and_limits(self):
-        with open(os.path.join(SKILLS_DIR, 'refinery', 'references', 'escalation.md'), encoding='utf-8') as f:
-            esc = f.read()
+        references = Path(SKILLS_DIR) / 'refinery' / 'references'
+        esc = (references / 'escalation.md').read_text(encoding='utf-8').lower()
+        flow = (references / 'flow.md').read_text(encoding='utf-8').lower()
+        review = (references / 'review.md').read_text(encoding='utf-8').lower()
+        independence = review.split('## 4. independence', 1)[1].split('## 5.', 1)[0]
         sections = {
-            'stop': esc.split('## 1.', 1)[1].split('## 2.', 1)[0].lower(),
-            'allocation': esc.split('## 3.', 1)[1].split('## 4.', 1)[0].lower(),
-            'restart': esc.split('## 4.', 1)[1].lower(),
+            'stop': esc.split('## 1.', 1)[1].split('## 2.', 1)[0],
+            'allocation': esc.split('## 3.', 1)[1].split('## 4.', 1)[0],
+            'restart': esc.split('## 4.', 1)[1],
+            'states': flow.split('## states', 1)[1],
+            'degraded independence': independence.split('- degraded (', 1)[1],
         }
         phrases = {
             'stop': (
-                'never dispatch another model',
-                'recorded `start`, `fix` or `review`',
-                'cannot run or be awaited',
-                'after confirmed end or cancellation',
+                'on any host, run `flow.py stop c --reason text`',
+                'or no eligible reviewer',
+                'known-family roster reviewer',
+                'independent of every writer family',
+                '[degraded eligibility](review.md#4-independence)',
                 'await temporarily unavailable eligible reviewers',
+                'recorded `start`, `fix` or `review`',
+                'cannot run and cannot be awaited',
+                'after confirmed end or cancellation',
+                'never dispatch another model',
+                '[re-plan after any stop](flow.md#states)',
+                "target's new head after land conflicts",
             ),
             'allocation': (
+                '**roster (full hosts)**',
                 'roster priority',
                 'leaving an eligible reviewer',
                 'only `reviewers` with checked reviews',
                 'at least two families',
                 'review (full hosts)',
-                'in `submitted`, take the first available reviewer',
-                'independent of every writer family',
-                'wait if eligible reviewers are temporarily unavailable',
-                'stop if none qualifies',
+                'in `submitted`, take the first available [eligible reviewer]',
                 'in `reviewing`, recover, await or retry the recorded review and model',
                 'draft from the stopped contract',
                 'without partial code',
-                'new id for the next writer in roster order',
+                'for the next writer in roster order',
                 'before recording `fix`',
                 'next available same-family writer in roster order',
                 'on full hosts another family requires a reviewer independent of both writer families',
@@ -582,10 +592,20 @@ class TestPackagingAndTriggers(unittest.TestCase):
                 'retain leases and await confirmed end or cancellation',
                 'dispatch under the same record and model',
             ),
+            'states': (
+                'after any stop, re-plan under a new id',
+                '`plan` refuses the stopped id',
+                'without creating a successor',
+            ),
+            'degraded independence': (
+                'fresh read-only subagent',
+                'never the lead or a writer of the change',
+            ),
         }
         for section, rules in phrases.items():
             for phrase in rules:
-                self.assertIn(phrase, sections[section], f'escalation.md {section} missing {phrase!r}')
+                self.assertIn(phrase, sections[section], f'{section} missing {phrase!r}')
+        self.assertNotIn('cannot run or be awaited', sections['stop'])
 
         adapters_dir = os.path.join(SKILLS_DIR, 'refinery', 'references', 'adapters')
         for fn in ('t3-code.md', 'paseo.md', 'claude-code.md', 'codex-cli.md', 'antigravity.md'):
