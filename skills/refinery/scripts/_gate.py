@@ -109,7 +109,8 @@ def read_gate_receipt(state_dir, tree_sha, config_sha, cmd_sha, *, require_pass=
         or gate.get('setup_error') is not None
         or gate.get('regex_matched') is not True
         or gate.get('unittest_zero_tests') is True
-        or gate.get('test_count') == 0
+        or type(gate.get('test_count')) is not int
+        or gate['test_count'] <= 0
         or gate.get('test_count_error') is not None
         or gate.get('clean_before') is not True
         or gate.get('tracked_clean_after') is not True
@@ -145,14 +146,7 @@ def gate_test_count(checks, output):
     except ValueError as e:
         return None, str(e)
     if pattern is None:
-        summaries = re.findall(r'^Ran ([0-9]+) tests? in ', output, re.M)
-        if not summaries:
-            return None, None
-        try:
-            return int(summaries[-1].lstrip('0') or '0'), None
-        except ValueError:
-            # A positive summary beyond Python's decimal conversion limit still passes the default count check.
-            return None, None
+        return None, 'test count unknown: set checks.gate_count_regex'
     if not pattern.groups:
         return sum(1 for _ in pattern.finditer(output)), None
 
@@ -338,7 +332,8 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
 
     passed = (
         setup_err is None and rc == 0 and not timed_out and regex_matched
-        and clean_before and tracked_clean_after and cleanup_err is None and test_count != 0 and test_count_error is None
+        and clean_before and tracked_clean_after and cleanup_err is None
+        and test_count is not None and test_count > 0 and test_count_error is None
         and log_err is None
     )
     reasons = []

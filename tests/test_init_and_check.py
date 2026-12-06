@@ -255,21 +255,36 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
     def test_render_and_preflight_count_regex_validation(self):
         repo = os.path.join(self.tmp, 'invalid-regex')
         init_repo(repo)
+        count_pattern = r'^OK$'
         answers = {'mode': 'private', 'fast_cmd': 'echo ok', 'gate_cmd': 'echo ok'}
         ans_path = os.path.join(self.tmp, 'answers.json')
 
-        def dry_run(overrides):
+        def dry_run(overrides, *flags):
             with open(ans_path, 'w', encoding='utf-8') as f:
                 json.dump(dict(answers, **overrides), f)
-            return run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--dry-run')
+            return run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--dry-run', *flags)
+
+        missing = 'config.json requires checks.gate_count_regex'
+        count_cases = (
+            ({}, missing),
+            ({'gate_count_regex': None}, missing),
+            ({'gate_count_regex': ' \t '}, missing),
+            ({'gate_count_regex': 1}, 'checks.gate_count_regex must be a regex string or null'),
+            ({'gate_count_regex': '('}, 'invalid checks.gate_count_regex'),
+        )
+        for override, diagnostic in count_cases:
+            with self.subTest(fresh=override):
+                result = dry_run(override)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(diagnostic, result.stderr)
 
         for key, pattern in (('gate_count_regex', '('), ('gate_count_regex', '(a)(b)'), ('skip_regex', '[')):
             with self.subTest(key=key, pattern=pattern):
-                result = dry_run({key: pattern})
+                result = dry_run({'gate_count_regex': count_pattern, key: pattern})
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn(f'checks.{key}', result.stderr)
 
-        preview = dry_run({})
+        preview = dry_run({'gate_count_regex': count_pattern})
         self.assertEqual(preview.returncode, 0, preview.stderr)
         plan = preview.stdout.splitlines()[0].split('=', 1)[1]
         result = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--apply', '--plan-hash', plan)
@@ -279,17 +294,39 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
         cfg_path = os.path.join(repo, '.refinery', 'config.json')
         with open(cfg_path, encoding='utf-8') as f:
             cfg = json.load(f)
-        for pattern in ('(', '(a)(b)'):
-            cfg['checks']['gate_count_regex'] = pattern
+
+        def write_checks(count_answer):
+            cfg['checks'].pop('gate_count_regex', None)
+            cfg['checks'].update(count_answer)
             with open(cfg_path, 'w', encoding='utf-8') as f:
                 json.dump(cfg, f)
-            for flags in ((), ('--bootstrap',)):
+
+        for existing in ({}, {'gate_count_regex': count_pattern}):
+            write_checks(existing)
+            for override, diagnostic in count_cases:
+                with self.subTest(existing=existing, update=override):
+                    result = dry_run(override, '--update')
+                    if existing and not override:
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    else:
+                        self.assertNotEqual(result.returncode, 0, result.stdout)
+                        self.assertIn(diagnostic, result.stderr)
+
+        for pattern, diagnostic in (
+            ({'gate_count_regex': count_pattern}, None),
+            *count_cases,
+            ({'gate_count_regex': '(a)(b)'}, 'checks.gate_count_regex must have at most one capture group'),
+        ):
+            write_checks(pattern)
+            for flags in (('--strict',), ('--bootstrap',)):
                 with self.subTest(flags=flags, pattern=pattern):
                     result = run_py(CHECK_PY, '--repo', repo, '--json', *flags)
-                    self.assertNotEqual(result.returncode, 0)
-                    errors = json.loads(result.stdout)['errors']
-                    self.assertEqual(len(errors), 1, errors)
-                    self.assertIn('checks.gate_count_regex', errors[0])
+                    self.assertEqual(result.returncode, 2 if diagnostic else 0, result.stdout + result.stderr)
+                    report = json.loads(result.stdout)
+                    self.assertEqual(len(report['errors']), int(diagnostic is not None), report)
+                    if diagnostic:
+                        self.assertIn(diagnostic, report['errors'][0])
+                    self.assertEqual(report['warnings'], [])
         result = run_py(CHECK_PY, '--repo', repo, '--reconcile')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -306,6 +343,7 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
             'staging_slot': 'staging',
             'fast_cmd': 'python -B -m unittest',
             'gate_cmd': 'python -B -m unittest -v',
+            'gate_count_regex': r'^Ran ([0-9]+) tests? in ',
         }
         ans_path = os.path.join(self.tmp, 'nostg-ans.json')
         with open(ans_path, 'w', encoding='utf-8') as f:
@@ -355,6 +393,7 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
             'worker_slots': ['w1', 'w2'],
             'fast_cmd': 'python -B -m unittest',
             'gate_cmd': 'python -B -m unittest -v',
+            'gate_count_regex': r'^Ran ([0-9]+) tests? in ',
         }
         ans_path = os.path.join(self.tmp, 'legacy-pinned-stg-ans.json')
         with open(ans_path, 'w', encoding='utf-8') as f:
@@ -438,6 +477,7 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
             'mode': 'team',
             'fast_cmd': 'TODO fill test cmd',
             'gate_cmd': 'pytest',
+            'gate_count_regex': r'(\d+) passed',
         }
         ans_path = os.path.join(self.tmp, 'bad.json')
         with open(ans_path, 'w', encoding='utf-8') as f:
@@ -452,6 +492,7 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
             'mode': 'team',
             'fast_cmd': 'pytest',
             'gate_cmd': 'pytest',
+            'gate_count_regex': r'(\d+) passed',
             'extra_never': '\n'.join(f'- line {i}' for i in range(95)),
         }
         with open(ans_path, 'w', encoding='utf-8') as f:
@@ -462,7 +503,8 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
 
         # Custom nested worktrees_dir generates root .gitignore entry + check --strict before init has 0 traceback!
         with open(ans_path, 'w', encoding='utf-8') as f:
-            json.dump({'repo_name': 'capdemo', 'mode': 'team', 'worktrees_dir': 'custom-wts', 'fast_cmd': 'pytest', 'gate_cmd': 'pytest'}, f)
+            json.dump({'repo_name': 'capdemo', 'mode': 'team', 'worktrees_dir': 'custom-wts',
+                       'fast_cmd': 'pytest', 'gate_cmd': 'pytest', 'gate_count_regex': r'(\d+) passed'}, f)
         r_dry = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--dry-run')
         self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
         self.assertIn('/custom-wts/', r_dry.stdout)
@@ -569,6 +611,7 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
             'worker_slots': ['w1', 'w2'],
             'fast_cmd': 'python -m unittest',
             'gate_cmd': 'python -m unittest -v',
+            'gate_count_regex': r'^Ran ([0-9]+) tests? in ',
             'stacks': ['python'],
         }
         ans_path = os.path.join(self.tmp, 'fit-ans.json')
@@ -697,7 +740,8 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
         repo = os.path.join(self.tmp, 'optional-fast')
         init_repo(repo)
         exclude = os.path.join(repo, '.git', 'info', 'exclude')
-        answers = {'gate_cmd': 'python -m unittest', 'fast_cmd': 'python -m unittest -q'}
+        answers = {'gate_cmd': 'python -m unittest', 'fast_cmd': 'python -m unittest -q',
+                   'gate_count_regex': r'^Ran ([0-9]+) tests? in '}
         _, ops, _, manifest, _ = render._build_plan(repo, exclude, answers, False, [])
         render._apply(repo, ops, manifest)
         cfg_path = os.path.join(repo, '.refinery', 'config.json')
@@ -727,12 +771,13 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
         for fast_answer in (None, '', ' \t'):
             with self.subTest(fast_answer=fast_answer):
                 plan_update({'fast_cmd': fast_answer}, None)
-        fresh = render._normalize_answers({'gate_cmd': answers['gate_cmd']}, repo)
+        fresh = render._normalize_answers({key: answers[key] for key in ('gate_cmd', 'gate_count_regex')}, repo)
         self.assertIsNone(json.loads(render._render_files(fresh, repo)['config.json'])['checks']['fast_cmd'])
 
         def write_checks(**checks):
             with open(cfg_path, 'w', encoding='utf-8') as f:
-                json.dump(dict(cfg, checks=dict(gate_cmd=answers['gate_cmd'], **checks)), f)
+                json.dump(dict(cfg, checks=dict(gate_cmd=answers['gate_cmd'],
+                                                gate_count_regex=answers['gate_count_regex'], **checks)), f)
 
         write_checks()
         plan_update({}, None)
@@ -800,6 +845,7 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
             'worktrees_dir': '.refinery/wt',
             'fast_cmd': 'npm --prefix "web app" run test',
             'gate_cmd': 'pnpm --dir api run ci',
+            'gate_count_regex': r'(\d+) passed',
         }
         ans_path = os.path.join(self.tmp, 'mono-ans.json')
         with open(ans_path, 'w', encoding='utf-8') as f:
@@ -884,6 +930,7 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
             'mode': 'private',
             'fast_cmd': f'{fake_home}/.venv/bin/python -m unittest',
             'gate_cmd': f'{fake_home}/.venv/bin/python -m unittest -v',
+            'gate_count_regex': r'^Ran ([0-9]+) tests? in ',
         }
         priv_ans_path = os.path.join(self.tmp, 'priv-ans.json')
         with open(priv_ans_path, 'w', encoding='utf-8') as f:
@@ -908,6 +955,7 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
             'mode': 'team',
             'fast_cmd': 'python -m unittest',
             'gate_cmd': 'python -m unittest -v',
+            'gate_count_regex': r'^Ran ([0-9]+) tests? in ',
         }
         team_mig_path = os.path.join(self.tmp, 'team-mig-ans.json')
         with open(team_mig_path, 'w', encoding='utf-8') as f:
@@ -936,6 +984,7 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
             'worktrees_dir': '.refinery/worktrees',
             'fast_cmd': 'python -m unittest',
             'gate_cmd': 'python -m unittest -v',
+            'gate_count_regex': r'^Ran ([0-9]+) tests? in ',
         }
         ans_path = os.path.join(self.tmp, 'scan-ans.json')
         with open(ans_path, 'w', encoding='utf-8') as f:
@@ -1059,6 +1108,7 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
                 'repo_name': name, 'mode': mode, 'default_branch': 'main', 'integration_branch': 'main',
                 'worktrees_dir': '.refinery/worktrees', 'worker_slots': ['w1', 'w2'], 'fast_cmd': 'python -c "print(1)"',
                 'gate_cmd': '', 'gate_script': '.refinery/hooks/gate.py', 'gate_success_regex': 'GATE_OK',
+                'gate_count_regex': r'^GATE_OK$',
                 'post_prepare': '.refinery/hooks/post_prepare.py',
             }
             ans_path = os.path.join(self.tmp, f'{name}-ans.json')
@@ -1089,38 +1139,44 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
                 self.assertEqual(snap(sdir), before, f'{mode} {flag}')
         # Match the integration tree under the trusted hook and gate-script digests, without restaging either.
         team, sdir, trusted = repos['team']
+        cfg_path = os.path.join(team, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            team_cfg = json.load(f)
+        del team_cfg['checks']['gate_count_regex']
+        with open(cfg_path, 'w', encoding='utf-8') as f:
+            json.dump(team_cfg, f)
+        git(team, 'commit', '-am', 'Remove the count pattern')
         head = git(team, 'rev-parse', 'HEAD')
         gate = run_py(SLOTS_PY, '--repo', team, 'gate', '--candidate', head, '--base', head, '--ticket', 'T1')
-        self.assertEqual(gate.returncode, 0, gate.stdout + gate.stderr)
-        receipt_path = gate.stdout.strip().split('result=', 1)[1]
+        self.assertEqual(gate.returncode, 2, gate.stdout + gate.stderr)
+        receipt_path = gate.stderr.strip().split('recorded at ', 1)[1]
         shutil.rmtree(trusted)
         with open(receipt_path, encoding='utf-8') as f:
             receipt = json.load(f)
         self.assertIsNone(receipt['test_count'])
+        del receipt['test_count_error']
         legacy = {k: v for k, v in receipt.items() if k != 'test_count'}
-        for record, warn in (
-            (receipt, True),
-            (dict(legacy, unittest_zero_tests=None), True),
-            (dict(legacy, unittest_zero_tests=True), False),
-            (dict(legacy, unittest_zero_tests=False), False),
-            (dict(receipt, cmd_sha='f' * 64), False),
+        missing = 'config.json requires checks.gate_count_regex'
+        for record in (
+            receipt,
+            dict(legacy, unittest_zero_tests=None),
+            dict(legacy, unittest_zero_tests=True),
+            dict(legacy, unittest_zero_tests=False),
+            dict(receipt, cmd_sha='f' * 64),
         ):
             with open(receipt_path, 'w', encoding='utf-8') as f:
                 json.dump(record, f)
             before = snap(sdir)
             result = run_py(CHECK_PY, '--repo', team, '--json')
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            warnings = json.loads(result.stdout)['warnings']
-            if warn:
-                self.assertEqual(len(warnings), 1, warnings)
-                self.assertIn('checks.gate_count_regex', warnings[0])
-            else:
-                self.assertEqual(warnings, [])
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual(report['errors'], [missing])
+            self.assertEqual(report['warnings'], [])
             self.assertEqual(snap(sdir), before)
         with open(receipt_path, 'w', encoding='utf-8') as f:
             json.dump(receipt, f)
         before = snap(sdir)
-        assert_report(run_py(CHECK_PY, '--repo', team, '--bootstrap'), 'bootstrap', 0, [])
+        assert_report(run_py(CHECK_PY, '--repo', team, '--bootstrap'), 'bootstrap', 2, [missing])
         self.assertEqual(snap(sdir), before)
 
         priv, sdir, trusted = repos['private']
@@ -1156,6 +1212,7 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
         cfg_path = os.path.join(priv, '.refinery', 'config.json')
         with open(cfg_path, encoding='utf-8') as f:
             cfg = json.load(f)
+        hook_error = 'private-mode hooks failed trusted hook validation (see the message above)'
         for pp_rel, gs_rel, message in (
             ('.refinery/hooks/post_prepare.py', '.refinery/hooks/gate.txt',
              "refinery: refused: gate_script '.refinery/hooks/gate.txt' extension must be one of ['.ps1', '.py', '.sh']\n"),
@@ -1172,8 +1229,13 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
                 shutil.rmtree(trusted)
             before = snap(sdir)
             r_chk = run_py(CHECK_PY, '--repo', priv, '--strict')
-            assert_report(r_chk, 'strict', 2, ['private-mode hooks failed trusted hook validation (see the message above)'], stderr=message)
+            assert_report(r_chk, 'strict', 2, [hook_error], stderr=message)
             self.assertEqual(snap(sdir), before, pp_rel)
+        del cfg['checks']['gate_count_regex']
+        with open(cfg_path, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f)
+        assert_report(run_py(CHECK_PY, '--repo', priv, '--strict'), 'strict', 2, [hook_error, missing], stderr=message)
+        self.assertEqual(snap(sdir), before)
         if os.name == 'nt':
             os.rmdir(link)
         else:

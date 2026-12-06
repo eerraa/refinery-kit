@@ -49,7 +49,7 @@ Follow [escalation.md §4](escalation.md#4-restart) on a new session, host resta
 
 ## Test changes in review briefs
 
-Both rounds show test counts for the reviewed tree and original base tree after `Read the change with:`. Counts come from passing receipts under the current trusted config and gate command. Missing receipts or counts (including a receipt with only an older summary flag) display as `unknown`.
+Both rounds show test counts for the reviewed tree and original base tree after `Read the change with:`. Counts come from passing receipts under the current trusted config and gate command. A tree without a matching passing receipt with a positive integer count displays as `unknown`.
 
 The lists compare the original base with the reviewed commit. Each shows `none` or up to 50 entries followed by `and N more` for remaining entries. The brief flags possible omissions after Git failures. Weigh this evidence when answering criteria. The evidence alone cannot change the verdict.
 
@@ -75,9 +75,9 @@ After the gate command runs, its combined output replaces `<state>/logs/gate-<re
 
 A log-write `OSError` fails the gate and appears among the failure reasons. There is no `log:` line and any previous log for that key stays in place. The receipt's `setup_error` records the log-write error, or the subsequent setup error if both occur.
 
-Set `checks.gate_success_regex` to require a match in the combined gate output. Set `checks.gate_count_regex` to count tests in that same output. Both match in multiline mode. With one capture group, the last match must capture a non-negative integer. With no groups, the number of matches is the count. Invalid count patterns and missing or invalid captures fail the gate. A zero count fails with `no tests ran` even when the exit code and success regex pass.
+Set `checks.gate_success_regex` to require a match in the combined gate output. The gate requires `checks.gate_count_regex` to count tests in that same output. Both match in multiline mode. With one capture group, the last match must capture a non-negative integer. With no groups, the number of matches is the count. The gate requires a positive count. Invalid count patterns and missing or invalid captures fail the gate. A zero count fails with `no tests ran` even when the exit code and success regex pass.
 
-With the count regex absent, null or blank, the last `Ran N test(s) in ...` summary supplies the count. Without a summary the count is unknown and other gate checks decide. Runtime preflight warns when an integration-head receipt under the current config and command has no count and the regex is unset. Receipts expose `test_count` as an integer or `null` (unknown or provisional). Count failures and receipts with `unittest_zero_tests: true` cannot be reused. An existing blank count pattern may require a fresh gate after upgrading from a version that included the blank string in the digest.
+When the gate command runs with the count regex absent, null or blank, the gate fails with `test count unknown: set checks.gate_count_regex`. Bootstrap and strict preflight both require the pattern. Receipts expose `test_count` as an integer or `null` (unknown or provisional). Reuse requires a matching passing receipt with a positive integer count, including receipts that recorded a positive count from the former built-in summary. Receipts with a count error or `unittest_zero_tests: true` are rejected. Adding a pattern changes the config digest.
 
 ## States
 

@@ -177,7 +177,7 @@ class TestCheckConfiguration(unittest.TestCase):
         for name in ('profile.md', 'worker-envelope.md', 'review-checklist.md'):
             (self.ref / name).touch()
         self.cfg = {'schema_version': 1, 'mode': 'private', 'worker_slots': ['w1'],
-                    'checks': {'fast_cmd': 'echo ok', 'gate_cmd': 'echo ok'}}
+                    'checks': {'fast_cmd': 'echo ok', 'gate_cmd': 'echo ok', 'gate_count_regex': '^ok$'}}
         patch = mock.patch.multiple(
             check,
             parse_git_version=mock.Mock(return_value=((2, 50), 'git version 2.50')),
@@ -222,26 +222,27 @@ class TestCheckConfiguration(unittest.TestCase):
                                                 self.assertIn(snippet, diagnostic)
 
     def test_blank_patterns_and_invalid_skip_preflight(self):
-        absent = _trust.compute_gate_cmd_sha(self.cfg)
+        count_pattern = self.cfg['checks']['gate_count_regex']
+        absent_checks = {key: value for key, value in self.cfg['checks'].items() if key != 'gate_count_regex'}
+        absent = _trust.compute_gate_cmd_sha(dict(self.cfg, checks=absent_checks))
         for pattern in ('', ' \t '):
             with self.subTest(pattern=pattern):
-                patterns = dict.fromkeys(('gate_count_regex', 'skip_regex'), pattern)
-                for answers, existing in ((dict(self.cfg['checks'], **patterns), None),
-                                          (self.cfg['checks'], {'checks': patterns})):
+                for answers, existing in ((dict(self.cfg['checks'], skip_regex=pattern), None),
+                                          (absent_checks, {'checks': {'gate_count_regex': count_pattern, 'skip_regex': pattern}})):
                     normalized = render._normalize_answers(answers, os.fspath(self.root), existing_cfg=existing)
                     config = json.loads(render._render_files(normalized, os.fspath(self.root))['config.json'])
-                    for key in patterns:
-                        self.assertIsNone(config['checks'][key])
-                with mock.patch.dict(self.cfg['checks'], patterns):
+                    self.assertEqual(config['checks']['gate_count_regex'], count_pattern)
+                    self.assertIsNone(config['checks']['skip_regex'])
+                with mock.patch.dict(self.cfg['checks'], gate_count_regex=pattern, skip_regex=pattern):
                     self.assertEqual(_trust.compute_gate_cmd_sha(self.cfg), absent)
-                    self.assertEqual(_gate.gate_test_count(self.cfg['checks'], 'Ran 0 tests in 0s'), (0, None))
-                    self.assertEqual(_gate.gate_test_count(self.cfg['checks'], 'no unittest summary'), (None, None))
-                    with mock.patch.object(check, 'find_gate_receipt', return_value={'test_count': None}) as find:
-                        self.assertTrue(check.run_checks(self.root, None, bootstrap=True)['ok'])
-                        report = check.run_checks(self.root, None)
-                        self.assertTrue(report['ok'], report)
-                        self.assertIn('has no test count', report['warnings'][0])
-                        self.assertEqual(find.call_args.args[-1], absent)
+                    for output in ('Ran 0 tests in 0s', 'no unittest summary'):
+                        self.assertEqual(_gate.gate_test_count(self.cfg['checks'], output),
+                                         (None, 'test count unknown: set checks.gate_count_regex'))
+                    for bootstrap in (True, False):
+                        report = check.run_checks(self.root, None, bootstrap=bootstrap)
+                        self.assertFalse(report['ok'], report)
+                        self.assertEqual(report['errors'], ['config.json requires checks.gate_count_regex'])
+                        self.assertEqual(report['warnings'], [])
 
         hooks = self.ref / 'hooks'
         hooks.mkdir()
@@ -297,6 +298,7 @@ class TestGateRuntime(unittest.TestCase):
         answers.write_text(json.dumps({
             'mode': 'private', 'worker_slots': ['w1'], 'post_prepare': '.refinery/hooks/prepare.py',
             'fast_cmd': 'python -c "print(1)"', 'gate_cmd': 'python -c "print(1)"', 'gate_timeout_seconds': 1,
+            'gate_count_regex': r'^1$',
         }), encoding='utf-8')
         render_args = ('--repo', os.fspath(repo), '--answers', os.fspath(answers))
         preview = run_py(RENDER_PY, *render_args, '--dry-run')
@@ -359,7 +361,7 @@ class TestGateLogs(unittest.TestCase):
         ref = Path(self.repo) / '.refinery'
         cfg_path = ref / 'config.json'
         cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
-        cfg['checks'].update(gate_cmd='python -B gate_output.py', gate_count_regex=' \t ')
+        cfg['checks']['gate_cmd'] = 'python -B gate_output.py'
         cfg['hooks']['post_prepare'] = '.refinery/hooks/prepare.py'
         (ref / 'hooks').mkdir()
         self.commit({

@@ -51,7 +51,8 @@ def git(cwd, *args):
     return p.stdout.strip()
 
 
-def make_team_repo(parent_dir, name='demo', integration_branch='main', gate_cmd=None, gate_regex=None, worktrees_dir='.refinery/worktrees', post_prepare=None):
+def make_team_repo(parent_dir, name='demo', integration_branch='main', gate_cmd=None, gate_regex=None,
+                   worktrees_dir='.refinery/worktrees', post_prepare=None, count_regex=r'^Ran ([0-9]+) tests? in '):
     repo = os.path.join(parent_dir, name)
     os.makedirs(repo)
     git(repo, 'init', '-b', 'main')
@@ -76,6 +77,7 @@ def make_team_repo(parent_dir, name='demo', integration_branch='main', gate_cmd=
         'fast_cmd': 'python -B -m unittest test_app.py',
         'gate_cmd': gate_cmd or 'python -B -m unittest test_app.py -v',
         'gate_success_regex': gate_regex if gate_regex is not None else r'\bOK\b',
+        'gate_count_regex': count_regex,
         'gate_definition_globs': ['test_app.py'],
         'post_prepare': post_prepare,
     }
@@ -275,8 +277,9 @@ class TestSlotsAndPromotion(unittest.TestCase):
         sib_root = os.path.join(self.tmp, 'sibdemo-refinery-worktrees')
         self.assertEqual([e for e in os.listdir(sib_root) if e.startswith('.g-')], [])
 
-    def test_gate_uses_last_unittest_summary(self):
+    def test_gate_requires_a_count_pattern(self):
         repo = make_team_repo(self.tmp, gate_cmd='python -B gate_output.py')
+        sdir = self._bootstrap_and_start(repo)
         cfg_path = os.path.join(repo, '.refinery', 'config.json')
         with open(cfg_path, encoding='utf-8') as f:
             cfg = json.load(f)
@@ -284,17 +287,17 @@ class TestSlotsAndPromotion(unittest.TestCase):
         with open(cfg_path, 'w', encoding='utf-8') as f:
             json.dump(cfg, f)
         git(repo, 'commit', '-am', 'Keep the count key absent')
-        sdir = self._bootstrap_and_start(repo)
         base = git(repo, 'rev-parse', 'HEAD')
-        for label, script, count, code, regex_matched, reasons in (
+        count_error = 'test count unknown: set checks.gate_count_regex'
+        for label, script, code, regex_matched, reasons in (
             ('zero last', "print('Ran 1 test in 0s\\nOK'); print('Ran 0 tests in 0s', file=sys.stderr); print('noise\\n'*21, file=sys.stderr)",
-             0, 0, True, 'no tests ran'),
+             0, True, count_error),
             ('positive last', "print('Ran 0 tests in 0s\\nRan 1 test in 0s\\nOK')",
-             1, 0, True, ''),
+             0, True, count_error),
             ('no summary', "print('prefix Ran 0 tests in 0s\\nRan 0 tests without timing\\nOK')",
-             None, 0, True, ''),
+             0, True, count_error),
             ('exit and regex failure', "print('Ran 0 tests in 0s\\nNO TESTS RAN'); sys.exit(5)",
-             0, 5, False, "exit_code=5; gate_success_regex '\\\\bOK\\\\b' not matched; no tests ran"),
+             5, False, "exit_code=5; gate_success_regex '\\\\bOK\\\\b' not matched; " + count_error),
         ):
             with self.subTest(label=label):
                 with open(os.path.join(repo, 'gate_output.py'), 'w', encoding='utf-8') as f:
@@ -303,17 +306,15 @@ class TestSlotsAndPromotion(unittest.TestCase):
                 git(repo, 'commit', '-m', label)
                 sha = git(repo, 'rev-parse', 'HEAD')
                 r = run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', sha, '--base', base, '--ticket', 'T1')
-                self.assertEqual(r.returncode, 2 if reasons else 0, r.stdout + r.stderr)
-                if reasons:
-                    self.assertIn(f'({reasons}); recorded at ', r.stderr)
-                    path = r.stderr.strip().split('recorded at ', 1)[1]
-                else:
-                    path = r.stdout.strip().split('result=', 1)[1]
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn(f'({reasons}); recorded at ', r.stderr)
+                path = r.stderr.strip().split('recorded at ', 1)[1]
                 with open(path, encoding='utf-8') as f:
                     receipt = json.load(f)
                 self.assertEqual(receipt['exit_code'], code)
                 self.assertIs(receipt['regex_matched'], regex_matched)
-                self.assertEqual(receipt['test_count'], count)
+                self.assertIsNone(receipt['test_count'])
+                self.assertEqual(receipt['test_count_error'], count_error)
                 self.assertNotIn('unittest_zero_tests', receipt)
                 self.assertTrue(os.path.samefile(os.path.dirname(path), os.path.join(sdir, 'gates')))
 
@@ -351,7 +352,7 @@ class TestSlotsAndPromotion(unittest.TestCase):
             ('(a)(b)', 'OK', '', 0, False, None, ['checks.gate_count_regex must have at most one capture group']),
             (no_capture, 'SKIP', '', 5, False, 0, ['exit_code=5', 'gate_success_regex', 'no tests ran']),
             (capture, 'Passed: 3\nOK', '', 124, True, 3, ['timed_out', 'exit_code=124']),
-            (None, 'OK', '', 0, False, None, []),
+            (None, 'OK', '', 0, False, None, ['test count unknown: set checks.gate_count_regex']),
         ):
             with self.subTest(pattern=pattern, out=out, err=err):
                 checks['gate_count_regex'] = pattern
@@ -693,6 +694,7 @@ class TestSlotsAndPromotion(unittest.TestCase):
             'gate_cmd': '',
             'gate_script': '.refinery/hooks/gate.py',
             'gate_success_regex': r'GATE_ENV_AND_SDK_OK',
+            'gate_count_regex': r'^GATE_ENV_AND_SDK_OK$',
             'post_prepare': '.refinery/hooks/post_prepare.py',
         }
         ans_path = os.path.join(self.tmp, 'junc-ans.json')
@@ -906,21 +908,33 @@ class TestSlotsAndPromotion(unittest.TestCase):
         os.makedirs(os.path.dirname(path))
         passing = {'schema_version': 1, 'tree_sha': tree_sha, 'config_sha': cfg_sha, 'cmd_sha': cmd_sha, 'exit_code': 0,
                    'timed_out': False, 'setup_error': None, 'regex_matched': True, 'clean_before': True,
-                   'tracked_clean_after': True, 'cleanup_error': None}
+                   'tracked_clean_after': True, 'cleanup_error': None, 'test_count': 1}
+        missing_count = {key: value for key, value in passing.items() if key != 'test_count'}
         for label, rec, accepted in (
-            ('absent', passing, True),
-            ('no unittest summary', dict(passing, unittest_zero_tests=None), True),
-            ('positive unittest summary', dict(passing, unittest_zero_tests=False), True),
+            ('positive integer', passing, True),
+            ('null', dict(passing, test_count=None), False),
+            ('missing', missing_count, False),
+            ('boolean', dict(passing, test_count=True), False),
+            ('string', dict(passing, test_count='1'), False),
+            ('float', dict(passing, test_count=1.0), False),
+            ('zero', dict(passing, test_count=0), False),
+            ('negative', dict(passing, test_count=-1), False),
+            ('no unittest summary', dict(missing_count, unittest_zero_tests=None), False),
+            ('positive unittest summary', dict(missing_count, unittest_zero_tests=False), False),
             ('zero unittest summary', dict(passing, unittest_zero_tests=True), False),
+            ('count error', dict(passing, test_count_error='failed to count'), False),
             ('false', dict(passing, state_tampered=False, tampered_reasons=[]), True),
             ('true', dict(passing, state_tampered=True, tampered_reasons=['git/hooks']), True),
             ('true and failed', dict(passing, state_tampered=True, tampered_reasons=['git/hooks'], exit_code=1), False),
         ):
             with open(path, 'w', encoding='utf-8') as f:
                 json.dump(rec, f)
-            gate_path, err = ref_gate.check_gate_receipt(sdir, tree_sha, cfg_sha, cmd_sha)
+            gate_path, receipt, err = ref_gate.read_gate_receipt(sdir, tree_sha, cfg_sha, cmd_sha, require_pass=True)
             self.assertEqual(gate_path, path, label)
             self.assertEqual(err is None, accepted, (label, err))
+            self.assertEqual(receipt, rec if accepted else None, label)
+            self.assertEqual(ref_gate.read_gate_receipt(sdir, tree_sha, cfg_sha, cmd_sha, require_pass=False),
+                             (path, rec, None), label)
 
     def test_cleanup_walk_never_follows_links(self):
         from unittest import mock
@@ -1117,6 +1131,7 @@ class TestSlotsAndPromotion(unittest.TestCase):
             name='concdemo',
             gate_cmd='python -c "import time; time.sleep(0.5); print(\'OK\')"',
             gate_regex=r'\bOK\b',
+            count_regex=r'^OK$',
         )
         sdir = self._bootstrap_and_start(repo)
         h0 = git(repo, 'rev-parse', 'HEAD')
@@ -1256,7 +1271,8 @@ class TestSlotsAndPromotion(unittest.TestCase):
                 for decoy_name in ('git.exe', 'pwsh.exe', 'not_on_path_tool.exe'):
                     shutil.copyfile(where_exe, os.path.join(decoy_cwd, decoy_name))
 
-            shim_repo = make_team_repo(self.tmp, name='shimdemo', gate_cmd='fake_node_gate --prefix "R&D" run test', gate_regex=r'SHIM_OK --prefix "R&D" run test')
+            shim_repo = make_team_repo(self.tmp, name='shimdemo', gate_cmd='fake_node_gate --prefix "R&D" run test',
+                                       gate_regex=r'SHIM_OK --prefix "R&D" run test', count_regex=r'^SHIM_OK ')
             self._bootstrap_and_start(shim_repo)
             sh_head = git(shim_repo, 'rev-parse', 'HEAD')
             shim_env = {k: v for k, v in os.environ.items() if k.lower() != 'nodefaultcurrentdirectoryinexepath'}
@@ -1974,6 +1990,7 @@ class TestSlotsAndPromotion(unittest.TestCase):
             self.tmp,
             name='untracked_post',
             gate_cmd='python -c "open(\'gate_artifact.tmp\', \'w\').write(\'ok\'); print(\'OK\')"',
+            count_regex=r'^OK$',
             gate_regex=r'\bOK\b',
         )
         self._bootstrap_and_start(repo2)
@@ -2413,6 +2430,7 @@ class TestSlotsAndPromotion(unittest.TestCase):
             'gate_cmd': '',
             'gate_script': '.refinery/hooks/gate.py',
             'gate_success_regex': r'GATE_OK',
+            'gate_count_regex': r'^GATE_OK_V1$',
             'post_prepare': '.refinery/hooks/post_prepare.py',
         }
         ans_path = os.path.join(self.tmp, 'priv-no-anchor-ans.json')
@@ -2666,6 +2684,7 @@ class TestSlotsAndPromotion(unittest.TestCase):
             'gate_cmd': '',
             'gate_script': '.refinery/hooks/gate.py',
             'gate_success_regex': r'GATE_OK',
+            'gate_count_regex': r'^GATE_OK$',
         }
         ans_path = os.path.join(self.tmp, 'priv-hook-val-ans.json')
         with open(ans_path, 'w', encoding='utf-8') as f:

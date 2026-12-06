@@ -95,6 +95,7 @@ class TestEndToEndGitLifecycle(unittest.TestCase):
             'fast_cmd': 'python -B -m unittest discover -s tests',
             'gate_cmd': 'python -B -W error -m unittest discover -s tests -v',
             'gate_success_regex': r'\bOK\b',
+            'gate_count_regex': r'^Ran ([0-9]+) tests? in ',
             'stacks': ['python'],
         })
         r_dry = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--dry-run')
