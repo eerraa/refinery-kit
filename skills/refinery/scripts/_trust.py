@@ -58,8 +58,13 @@ def gate_at_submit_enabled(cfg):
     return val
 
 
-def compile_check_regex(checks, key):
+def check_regex_value(checks, key):
     value = checks.get(key)
+    return None if isinstance(value, str) and not value.strip() else value
+
+
+def compile_check_regex(checks, key):
+    value = check_regex_value(checks, key)
     if value is None:
         return None
     if not isinstance(value, str):
@@ -71,6 +76,10 @@ def compile_check_regex(checks, key):
     if key == 'gate_count_regex' and pattern.groups > 1:
         raise ValueError(f'checks.{key} must have at most one capture group')
     return pattern
+
+
+def gate_timeout_seconds(checks):
+    return int(checks.get('gate_timeout_seconds') or 900)
 
 
 def validate_hook_relpath(rel_path, label='hook'):
@@ -233,6 +242,7 @@ def compute_gate_cmd_sha(cfg, post_prepare_sha='', gate_script_sha=''):
         'gate_success_regex': checks.get('gate_success_regex'),
         'post_prepare_sha': post_prepare_sha or '',
     }
-    if checks.get('gate_count_regex') is not None:
-        payload['gate_count_regex'] = checks['gate_count_regex']
+    count_regex = check_regex_value(checks, 'gate_count_regex')
+    if count_regex is not None:
+        payload['gate_count_regex'] = count_regex
     return sha256_bytes(json.dumps(payload, sort_keys=True).encode('utf-8'))

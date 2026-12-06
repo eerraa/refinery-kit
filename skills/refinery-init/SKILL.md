@@ -20,6 +20,8 @@ Scaffold or safely update a repository's `.refinery/` workflow kit using **Inver
 - **Bare repo guard**: If `discover.py` reports a bare repository, STOP unless the user supplies an explicit `--primary <checkout-path>`.
 
 ## Phase 1 — Automated Discovery (Read-Only)
+The kit scripts require Python 3.10 or later on the host, regardless of the project's language.
+
 1. Run `discover.py` against the target repository (do not load the script source into context; inspect its compact JSON stdout only):
    ```bash
    python3 "<skill-dir>/scripts/discover.py" --repo "<target-repo>" --json
@@ -27,7 +29,8 @@ Scaffold or safely update a repository's `.refinery/` workflow kit using **Inver
    *(On Windows, use `py -3` if `python3` is unavailable.)*
 2. Inspect the JSON output for:
    - `git_ok` (must be Git ≥ 2.38), `is_bare`, `primary_checkout`, `default_branch`, `current_branch`, `tracked_refinery_files`, `existing_refinery`.
-   - Detected stack, candidate `fast_cmd` and `gate_cmd` (from `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `Makefile`, CI workflows).
+   - Detected stacks, `fast_candidates`, `gate_candidates`, and CI hints. Discovery reads Makefiles and reports `build_steps` and `gate_definition_globs` for Make, CMake, and meson.
+   - `submodules` flags a root `.gitmodules` file. Fresh gate worktrees have no initialized submodules. If the build needs them, initialize them in `post_prepare` or the gate script.
    - Detected `scanner_collisions` and `has_primary_node_modules` (if present, read [references/scanner-collisions.md](references/scanner-collisions.md) before Q2).
    - Existing `AGENTS.md` / `CLAUDE.md`.
 
@@ -37,7 +40,7 @@ Read [references/interview-guide.md](references/interview-guide.md) when clarify
 2. **Worktree placement** *(ask when `has_primary_node_modules` is true, `scanner_collisions` are unproven, or `mode == private` with colliding tools)*: sibling `../<repo>-refinery-worktrees` + harness extra-dir guidance (recommended for JS/TS with `<primary>/node_modules` or unexcludable scanners) vs nested `.refinery/worktrees`.
 3. **Integration branch**: promote directly onto `<default_branch>` or a dedicated integration branch (e.g., `dev`)?
 4. **Worker slot count**: number of parallel worker slots (`w1..wN`, default `2`).
-5. **Checks & gate**: confirm `fast_cmd`, the gate command or script, timeout, and optional success, count and skip patterns. Choose `gate_count_regex` from a cold run with registered tests that must pass with a positive count and a run with no tests registered that must fail. For CTest, use `--no-tests=error --output-on-failure` and a no-group pattern that counts passed-test lines. An all-skipped run still prints `out of N`. If the runner prints no usable line, use a project wrapper as `checks.gate_script` (see the interview guide).
+5. **Checks & gate**: confirm the fast command, gate, and optional success, count, and skip patterns. Set the gate timeout to about twice the measured time for a cold build and test. Commands run without a shell and setup rejects standalone shell operators. Use a `.py` wrapper as `checks.gate_script` for multiple steps. See the interview guide for choosing and checking the test count pattern.
 6. **Exclusive heavy/bench lock**: none (default) or a named exclusive lock (e.g., `heavy-build`, `gpu-bench`)?
 7. **Optional bootstrap hook**: none (default) or relative path under `.refinery/hooks/post_prepare.*` for post-checkout slot setup (venv/env link)?
 

@@ -30,6 +30,8 @@ The lists compare the original base with the reviewed commit. Each shows `none` 
 - **Changed test and build definitions** are added, modified or deleted paths matching `gate_definition_globs`, using the same pattern rules as contract scope.
 - **New skip or disable markers** are added lines in test files or changed test and build definitions matching `checks.skip_regex`. The default matches `skip`, `xfail`, `expectedfailure`, `#if 0`, the `DISABLED_` prefix, and the CTest properties `DISABLED` and `WILL_FAIL`, case-insensitively.
 
+Unset or blank skip patterns use the default markers. Preflight rejects invalid skip patterns. A review brief that encounters one uses the default markers and reports the fallback.
+
 A test file is a path in a `test` or `tests` directory or a filename starting with `test` or ending in `_test.<ext>`, `.test.<ext>` or `.spec.<ext>`. Each list shows `none` when empty or up to 50 entries followed by `and N more` for any remaining entries.
 
 ## `--self`
@@ -42,11 +44,17 @@ All changes READY. Gate receipts under `<state>/gates/` are keyed by the candida
 
 ## Isolated gate results
 
+If a gate can outlast the Lead's shell timeout, run `flow.py submit` or `flow.py land` in the background and wait for the command to finish before moving on. `checks.gate_timeout_seconds` (default 900) applies to the gate command and separately to each `post_prepare` invocation in the gate, in `slots.py prepare` (also used by `start` and `fix`), and when `slots.py init` creates a slot.
+
+The gate, `slots.py promote`, and `check.py --reconcile` wait up to 10800 seconds for `.gate.lock`. `flow.py land` and `flow.py stop` wait up to 10800 seconds for `.land.lock`, which `land` holds during its gate.
+
+When a gate command launches, its full combined output replaces `<state>/logs/gate-<receipt key>.log`. The receipt retains its 20-line output tail. A failure before command launch leaves an existing log for the key in place. On a failure with a new log, `slots.py gate` and `flow.py land` print `log: <path>` on stderr before the gate failure line. `flow.py submit` prints it on stdout before the `gate: <receipt>` line.
+
 `slots.py gate` and the isolated gates run by `flow.py submit` and `flow.py land` apply `checks.gate_count_regex` to the same combined output as `gate_success_regex`, with multiline matching. With one capture group the last match must capture a non-negative integer. With no groups the number of matches is the count. Missing captures, invalid patterns, and zero counts fail the gate. Zero adds `no tests ran` to the failure reasons even when the command exits successfully and the success regex matches.
 
-With the key absent or null, the last `Ran N test(s) in ...` line provides the count. A zero count still fails. Without a summary the count is unknown and the other gate checks decide. Runtime preflight warns when an integration-head receipt under the current config and command shows no count and `checks.gate_count_regex` is unset.
+With the key absent, null, or blank, the last `Ran N test(s) in ...` line provides the count. A zero count still fails. Without a summary the count is unknown and the other gate checks decide. Runtime preflight warns when an integration-head receipt under the current config and command shows no count and `checks.gate_count_regex` is unset.
 
-New receipts record `test_count` as an integer or `null` (unknown or provisional). Receipts for count failures and legacy receipts with `unittest_zero_tests: true` cannot be reused. The command digest includes a configured count regex. Leaving it unset or null preserves the prior command digest.
+New receipts record `test_count` as an integer or `null` (unknown or provisional). Receipts for count failures and legacy receipts with `unittest_zero_tests: true` cannot be reused. The command digest includes a nonblank count regex. An existing blank pattern can require another gate run because earlier versions included the blank string in the digest.
 
 ## States
 

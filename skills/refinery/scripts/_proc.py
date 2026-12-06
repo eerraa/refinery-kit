@@ -95,6 +95,25 @@ def _win_batch_cmdline(argv):
     return ' '.join(parts)
 
 
+def _split_command(raw):
+    argv = shlex.split(raw, posix=(os.name != 'nt'))
+    if os.name == 'nt':
+        argv = [a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in ('"', "'") else a for a in argv]
+    return argv
+
+
+def shell_operator_error(key, command):
+    if isinstance(command, str):
+        try:
+            argv = _split_command(command.strip())
+        except ValueError:
+            return None
+        if {'&&', '||', '|', ';', '&', '>', '>>', '<'}.intersection(argv):
+            return (f'checks.{key} contains a shell operator. Commands run without a shell. '
+                    'Use checks.gate_script for a several-step gate (a .py wrapper also runs on Windows).')
+    return None
+
+
 def build_command_argv(cmd, env=None):
     if isinstance(cmd, list):
         argv = [str(x) for x in cmd if str(x)]
@@ -102,9 +121,7 @@ def build_command_argv(cmd, env=None):
         raw = str(cmd or '').strip()
         if not raw:
             fail('empty gate command')
-        argv = shlex.split(raw, posix=(os.name != 'nt'))
-        if os.name == 'nt':
-            argv = [a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in ('"', "'") else a for a in argv]
+        argv = _split_command(raw)
     if not argv:
         fail('empty gate command')
     if argv[0] in ('python', 'python3'):

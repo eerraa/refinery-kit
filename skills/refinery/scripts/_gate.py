@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 import re
+import sys
 import time
 import uuid
 
@@ -13,6 +14,7 @@ from _fs import (
     now,
     safe_cleanup_temp_worktree,
     sha256_bytes,
+    write_bytes,
     write_json,
 )
 from _git import resolve_repo_context, run_git
@@ -22,6 +24,7 @@ from _trust import (
     JOURNAL_FILENAME,
     compile_check_regex,
     compute_gate_cmd_sha,
+    gate_timeout_seconds,
     load_trusted_governance,
     load_trusted_hooks,
     resolve_worktrees_dir,
@@ -29,7 +32,7 @@ from _trust import (
 )
 
 
-def gate_lock(state_dir, timeout=60.0):
+def gate_lock(state_dir, timeout=10800):
     return file_lock(os.path.join(state_dir, '.gate.lock'), timeout=timeout)
 
 
@@ -197,7 +200,7 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
     sdir = state_dir_of(primary)
 
     # Hold .gate.lock BEFORE loading governance, checking journal, or verifying hooks (strict .gate.lock -> .cp.lock).
-    with gate_lock(sdir, timeout=10800):
+    with gate_lock(sdir):
         cfg, cfg_sha, gov_ref = load_trusted_governance(primary, allow_uncommitted_team=False)
         with locked(sdir):
             load_queue_unlocked(sdir)
@@ -236,7 +239,7 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
         ticket_shas = parse_ticket_map(ticket, tickets, primary, cand_sha)
 
         gate_regex = checks.get('gate_success_regex')
-        gate_timeout = int(checks.get('gate_timeout_seconds') or 900)
+        gate_timeout = gate_timeout_seconds(checks)
         heavy_lock_name = cfg.get('heavy_lock')
 
         wt_root = resolve_worktrees_dir(primary, cfg)
@@ -260,6 +263,7 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
         regex_matched = True
         setup_err = None
         cleanup_err = None
+        log_err = log_path = None
         created_stat = None
 
         try:
@@ -273,7 +277,7 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
                 setup_err = f'git worktree add failed: {(p_add.stderr or p_add.stdout).strip()[:400]}'
             else:
                 if pp_path:
-                    h_rc, h_out, h_err, h_to = run_managed_process(build_script_argv(pp_path, env=gate_env), cwd=tmp_wt, timeout=300, capture=True, env=gate_env)
+                    h_rc, h_out, h_err, h_to = run_managed_process(build_script_argv(pp_path, env=gate_env), cwd=tmp_wt, timeout=gate_timeout, capture=True, env=gate_env)
                     if h_to or h_rc != 0:
                         setup_err = f'post_prepare hook failed (exit {h_rc}): {(h_err or h_out).strip()[:400]}'
                 if setup_err is None:
@@ -291,6 +295,14 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
                         with lock_ctx:
                             rc, out, err, timed_out = run_managed_process(argv, cwd=tmp_wt, timeout=gate_timeout, capture=True, env=gate_env)
                         output = out + '\n' + err
+                        key = os.path.splitext(os.path.basename(result_path))[0]
+                        path = os.path.join(sdir, 'logs', f'gate-{key}.log')
+                        try:
+                            write_bytes(path, output.encode('utf-8'))
+                        except OSError as e:
+                            log_err = f'cannot write gate log {path}: {e}'
+                        else:
+                            log_path = path
 
                         post_tracked = [l for l in run_git(tmp_wt, 'status', '--porcelain', '--untracked-files=no', env=gate_env).stdout.splitlines() if l.strip()]
                         tracked_clean_after = (len(post_tracked) == 0 and run_git(tmp_wt, 'rev-parse', 'HEAD', env=gate_env).stdout.strip() == cand_sha)
@@ -316,7 +328,7 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
             'exit_code': rc, 'timed_out': timed_out, 'regex_matched': regex_matched,
             'test_count': test_count,
             'clean_before': clean_before, 'tracked_clean_after': tracked_clean_after,
-            'setup_error': setup_err,
+            'setup_error': setup_err or log_err,
             'cleanup_error': cleanup_err, 'duration_s': duration_s,
             'recorded_at': now(), 'output_tail': (output or '').strip().splitlines()[-20:],
         }
@@ -327,6 +339,7 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
     passed = (
         setup_err is None and rc == 0 and not timed_out and regex_matched
         and clean_before and tracked_clean_after and cleanup_err is None and test_count != 0 and test_count_error is None
+        and log_err is None
     )
     reasons = []
     if not passed:
@@ -346,11 +359,14 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
             reasons.append('no tests ran')
         if test_count_error is not None:
             reasons.append(test_count_error)
+        if log_err:
+            reasons.append(log_err)
     return {
         'passed': passed,
         'reasons': reasons,
         'record': record,
         'result_path': result_path,
+        'log_path': log_path,
         'cand_sha': cand_sha,
         'base_sha': base_sha,
         'ticket_shas': ticket_shas,
@@ -361,6 +377,8 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
 def run_gate(args):
     res = execute_gate(args.repo, args.primary, args.candidate, args.base, ticket=args.ticket, tickets=args.tickets)
     if not res['passed']:
+        if res['log_path']:
+            print(f"log: {res['log_path']}", file=sys.stderr)
         fail(f"gate FAILED for {res['cand_sha'][:12]} ({'; '.join(res['reasons'])}); recorded at {res['result_path']}")
 
     print(

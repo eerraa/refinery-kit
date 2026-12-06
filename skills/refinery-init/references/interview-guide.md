@@ -16,11 +16,15 @@ Keep the interview to **one concise message** covering only unresolved decisions
 
 ## Checks and test evidence
 
-Confirm the fast command, gate command or script, and timeout. Optional `gate_success_regex` matches a known success line, for example `^(?:OK|PASS)$` when the runner prints one of those lines. Select a `gate_count_regex` by checking one cold run with tests registered (must pass with a positive count) and one run with no tests registered (must fail). Use one capture group for a numeric summary or zero groups to count matching lines.
+The kit scripts require Python 3.10 or later on the host for projects of any language. Discovery reads Makefiles, `CMakeLists.txt`, and `meson.build` at the root and one level down. Use `build_steps` for the ordered commands from the repository root, and include the discovered `gate_definition_globs` in the review evidence. A true `submodules` field flags a root `.gitmodules` file. Fresh gate worktrees have no initialized submodules, so initialize any the build needs in the `post_prepare` hook or the gate script.
+
+Confirm the fast command and the gate command or script. Set `gate_timeout_seconds` to about twice the measured time for a cold build and test. Commands run without a shell, and setup rejects standalone operators (`&&`, `||`, `|`, `;`, `&`, `>`, `>>`, `<`), even when quoted. For several steps, set `checks.gate_script` to a `.py` wrapper under `.refinery/hooks/` that runs them in order and propagates failures. This also works on Windows without `sh`.
+
+Optional `gate_success_regex` matches a known success line, for example `^(?:OK|PASS)$` when the runner prints one of those lines. Select a `gate_count_regex` by checking one cold run with tests registered (must pass with a positive count) and one run with no tests registered (must fail). Use one capture group for a numeric summary or zero groups to count matching lines.
 
 For CTest, include `--no-tests=error --output-on-failure` and use a no-group pattern for individual passed-test lines, such as `^[ \t]*[0-9]+/[0-9]+[ \t]+Test[ \t]+#[0-9]+:.*[ \t]Passed\b`. An all-skipped run still prints an `out of N` summary. If the runner prints no usable line, use a project wrapper as `checks.gate_script` to run the tests and emit a count from the runner's results.
 
-The flat answers `gate_count_regex` and `skip_regex` render under `checks` and carry forward on `--update` unless you supply a replacement. When the count key is absent or null, the gate checks the last unittest summary and otherwise leaves the count unknown. Set `skip_regex` for project-specific skip or disable markers in review briefs. Use `gate_definition_globs` to include build and runner definitions in that review evidence.
+The flat answers `gate_count_regex` and `skip_regex` render under `checks` and carry forward on `--update` unless you supply a replacement. Blank patterns render as null. When the count pattern is unset, the gate checks the last unittest summary and otherwise leaves the count unknown. Set `skip_regex` for project-specific skip or disable markers in review briefs.
 
 ## Re-Run (`--update`) Rules
 - Inspect existing `.refinery/config.json` and `.refinery/.manifest.json` via `discover.py`.
