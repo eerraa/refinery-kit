@@ -169,7 +169,7 @@ class TestCheckConfiguration(unittest.TestCase):
             resolve_repo_context=mock.Mock(return_value={'primary': os.fspath(self.root)}),
             load_trusted_governance=mock.Mock(return_value=(self.cfg, 'configsha', 'private-primary')),
             run_git=mock.Mock(return_value=subprocess.CompletedProcess([], 0, '')),
-            load_queue_unlocked=mock.Mock(),
+            load_queue_unlocked=mock.Mock(return_value=(os.fspath(state / 'QUEUE.json'), {'slots': {}})),
             list_worktrees=mock.Mock(return_value=[{'path': os.fspath(slot)}]),
             find_checked_out_worktree_for_branch=mock.Mock(return_value=None),
         )
