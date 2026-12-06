@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Unit tests for discover.py, render.py, and check.py (stacks, collisions, private mode, manifest --update)."""
+import hashlib
 import json
 import os
+from pathlib import Path
 import shutil
 import stat
 import subprocess
@@ -129,7 +131,7 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
             # Literal ${{ github.sha }} must render verbatim without Template.substitute failure
             'fast_cmd': 'python3 -c "print(\'${{ github.sha }}\')"',
             'gate_cmd': 'python3 -m unittest discover -s tests',
-            'stacks': ['python'],
+            'stacks': ['python', 'typescript', 'rust', 'go'],
             'gate_count_regex': r'^Ran ([0-9]+) tests? in ',
             'skip_regex': r'(?i)^(?:disabled|off):',
         }
@@ -160,6 +162,30 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
             cfg = json.load(f)
         self.assertIn('${{ github.sha }}', cfg['checks']['fast_cmd'])
 
+        checklist_path = Path(repo, '.refinery', 'review-checklist.md')
+        checklist = checklist_path.read_text(encoding='utf-8')
+        self.assertEqual(checklist.splitlines()[:6], [
+            '# Where to look in pyapp',
+            '',
+            'The review brief states when a finding blocks, and each point below blocks only through a criterion or invariant of the contract.',
+            '',
+            '1. **Interfaces**. Public functions, file formats, command-line flags or wire formats changed without matching callers and tests.',
+            '2. **Test integrity** (package.json, pyproject.toml, Makefile). Removed or weakened tests, skip or disable markers, '
+            'or runner configuration that lets `python3 -m unittest discover -s tests` pass without running the tests.',
+        ])
+        self.assertEqual(checklist.splitlines()[6],
+                         "3. **Scope**. Edits outside the contract's `scope`, or leftover debug code or files.")
+        self.assertEqual([line.split(':', 1)[0] for line in checklist.splitlines()[7:]],
+                         ['4. **JS/TS Hygiene**', '5. **Python Hygiene**', '6. **Rust Hygiene**', '7. **Go Hygiene**'])
+
+        # Simulate an unedited checklist from the previous template.
+        manifest_path = Path(repo, '.refinery', '.manifest.json')
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        old_checklist = '# Review Checklist: pyapp\n\n## Blocking Defect Classes\n'
+        checklist_path.write_text(old_checklist, encoding='utf-8')
+        manifest['files'][checklist_path.name] = hashlib.sha256(old_checklist.encode()).hexdigest()
+        manifest_path.write_text(json.dumps(manifest), encoding='utf-8')
+
         # check.py --bootstrap passes BEFORE state/ exists; --strict fails before slots.py init
         self.assertEqual(run_py(CHECK_PY, '--repo', repo, '--bootstrap').returncode, 0)
         self.assertNotEqual(run_py(CHECK_PY, '--repo', repo, '--strict').returncode, 0)
@@ -187,6 +213,23 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
             updated_cfg = json.load(f)
         self.assertEqual(updated_cfg['checks']['gate_cmd'], 'pytest -v')
         self.assertEqual({key: updated_cfg['checks'][key] for key in patterns}, patterns)
+
+        regenerated = checklist.replace('python3 -m unittest discover -s tests', 'pytest -v')
+        self.assertEqual(checklist_path.read_text(encoding='utf-8'), regenerated)
+
+        custom = regenerated + '\n## Team checklist\n'
+        checklist_path.write_text(custom, encoding='utf-8')
+        for options, expected in (((), custom), (('--replace', checklist_path.name), regenerated)):
+            with self.subTest(replace=bool(options)):
+                args = ('--repo', repo, '--answers', ans_path, '--update', *options)
+                plan = run_py(RENDER_PY, *args, '--dry-run')
+                self.assertEqual(plan.returncode, 0, plan.stderr)
+                if not options:
+                    self.assertIn('PRESERVED_CUSTOMIZED=profile.md,review-checklist.md', plan.stdout)
+                plan_hash = next(line.split('=', 1)[1] for line in plan.stdout.splitlines() if line.startswith('PLAN_HASH='))
+                applied = run_py(RENDER_PY, *args, '--apply', '--plan-hash', plan_hash)
+                self.assertEqual(applied.returncode, 0, applied.stderr)
+                self.assertEqual(checklist_path.read_text(encoding='utf-8'), expected)
 
         # Topology change refused while active slot lease exists
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'init').returncode, 0)

@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Tests for flow.py: contract, state machine, verbs, and acceptance of a flow change by slots.py gate and promote."""
+import argparse
+from contextlib import redirect_stdout
 import datetime
 import hashlib
 import importlib.util
+import io
 import json
 import os
+from pathlib import Path
 import shutil
 import stat
 import subprocess
@@ -12,6 +16,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REF_SCRIPTS = os.path.join(REPO_ROOT, 'skills', 'refinery', 'scripts')
@@ -29,6 +34,18 @@ APP_SUB = APP + '\n\ndef sub(a, b):\n    return a - b\n'
 TESTS = 'import unittest\nimport app\n\n\nclass T(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(app.add(1, 2), 3)\n'
 SUB_TEST = '\n    def test_sub(self):\n        self.assertEqual(app.sub(5, 7), -2)\n'
 NEG_TEST = '\n    def test_sub_negative(self):\n        self.assertEqual(app.sub(1, 4), -3)\n'
+
+REVIEW_ANSWERS = [
+    'Answer each listed id exactly once, judging each on its own. Unlisted ids are refused.',
+    'Answer fail only for a demonstrated violation of what the id asks. Show a criterion the reviewed commit breaks '
+    'or, on second review, a carried criterion still broken or a carried finding still open.',
+    'For fail, name the clause by kind and id (criterion R2, requirement Q1, invariant I2), the trigger (input or steps), '
+    "and the expected and observed outcomes. For a regression, also give the base commit's outcome. "
+    'That evidence suffices. Give a source location (file:line) when there is one.',
+    'Answer uncertain when the stated cases hold but the contract leaves a relevant case undecided '
+    '(such as an input, limit or format). Naming that case suffices as evidence. The Lead rules on each uncertain. '
+    'Otherwise answer pass.',
+]
 
 
 def _rmtree_force(path):
@@ -829,6 +846,9 @@ class TestFlow(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0, label)
             self.assertIn(needle, r.stderr, label)
             self.assertEqual(self.snap(), before, label)
+            dry = self.flow('verdict', 'C1', '--dry-run', '--file', path, *rules)
+            self.assertEqual((dry.returncode, dry.stdout, dry.stderr), (r.returncode, r.stdout, r.stderr), label)
+            self.assertEqual(self.snap(), before, label)
         self.assertFalse(os.path.exists(os.path.join(self.sdir, 'verdicts')))
 
         # A fail ruling on an uncertain answer fails the criterion: REWORK.
@@ -880,6 +900,100 @@ class TestFlow(unittest.TestCase):
         self.assertEqual(ready[:2], ['charter: none', f'C1 state=READY slot=w1 sha={sha2}'])
         self.assertEqual(ready[2:-1], pending[2:-1])
         self.assertEqual(ready[-1].split()[:5], ['C1', 'state=READY', 'next=land', 'waits=-', 'handle=-'])
+
+    def test_verdict_fix_diff_and_dry_run(self):
+        self.plan(scope=['**'])
+        self.start()
+        sha1 = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST, 'old name.txt': 'rename me\n'})
+        self.ok(self.flow('submit', 'C1', '--sha', sha1))
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+
+        def verdict_args(sha, ids, locations):
+            path = self.json_file({
+                'review_sha': sha,
+                'answers': [{'id': i, 'answer': 'pass', 'evidence': ''} for i in ids],
+                'findings': [{'location': loc, 'trigger': 'input', 'consequence': 'incorrect'} for loc in locations],
+                'notes': [],
+            })
+            return ('verdict', 'C1', '--file', path)
+
+        def state_files():
+            return {path.relative_to(self.sdir): (path.read_bytes(), path.stat().st_mtime_ns)
+                    for path in Path(self.sdir).rglob('*') if path.is_file() and path.name != '.cp.lock'}
+
+        first = verdict_args(sha1, ['R1', 'R2', 'R3'], ['unchanged.py:4'])
+        before = state_files()
+        r = self.flow(*first, '--dismiss', 'F2:only one finding', '--dry-run')
+        real = self.flow(*first, '--dismiss', 'F2:only one finding')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('names no finding of this verdict file', r.stderr)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (real.returncode, real.stdout, real.stderr))
+        self.assertEqual(state_files(), before)
+
+        for filename, corrupted, message in (
+            ('QUEUE.json', b'{}', 'is not a Refinery queue'),
+            ('MERGE_LEDGER.jsonl', before[Path('MERGE_LEDGER.jsonl')][0] +
+             b'{"event":"REVIEW","task_id":"C1-r1"}\n', 'duplicate REVIEW verdict'),
+        ):
+            with self.subTest(filename=filename):
+                fixture = Path(self.sdir, filename)
+                original = fixture.read_bytes()
+                try:
+                    fixture.write_bytes(corrupted)
+                    corrupted_state = state_files()
+                    r = self.flow(*first, '--dry-run')
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertEqual(r.stdout, '')
+                    self.assertIn(message, r.stderr)
+                    self.assertEqual(state_files(), corrupted_state)
+                finally:
+                    fixture.write_bytes(original)
+        before = state_files()
+        r = self.ok(self.flow(*first, '--dry-run'))
+        self.assertEqual(r.stdout.splitlines(), ['[verdict] (dry run) C1 REWORK -> REWORK findings=F1'])
+        self.assertEqual(state_files(), before)
+        self.assertEqual(self.ok(self.flow(*first)).stdout.splitlines(), ['[verdict] C1 REWORK -> REWORK findings=F1'])
+
+        self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER))
+        git(self.w1, 'mv', 'old name.txt', 'new name.txt')
+        os.mkdir(os.path.join(self.w1, 'src'))
+        sha2 = self.commit({'test_app.py': TESTS + SUB_TEST + NEG_TEST, 'src/fixed.py': '# changed\n'})
+        self.ok(self.flow('submit', 'C1', '--sha', sha2))
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+
+        second = verdict_args(sha2, ['F1'], [
+            'test_app.py:12', 'app.py:2', r' ./src\fixed.py:3 ', 'old name.txt:1, app.py:2',
+            'app.py:2, test_app.py:12', r'C:\repo\test_app.py:5', ':9', 'strange\tname.py:2',
+            'new name.txt:1',
+        ])
+        marks = ['outside fix diff: F3 app.py', 'outside fix diff: F6 app.py',
+                 'outside fix diff: F7 C:/repo/test_app.py', 'outside fix diff: F8 ',
+                 r'outside fix diff: F9 "strange\tname.py"']
+        all_findings = ','.join(f'F{i}' for i in range(2, 11))
+        before = state_files()
+        r = self.ok(self.flow(*second, '--dry-run'))
+        self.assertEqual(r.stdout.splitlines(), [f'[verdict] (dry run) C1 REWORK -> STOPPED findings={all_findings}', *marks])
+        self.assertEqual(state_files(), before)
+
+        dismissals = [arg for i in range(2, 11) for arg in ('--di', f'F{i}:planned follow-up')]
+        r = self.flow(*second, '--d', 'F2:ambiguous')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('ambiguous option: --d could match --dismiss, --dry-run', r.stderr)
+        r = self.ok(self.flow(*second, *dismissals, '--dry-run'))
+        self.assertEqual(r.stdout.splitlines(), ['[verdict] (dry run) C1 APPROVED -> READY', *marks])
+        self.assertEqual(state_files(), before)
+
+        flow = _load('_flow_fix_diff', 'flow.py')
+        args = argparse.Namespace(change='C1', file=second[-1], rule=[], dismiss=dismissals[1::2], dry_run=True)
+        out = io.StringIO()
+        with mock.patch.object(flow, 'run_git_bytes', return_value=subprocess.CompletedProcess([], 1)), redirect_stdout(out):
+            self.assertEqual(flow.cmd_verdict(args, self.repo, self.sdir), 0)
+        self.assertEqual(out.getvalue().splitlines(), ['[verdict] (dry run) C1 APPROVED -> READY', 'fix diff unavailable'])
+        self.assertEqual(state_files(), before)
+
+        r = self.ok(self.flow(*second))
+        self.assertEqual(r.stdout.splitlines(), [f'[verdict] C1 REWORK -> STOPPED findings={all_findings}', *marks])
+        self.assertEqual(self.rows()[-1]['findings'], all_findings.split(','))
 
     # A6
 
@@ -1058,7 +1172,7 @@ class TestFlow(unittest.TestCase):
             want = standard + req + (['Invariants of this contract:', *(f'- I{i}: {t}' for i, t in enumerate(inv, 1))]
                                      if inv else ['Invariants of this contract: none stated.'])
             self.assertEqual(lines[at:at + len(want)], want)
-            self.assertTrue(lines[at - 1].startswith('evidence (file:line and why).'), lines[at - 1])
+            self.assertEqual(lines[at - len(REVIEW_ANSWERS):at], REVIEW_ANSWERS)
             self.assertTrue(lines[at + len(want)].startswith('Return only this JSON object'), lines[at + len(want)])
             return lines
 
@@ -1072,7 +1186,8 @@ class TestFlow(unittest.TestCase):
         self.start()
         sha = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST})
         self.ok(self.flow('submit', 'C1', '--sha', sha))
-        brief('C1', invariants, requirements)
+        first_lines = brief('C1', invariants, requirements)
+        self.assertFalse(any(line.startswith('The first review read') for line in first_lines))
         finding = {'location': 'app.py:5', 'trigger': 'sub(1, True)', 'consequence': 'returns 0 instead of refusing a bool'}
         path = self.json_file({'review_sha': sha, 'notes': [], 'findings': [finding],
                                'answers': [{'id': 'R1', 'answer': 'pass', 'evidence': ''},
@@ -1084,6 +1199,11 @@ class TestFlow(unittest.TestCase):
         self.ok(self.flow('submit', 'C1', '--sha', sha2))
         lines = brief('C1', invariants, requirements)
         self.assertIn('Ids to answer: R2, F1', lines)
+        self.assertEqual(lines[5],
+                         f'The first review read {sha} and failed it. Read the difference between the two commits. '
+                         'Answer a carried criterion id for the whole criterion in the contract in force. If that id is absent, '
+                         'answer pass and cite its removal. A carried F id passes when its recorded defect no longer exists '
+                         'in the reviewed commit, wherever it was fixed.')
         self.assertEqual(len([ln for ln in lines if ln.startswith((f'The first review read {sha}', 'F ids are blocking findings'))]), 2)
 
         # Without invariants, the key absent (C2) or the list empty (C3), the brief says none are stated.
@@ -2050,8 +2170,7 @@ class TestFlow(unittest.TestCase):
             'Removed test files: none',
             'Changed test and build definitions: none',
             'New skip or disable markers: none',
-            'Answer each listed id exactly once with pass, fail or uncertain; a fail or uncertain needs',
-            'evidence (file:line and why). Ids that are not listed are refused; the Lead rules on each uncertain.',
+            *REVIEW_ANSWERS,
         ])
         inv_at = rev1_lines.index('Invariants of this contract:')
         findings_block = '\n'.join(rev1_lines[at:inv_at])

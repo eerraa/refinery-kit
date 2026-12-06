@@ -52,7 +52,7 @@ Read [flow.md](references/flow.md). Run `next` for each change's allowed verb an
 - `start C --slot S --base REF (--model M | --self)`: reserve slot, write brief (none for `--self`), dispatch.
 - `submit C --sha SHA`: check slot, scope, tests and gate (`checks.fast_cmd` if `checks.gate_at_submit` is `false`).
 - `review C --model M`: write brief; dispatch fresh read-only reviewer (brief, checklist, writer concerns).
-- `verdict C --file F [--rule ID=pass|fail:REASON]... [--dismiss Fn:REASON]...`: record reviewer JSON, rulings and dismissals.
+- `verdict C --file F [--rule ID=pass|fail:REASON]... [--dismiss Fn:REASON]... [--dry-run]`: record reviewer JSON, rulings and dismissals.
 - `fix C --slot S (--model M | --self)`: one fix round in start's slot and mode.
 - `land C...`: promote READY changes (reuses matching tree receipt; merges and gates a new tree).
 - `stop C --reason TEXT`: stop a live or READY change and free its slot.
