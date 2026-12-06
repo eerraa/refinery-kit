@@ -1210,9 +1210,9 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
         with open(codex_path, encoding='utf-8') as f:
             codex_doc = f.read()
         self.assertNotIn('--probe-git-write', codex_doc)
-        self.assertIn('PREFLIGHT', codex_doc)
+        self.assertIn('during preflight', codex_doc.lower())
         self.assertIn('git rev-parse --git-dir', codex_doc)
-        self.assertIn('STOP', codex_doc)
+        self.assertIn('if the probe fails, stop the run', codex_doc.lower())
 
         init_dir = os.path.join(REPO_ROOT, 'skills', 'refinery-init')
         for rel in ('SKILL.md', os.path.join('references', 'interview-guide.md'), os.path.join('references', 'scanner-collisions.md')):
