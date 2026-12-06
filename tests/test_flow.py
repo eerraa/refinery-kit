@@ -902,6 +902,13 @@ class TestFlow(unittest.TestCase):
         self.assertEqual(ready[-1].split()[:5], ['C1', 'state=READY', 'next=land', 'waits=-', 'handle=-'])
 
     def test_verdict_fix_diff_and_dry_run(self):
+        Path(self.repo, '.gitmodules').write_text(
+            '[submodule "vendor-lib"]\n\tpath = vendor-lib\n'
+            '\turl = https://example.invalid/vendor-lib\n\tignore = all\n', encoding='utf-8',
+        )
+        git(self.repo, 'add', '.gitmodules')
+        git(self.repo, 'update-index', '--add', '--cacheinfo', f'160000,{self.base},vendor-lib')
+        git(self.repo, 'commit', '-m', 'fixture: ignore vendor submodule')
         self.plan(scope=['**'])
         self.start()
         sha1 = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST, 'old name.txt': 'rename me\n'})
@@ -957,25 +964,29 @@ class TestFlow(unittest.TestCase):
         self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER))
         git(self.w1, 'mv', 'old name.txt', 'new name.txt')
         os.mkdir(os.path.join(self.w1, 'src'))
+        git(self.w1, 'update-index', '--cacheinfo', f'160000,{sha1},vendor-lib')
         sha2 = self.commit({'test_app.py': TESTS + SUB_TEST + NEG_TEST, 'src/fixed.py': '# changed\n'})
         self.ok(self.flow('submit', 'C1', '--sha', sha2))
         self.ok(self.flow('review', 'C1', '--model', REVIEWER))
 
+        self.assertNotIn('vendor-lib', git(self.repo, 'diff', '--name-only', sha1, sha2, '--').splitlines())
+        changed = git(self.repo, 'diff', '--name-only', '--ignore-submodules=none', sha1, sha2, '--').splitlines()
+        self.assertIn('vendor-lib', changed)
         second = verdict_args(sha2, ['F1'], [
             'test_app.py:12', 'app.py:2', r' ./src\fixed.py:3 ', 'old name.txt:1, app.py:2',
             'app.py:2, test_app.py:12', r'C:\repo\test_app.py:5', ':9', 'strange\tname.py:2',
-            'new name.txt:1',
+            'new name.txt:1', 'vendor-lib:1',
         ])
         marks = ['outside fix diff: F3 app.py', 'outside fix diff: F6 app.py',
                  'outside fix diff: F7 C:/repo/test_app.py', 'outside fix diff: F8 ',
                  r'outside fix diff: F9 "strange\tname.py"']
-        all_findings = ','.join(f'F{i}' for i in range(2, 11))
+        all_findings = ','.join(f'F{i}' for i in range(2, 12))
         before = state_files()
         r = self.ok(self.flow(*second, '--dry-run'))
         self.assertEqual(r.stdout.splitlines(), [f'[verdict] (dry run) C1 REWORK -> STOPPED findings={all_findings}', *marks])
         self.assertEqual(state_files(), before)
 
-        dismissals = [arg for i in range(2, 11) for arg in ('--di', f'F{i}:planned follow-up')]
+        dismissals = [arg for i in range(2, 12) for arg in ('--di', f'F{i}:planned follow-up')]
         r = self.flow(*second, '--d', 'F2:ambiguous')
         self.assertEqual(r.returncode, 2)
         self.assertIn('ambiguous option: --d could match --dismiss, --dry-run', r.stderr)
@@ -1309,11 +1320,21 @@ class TestFlow(unittest.TestCase):
         self.ok(self.flow('review', 'C2', '--model', REVIEWER))
         fields = self.next_fields('C2')
         self.assertEqual((fields['state'], fields['next'], fields['waits']), ('REVIEWING', 'verdict', 'C2-r1'))
+
+        def record_handle(task, handle):
+            self.ok(run_py(CP_PY, self.sdir, 'event', 'DECISION', 'what=handle', 'ticket=C2',
+                           f'task_id={task}', f'handle={handle}'))
+            result = self.next_fields('C2')
+            return result['state'], result['waits'], result['handle']
+
+        self.assertEqual(record_handle('C2-r1', 'review-host-task'), ('REVIEWING', 'C2-r1', 'review-host-task'))
         reviewing = self.ok(self.flow('next', 'C2', '--direction')).stdout.splitlines()
         self.assertEqual(reviewing[:2], ['charter: none', f'C2 state=REVIEWING slot=w1 sha={sha}'])
         self.assertEqual(len(reviewing), 3)
         self.ok(self.verdict('C2', sha, [('R1', 'fail', 'app.py:5 wrong'), ('R2', 'pass', ''), ('R3', 'pass', '')]))
         self.ok(self.flow('fix', 'C2', '--slot', 'w1', '--model', WRITER))
+        self.assertEqual(record_handle('C2-w2', 'fix-host-task'), ('FIXING', 'C2-w2', 'fix-host-task'))
+        self.assertEqual(record_handle('C2-w2', '-'), ('FIXING', 'C2-w2', '-'))
 
         def age(ticket, verb, minutes):
             path = os.path.join(self.sdir, 'MERGE_LEDGER.jsonl')
@@ -2121,8 +2142,8 @@ class TestFlow(unittest.TestCase):
             'status: READY or BLOCKED',
             'commit: for READY, the full 40-hex SHA of the slot HEAD. For BLOCKED, the full SHA of the last commit made this round or none.',
             'tests: the command and result of the last check you ran. For BLOCKED before any check, give not run.',
-            'concerns: every failing check, unmet criterion or mismatch seen, including those judged acceptable, or none',
-            'For BLOCKED, also give what blocks you and the last step finished in concerns.',
+            'concerns: every failing check, unmet criterion or mismatch seen, including those judged acceptable, or none. '
+            'For BLOCKED, also what blocks you and the last step finished.',
         ]
         self.assertEqual(start_lines[:-4], [
             '# Writer brief: change C1, task C1-w1',

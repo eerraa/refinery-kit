@@ -131,6 +131,7 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
             # Literal ${{ github.sha }} must render verbatim without Template.substitute failure
             'fast_cmd': 'python3 -c "print(\'${{ github.sha }}\')"',
             'gate_cmd': 'python3 -m unittest discover -s tests',
+            'gate_definition_globs': ['package.json', 'pyproject.toml', 'Makefile', '**/*.mk'],
             'stacks': ['python', 'typescript', 'rust', 'go'],
             'gate_count_regex': r'^Ran ([0-9]+) tests? in ',
             'skip_regex': r'(?i)^(?:disabled|off):',
@@ -162,6 +163,14 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
             cfg = json.load(f)
         self.assertIn('${{ github.sha }}', cfg['checks']['fast_cmd'])
 
+        profile = Path(repo, '.refinery', 'profile.md').read_text(encoding='utf-8')
+        self.assertEqual(
+            profile.splitlines()[2],
+            'Repository-specific workflow deltas for `pyapp`. Core invariants live in the `refinery` skill; '
+            'worker contract lives in `.refinery/worker-envelope.md`. The review brief states when a finding blocks. '
+            '`.refinery/review-checklist.md` says where reviewers look.',
+        )
+
         checklist_path = Path(repo, '.refinery', 'review-checklist.md')
         checklist = checklist_path.read_text(encoding='utf-8')
         self.assertEqual(checklist.splitlines()[:6], [
@@ -170,7 +179,8 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
             'The review brief states when a finding blocks, and each point below blocks only through a criterion or invariant of the contract.',
             '',
             '1. **Interfaces**. Public functions, file formats, command-line flags or wire formats changed without matching callers and tests.',
-            '2. **Test integrity** (package.json, pyproject.toml, Makefile). Removed or weakened tests, skip or disable markers, '
+            '2. **Test integrity** (`package.json, pyproject.toml, Makefile, **/*.mk`). '
+            'Removed or weakened tests, skip or disable markers, '
             'or runner configuration that lets `python3 -m unittest discover -s tests` pass without running the tests.',
         ])
         self.assertEqual(checklist.splitlines()[6],
