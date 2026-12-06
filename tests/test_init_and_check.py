@@ -130,6 +130,8 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
             'fast_cmd': 'python3 -c "print(\'${{ github.sha }}\')"',
             'gate_cmd': 'python3 -m unittest discover -s tests',
             'stacks': ['python'],
+            'gate_count_regex': r'^Ran ([0-9]+) tests? in ',
+            'skip_regex': r'(?i)^(?:disabled|off):',
         }
         ans_path = os.path.join(self.tmp, 'ans.json')
         with open(ans_path, 'w', encoding='utf-8') as f:
@@ -166,6 +168,8 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
         prof_path = os.path.join(repo, '.refinery', 'profile.md')
         with open(prof_path, 'a', encoding='utf-8') as f:
             f.write('\n## Custom Team Section\n- Keep me.\n')
+        patterns = {key: answers.pop(key) for key in ('gate_count_regex', 'skip_regex')}
+        self.assertEqual({key: cfg['checks'][key] for key in patterns}, patterns)
         answers['fast_cmd'] = 'pytest -q'
         answers['gate_cmd'] = 'pytest -v'
         with open(ans_path, 'w', encoding='utf-8') as f:
@@ -182,6 +186,7 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
         with open(os.path.join(repo, '.refinery', 'config.json'), encoding='utf-8') as f:
             updated_cfg = json.load(f)
         self.assertEqual(updated_cfg['checks']['gate_cmd'], 'pytest -v')
+        self.assertEqual({key: updated_cfg['checks'][key] for key in patterns}, patterns)
 
         # Topology change refused while active slot lease exists
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'init').returncode, 0)
@@ -193,6 +198,47 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
         r_topo = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--dry-run', '--update')
         self.assertNotEqual(r_topo.returncode, 0)
         self.assertIn('active leases', r_topo.stderr)
+
+    def test_render_and_preflight_count_regex_validation(self):
+        repo = os.path.join(self.tmp, 'invalid-regex')
+        init_repo(repo)
+        answers = {'mode': 'private', 'fast_cmd': 'echo ok', 'gate_cmd': 'echo ok'}
+        ans_path = os.path.join(self.tmp, 'answers.json')
+
+        def dry_run(overrides):
+            with open(ans_path, 'w', encoding='utf-8') as f:
+                json.dump(dict(answers, **overrides), f)
+            return run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--dry-run')
+
+        for key, pattern in (('gate_count_regex', '('), ('gate_count_regex', '(a)(b)'), ('skip_regex', '[')):
+            with self.subTest(key=key, pattern=pattern):
+                result = dry_run({key: pattern})
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(f'checks.{key}', result.stderr)
+
+        preview = dry_run({})
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        plan = preview.stdout.splitlines()[0].split('=', 1)[1]
+        result = run_py(RENDER_PY, '--repo', repo, '--answers', ans_path, '--apply', '--plan-hash', plan)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = run_py(SLOTS_PY, '--repo', repo, 'init')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        cfg_path = os.path.join(repo, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+        for pattern in ('(', '(a)(b)'):
+            cfg['checks']['gate_count_regex'] = pattern
+            with open(cfg_path, 'w', encoding='utf-8') as f:
+                json.dump(cfg, f)
+            for flags in ((), ('--bootstrap',)):
+                with self.subTest(flags=flags, pattern=pattern):
+                    result = run_py(CHECK_PY, '--repo', repo, '--json', *flags)
+                    self.assertNotEqual(result.returncode, 0)
+                    errors = json.loads(result.stdout)['errors']
+                    self.assertEqual(len(errors), 1, errors)
+                    self.assertIn('checks.gate_count_regex', errors[0])
+        result = run_py(CHECK_PY, '--repo', repo, '--reconcile')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_render_drops_staging_slot_and_updates_legacy_config(self):
         repo = os.path.join(self.tmp, 'nostg-init')
@@ -911,6 +957,42 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
             for flag in ('--strict', '--bootstrap'):
                 assert_report(run_py(CHECK_PY, '--repo', repo, flag), flag[2:], 0, [])
                 self.assertEqual(snap(sdir), before, f'{mode} {flag}')
+        # Match the integration tree under the trusted hook and gate-script digests, without restaging either.
+        team, sdir, trusted = repos['team']
+        head = git(team, 'rev-parse', 'HEAD')
+        gate = run_py(SLOTS_PY, '--repo', team, 'gate', '--candidate', head, '--base', head, '--ticket', 'T1')
+        self.assertEqual(gate.returncode, 0, gate.stdout + gate.stderr)
+        receipt_path = gate.stdout.strip().split('result=', 1)[1]
+        shutil.rmtree(trusted)
+        with open(receipt_path, encoding='utf-8') as f:
+            receipt = json.load(f)
+        self.assertIsNone(receipt['test_count'])
+        legacy = {k: v for k, v in receipt.items() if k != 'test_count'}
+        for record, warn in (
+            (receipt, True),
+            (dict(legacy, unittest_zero_tests=None), True),
+            (dict(legacy, unittest_zero_tests=True), False),
+            (dict(legacy, unittest_zero_tests=False), False),
+            (dict(receipt, cmd_sha='f' * 64), False),
+        ):
+            with open(receipt_path, 'w', encoding='utf-8') as f:
+                json.dump(record, f)
+            before = snap(sdir)
+            result = run_py(CHECK_PY, '--repo', team, '--json')
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            warnings = json.loads(result.stdout)['warnings']
+            if warn:
+                self.assertEqual(len(warnings), 1, warnings)
+                self.assertIn('checks.gate_count_regex', warnings[0])
+            else:
+                self.assertEqual(warnings, [])
+            self.assertEqual(snap(sdir), before)
+        with open(receipt_path, 'w', encoding='utf-8') as f:
+            json.dump(receipt, f)
+        before = snap(sdir)
+        assert_report(run_py(CHECK_PY, '--repo', team, '--bootstrap'), 'bootstrap', 0, [])
+        self.assertEqual(snap(sdir), before)
+
         priv, sdir, trusted = repos['private']
 
         # 2) A staging cache that cannot be created (trusted-hooks is a file) no longer fails the check, and an error that

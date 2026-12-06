@@ -2,6 +2,10 @@
 
 All notable changes to `refinery-kit` are documented in this file.
 
+## [Unreleased]
+
+- **Gate test evidence**. Configure `checks.gate_count_regex` to verify test counts from any runner. Gate receipts store the count, and review briefs show the counts for the base and reviewed trees alongside removed test files, changed test and build definitions, and new skip or disable markers. Configure `checks.skip_regex` to match project-specific markers.
+
 ## [3.0.0] - 2026-12-06
 
 ### Upgrading from 2.0.x

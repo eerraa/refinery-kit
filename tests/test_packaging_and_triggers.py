@@ -291,9 +291,9 @@ class TestPackagingAndTriggers(unittest.TestCase):
     def test_changelog_headings_are_dated(self):
         with open(os.path.join(REPO_ROOT, 'CHANGELOG.md'), encoding='utf-8') as f:
             headings = [line for line in f.read().splitlines() if line.startswith('## [')]
-        self.assertTrue(headings, 'CHANGELOG.md has no release heading')
-        self.assertEqual(headings[0], '## [3.0.0] - 2026-12-06')
-        for heading in headings:
+        self.assertGreaterEqual(len(headings), 2, 'CHANGELOG.md needs an unreleased section and a release heading')
+        self.assertEqual(headings[:2], ['## [Unreleased]', '## [3.0.0] - 2026-12-06'])
+        for heading in headings[1:]:
             m = re.fullmatch(r'## \[\d+\.\d+\.\d+\] - (\d{4}-\d{2}-\d{2})', heading)
             self.assertIsNotNone(m, f'release heading without a date in the form "## [x.y.z] - YYYY-MM-DD": {heading!r}')
             try:

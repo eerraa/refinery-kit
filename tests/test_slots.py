@@ -277,17 +277,24 @@ class TestSlotsAndPromotion(unittest.TestCase):
 
     def test_gate_uses_last_unittest_summary(self):
         repo = make_team_repo(self.tmp, gate_cmd='python -B gate_output.py')
+        cfg_path = os.path.join(repo, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+        cfg['checks'].pop('gate_count_regex', None)
+        with open(cfg_path, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f)
+        git(repo, 'commit', '-am', 'Keep the count key absent')
         sdir = self._bootstrap_and_start(repo)
         base = git(repo, 'rev-parse', 'HEAD')
-        for label, script, zero_tests, code, regex_matched, reasons in (
+        for label, script, count, code, regex_matched, reasons in (
             ('zero last', "print('Ran 1 test in 0s\\nOK'); print('Ran 0 tests in 0s', file=sys.stderr); print('noise\\n'*21, file=sys.stderr)",
-             True, 0, True, 'no tests ran'),
+             0, 0, True, 'no tests ran'),
             ('positive last', "print('Ran 0 tests in 0s\\nRan 1 test in 0s\\nOK')",
-             False, 0, True, ''),
+             1, 0, True, ''),
             ('no summary', "print('prefix Ran 0 tests in 0s\\nRan 0 tests without timing\\nOK')",
              None, 0, True, ''),
             ('exit and regex failure', "print('Ran 0 tests in 0s\\nNO TESTS RAN'); sys.exit(5)",
-             True, 5, False, "exit_code=5; gate_success_regex '\\\\bOK\\\\b' not matched; no tests ran"),
+             0, 5, False, "exit_code=5; gate_success_regex '\\\\bOK\\\\b' not matched; no tests ran"),
         ):
             with self.subTest(label=label):
                 with open(os.path.join(repo, 'gate_output.py'), 'w', encoding='utf-8') as f:
@@ -306,15 +313,88 @@ class TestSlotsAndPromotion(unittest.TestCase):
                     receipt = json.load(f)
                 self.assertEqual(receipt['exit_code'], code)
                 self.assertIs(receipt['regex_matched'], regex_matched)
-                self.assertIs(receipt['unittest_zero_tests'], zero_tests)
+                self.assertEqual(receipt['test_count'], count)
+                self.assertNotIn('unittest_zero_tests', receipt)
                 self.assertTrue(os.path.samefile(os.path.dirname(path), os.path.join(sdir, 'gates')))
 
         r = run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', sha, '--base', 'bad-base', '--ticket', 'T1')
         self.assertNotEqual(r.returncode, 0)
         with open(path, encoding='utf-8') as f:
             provisional = json.load(f)
-        self.assertIsNone(provisional['unittest_zero_tests'])
+        self.assertIsNone(provisional['test_count'])
         self.assertEqual(provisional['setup_error'], 'gate in progress or aborted')
+
+    def test_gate_configured_counts_and_receipt_refusal(self):
+        from unittest import mock
+
+        sys.path.insert(0, REF_SCRIPTS)
+        try:
+            import _gate as ref_gate
+        finally:
+            sys.path.remove(REF_SCRIPTS)
+        repo = make_team_repo(self.tmp, gate_cmd='python -B gate_output.py')
+        sdir = self._bootstrap_and_start(repo)
+        sha = git(repo, 'rev-parse', 'HEAD')
+        cfg, cfg_sha, gov_ref = ref_gate.load_trusted_governance(repo)
+        checks = cfg['checks']
+        capture = r'^Passed: (.*)$'
+        no_capture = r'^PASS \w+$'
+        for pattern, out, err, exit_code, timed_out, expected, reasons in (
+            (capture, 'Ran 0 tests in 0s\nPassed: 0\nOK', 'Passed: 2', 0, False, 2, []),
+            (no_capture, 'PASS first\nSKIP second\nOK', 'PASS third', 0, False, 2, []),
+            (capture, 'Ran 1 test in 0s\nOK', '', 0, False, None, ['no test count was found']),
+            (capture, 'Passed: 0\nOK', '', 0, False, 0, ['no tests ran']),
+            (no_capture, 'SKIP\nOK', '', 0, False, 0, ['no tests ran']),
+            (capture, 'Passed: 2\nOK', 'Passed: invalid', 0, False, None, ['non-negative integer']),
+            (capture, 'Passed: -2\nOK', '', 0, False, None, ['non-negative integer']),
+            ('(', 'OK', '', 0, False, None, ['invalid checks.gate_count_regex']),
+            ('(a)(b)', 'OK', '', 0, False, None, ['checks.gate_count_regex must have at most one capture group']),
+            (no_capture, 'SKIP', '', 5, False, 0, ['exit_code=5', 'gate_success_regex', 'no tests ran']),
+            (capture, 'Passed: 3\nOK', '', 124, True, 3, ['timed_out', 'exit_code=124']),
+            (None, 'OK', '', 0, False, None, []),
+        ):
+            with self.subTest(pattern=pattern, out=out, err=err):
+                checks['gate_count_regex'] = pattern
+                with mock.patch.object(ref_gate, 'load_trusted_governance', return_value=(cfg, cfg_sha, gov_ref)), \
+                        mock.patch.object(ref_gate, 'run_managed_process', return_value=(exit_code, out, err, timed_out)):
+                    result = ref_gate.execute_gate(repo, None, sha, sha, ticket='T1')
+                self.assertEqual(result['passed'], not reasons, result['reasons'])
+                self.assertEqual(len(result['reasons']), len(reasons), result['reasons'])
+                for reason, expected_reason in zip(result['reasons'], reasons):
+                    self.assertIn(expected_reason, reason)
+                record = result['record']
+                self.assertEqual(record['test_count'], expected)
+                self.assertEqual(record['exit_code'], exit_code)
+                self.assertIs(record['regex_matched'], 'OK' in out)
+                _, refused = ref_gate.check_gate_receipt(sdir, record['tree_sha'], cfg_sha, record['cmd_sha'])
+                self.assertEqual(refused is None, not reasons, refused)
+
+        checks['gate_count_regex'] = '('
+        with mock.patch.object(ref_gate, 'load_trusted_governance', return_value=(cfg, cfg_sha, gov_ref)), \
+                mock.patch.object(ref_gate, 'run_managed_process', side_effect=FileNotFoundError('gate fixture')):
+            result = ref_gate.execute_gate(repo, None, sha, sha, ticket='T1')
+        self.assertEqual(result['reasons'], ['gate process launch failed: gate fixture'])
+        self.assertIsNone(result['record']['test_count'])
+        self.assertNotIn('test_count_error', result['record'])
+
+    def test_gate_count_digest_matches_base_when_unset(self):
+        import hashlib
+
+        sys.path.insert(0, REF_SCRIPTS)
+        try:
+            from _trust import compute_gate_cmd_sha
+        finally:
+            sys.path.remove(REF_SCRIPTS)
+        checks = {'gate_cmd': 'run tests', 'gate_script': '.refinery/hooks/gate.py', 'gate_success_regex': '^OK$'}
+        cfg = {'checks': checks}
+        pp_sha, gs_sha = 'a' * 64, 'b' * 64
+        base_payload = dict(checks, post_prepare_sha=pp_sha, gate_script_sha=gs_sha)
+        base_sha = hashlib.sha256(json.dumps(base_payload, sort_keys=True).encode('utf-8')).hexdigest()
+        self.assertEqual(compute_gate_cmd_sha(cfg, pp_sha, gs_sha), base_sha)
+        checks['gate_count_regex'] = None
+        self.assertEqual(compute_gate_cmd_sha(cfg, pp_sha, gs_sha), base_sha)
+        checks['gate_count_regex'] = r'^Passed: ([0-9]+)$'
+        self.assertNotEqual(compute_gate_cmd_sha(cfg, pp_sha, gs_sha), base_sha)
 
     def test_promote_guards_governance_consent_dirty_target_and_wave(self):
         repo = make_team_repo(self.tmp, name='wavedemo', integration_branch='dev')

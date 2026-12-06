@@ -10,9 +10,17 @@ Keep the interview to **one concise message** covering only unresolved decisions
 | 2 | **Worktree placement** | No `has_primary_node_modules` AND zero unproven `scanner_collisions` AND `team` mode | `../<repo>-refinery-worktrees` when `<primary>/node_modules` exists or a scanner collision cannot be excluded; otherwise `.refinery/worktrees` |
 | 3 | **Integration branch** | User specified branch or `--update` keeps current topology | `<default_branch>` for simple repos; dedicated `dev`/`integration` branch for multi-stage milestone repos |
 | 4 | **Worker slots** | User specified count or `--update` keeps current slots | `["w1", "w2"]` |
-| 5 | **Fast check & Gate commands** | User explicitly supplied both commands | Use commands discovered from `package.json`/`pyproject.toml`/`Cargo.toml`/`go.mod`/`Makefile`/CI; suggest a `gate_success_regex` (e.g., `passed\|PASS\|ok`) so 0-test exit-0 runs cannot pass silently |
+| 5 | **Fast check & gate** | User confirmed commands and test evidence | Use discovered commands and confirm how the gate counts tests. See the checks guidance below. |
 | 6 | **Exclusive lock** | Small pure-software repo with fast isolated tests (confirm `null` alongside Q5) | `null` (or `"heavy"` for single-GPU, heavy native compiler, or hardware bench) |
 | 7 | **Post-prepare hook** | No setup script or env template discovered | `null` (only configure if fresh worktrees need deterministic bootstrap; ignore linked symlinks/junctions in `.gitignore` without a trailing `/`) |
+
+## Checks and test evidence
+
+Confirm the fast command, gate command or script, and timeout. Optional `gate_success_regex` matches a known success line, for example `^(?:OK|PASS)$` when the runner prints one of those lines. Select a `gate_count_regex` by checking one cold run with tests registered (must pass with a positive count) and one run with no tests registered (must fail). Use one capture group for a numeric summary or zero groups to count matching lines.
+
+For CTest, include `--no-tests=error --output-on-failure` and use a no-group pattern for individual passed-test lines, such as `^[ \t]*[0-9]+/[0-9]+[ \t]+Test[ \t]+#[0-9]+:.*[ \t]Passed\b`. An all-skipped run still prints an `out of N` summary. If the runner prints no usable line, use a project wrapper as `checks.gate_script` to run the tests and emit a count from the runner's results.
+
+The flat answers `gate_count_regex` and `skip_regex` render under `checks` and carry forward on `--update` unless you supply a replacement. When the count key is absent or null, the gate checks the last unittest summary and otherwise leaves the count unknown. Set `skip_regex` for project-specific skip or disable markers in review briefs. Use `gate_definition_globs` to include build and runner definitions in that review evidence.
 
 ## Re-Run (`--update`) Rules
 - Inspect existing `.refinery/config.json` and `.refinery/.manifest.json` via `discover.py`.

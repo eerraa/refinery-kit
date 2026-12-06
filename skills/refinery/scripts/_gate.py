@@ -20,6 +20,7 @@ from _proc import build_command_argv, build_script_argv, run_managed_process, sa
 from _state import load_queue_unlocked, locked
 from _trust import (
     JOURNAL_FILENAME,
+    compile_check_regex,
     compute_gate_cmd_sha,
     load_trusted_governance,
     load_trusted_hooks,
@@ -78,36 +79,90 @@ def gate_receipt_path(state_dir, tree_sha, config_sha, cmd_sha):
     return os.path.join(state_dir, 'gates', f'{gate_receipt_key(tree_sha, config_sha, cmd_sha)}.json')
 
 
-def check_gate_receipt(state_dir, tree_sha, config_sha, cmd_sha):
-    """Return (gate_path, None) if a passing Lead-owned gate receipt matches (tree_sha, config_sha, cmd_sha), else (gate_path, err)."""
+def read_gate_receipt(state_dir, tree_sha, config_sha, cmd_sha, *, require_pass=True):
     gate_path = gate_receipt_path(state_dir, tree_sha, config_sha, cmd_sha)
     if not os.path.isfile(gate_path):
-        return gate_path, f'missing Lead-owned gate result {gate_path}; run slots.py gate first'
+        return gate_path, None, f'missing Lead-owned gate result {gate_path}; run slots.py gate first'
     try:
         with open(gate_path, encoding='utf-8') as f:
             gate = json.load(f)
     except (OSError, ValueError):
-        return gate_path, f'unreadable gate result {gate_path}'
+        return gate_path, None, f'unreadable gate result {gate_path}'
     if not isinstance(gate, dict):
-        return gate_path, f'invalid gate result {gate_path}'
+        return gate_path, None, f'invalid gate result {gate_path}'
+    rejected = f'gate result {gate_path} does not match tree/config/cmd or did not pass cleanly'
     if (
         type(gate.get('schema_version')) is not int
         or gate.get('schema_version') != 1
         or gate.get('tree_sha') != tree_sha
         or gate.get('config_sha') != config_sha
         or gate.get('cmd_sha') != cmd_sha
-        or type(gate.get('exit_code')) is not int
+    ):
+        return gate_path, None, rejected
+    if require_pass and (
+        type(gate.get('exit_code')) is not int
         or gate.get('exit_code') != 0
         or gate.get('timed_out') is not False
         or gate.get('setup_error') is not None
         or gate.get('regex_matched') is not True
         or gate.get('unittest_zero_tests') is True
+        or gate.get('test_count') == 0
+        or gate.get('test_count_error') is not None
         or gate.get('clean_before') is not True
         or gate.get('tracked_clean_after') is not True
         or gate.get('cleanup_error') is not None
     ):
-        return gate_path, f'gate result {gate_path} does not match tree/config/cmd or did not pass cleanly'
-    return gate_path, None
+        return gate_path, None, rejected
+    return gate_path, gate, None
+
+
+def check_gate_receipt(state_dir, tree_sha, config_sha, cmd_sha):
+    """Return (gate_path, None) for a matching passing Lead-owned receipt, or (gate_path, err)."""
+    path, _, err = read_gate_receipt(state_dir, tree_sha, config_sha, cmd_sha)
+    return path, err
+
+
+def find_gate_receipt(primary, state_dir, commit, config_sha, cmd_sha, *, require_pass=True):
+    if cmd_sha is None:
+        return None
+    try:
+        tree = run_git(primary, 'rev-parse', '--verify', f'{commit}^{{tree}}', check=False)
+    except OSError:
+        return None
+    if tree.returncode:
+        return None
+    _, receipt, _ = read_gate_receipt(state_dir, tree.stdout.strip(), config_sha, cmd_sha, require_pass=require_pass)
+    return receipt
+
+
+def gate_test_count(checks, output):
+    """Return the count and any count error that the number alone cannot represent."""
+    try:
+        pattern = compile_check_regex(checks, 'gate_count_regex')
+    except ValueError as e:
+        return None, str(e)
+    if pattern is None:
+        summaries = re.findall(r'^Ran ([0-9]+) tests? in ', output, re.M)
+        if not summaries:
+            return None, None
+        try:
+            return int(summaries[-1].lstrip('0') or '0'), None
+        except ValueError:
+            # A positive summary beyond Python's decimal conversion limit still passes the default count check.
+            return None, None
+    if not pattern.groups:
+        return sum(1 for _ in pattern.finditer(output)), None
+
+    captures = pattern.findall(output)
+    if not captures:
+        return None, 'no test count was found (checks.gate_count_regex)'
+    try:
+        count = int(captures[-1])
+        if count >= 0:
+            return count, None
+    except ValueError:
+        pass
+    return None, 'checks.gate_count_regex did not capture a non-negative integer'
 
 
 def parse_ticket_map(single_ticket, tickets_arg, primary, candidate_sha):
@@ -170,7 +225,7 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
             'tree_sha': tree_sha, 'config_sha': cfg_sha, 'cmd_sha': cmd_sha,
             'governance_ref': gov_ref, 'ticket_shas': {},
             'exit_code': 1, 'timed_out': False, 'regex_matched': False,
-            'unittest_zero_tests': None,
+            'test_count': None,
             'clean_before': False, 'tracked_clean_after': False,
             'setup_error': 'gate in progress or aborted',
             'cleanup_error': None, 'duration_s': 0.0,
@@ -200,7 +255,7 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
             gate_env['REFINERY_GATE_SCRIPT'] = gs_path
 
         t0 = time.monotonic()
-        rc, output, timed_out = 1, '', False
+        rc, output, timed_out = 1, None, False
         clean_before = tracked_clean_after = False
         regex_matched = True
         setup_err = None
@@ -253,24 +308,25 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
                     cleanup_err = str(e)
 
         duration_s = round(time.monotonic() - t0, 2)
-        test_counts = re.findall(r'^Ran ([0-9]+) tests? in ', output, re.M)
-        unittest_zero_tests = not test_counts[-1].strip('0') if test_counts else None
+        test_count, test_count_error = gate_test_count(checks, output) if output is not None else (None, None)
         record = {
             'schema_version': 1, 'candidate_sha': cand_sha, 'base_sha': base_sha,
             'tree_sha': tree_sha, 'config_sha': cfg_sha, 'cmd_sha': cmd_sha,
             'governance_ref': gov_ref, 'ticket_shas': ticket_shas,
             'exit_code': rc, 'timed_out': timed_out, 'regex_matched': regex_matched,
-            'unittest_zero_tests': unittest_zero_tests,
+            'test_count': test_count,
             'clean_before': clean_before, 'tracked_clean_after': tracked_clean_after,
             'setup_error': setup_err,
             'cleanup_error': cleanup_err, 'duration_s': duration_s,
-            'recorded_at': now(), 'output_tail': output.strip().splitlines()[-20:],
+            'recorded_at': now(), 'output_tail': (output or '').strip().splitlines()[-20:],
         }
+        if test_count_error is not None:
+            record['test_count_error'] = test_count_error
         write_json(result_path, record)
 
     passed = (
         setup_err is None and rc == 0 and not timed_out and regex_matched
-        and clean_before and tracked_clean_after and cleanup_err is None and not unittest_zero_tests
+        and clean_before and tracked_clean_after and cleanup_err is None and test_count != 0 and test_count_error is None
     )
     reasons = []
     if not passed:
@@ -286,8 +342,10 @@ def execute_gate(repo, primary_arg, candidate, base, ticket=None, tickets=None):
             reasons.append('worktree tracked files modified during gate')
         if cleanup_err:
             reasons.append(f'cleanup_error={cleanup_err}')
-        if unittest_zero_tests:
+        if test_count == 0:
             reasons.append('no tests ran')
+        if test_count_error is not None:
+            reasons.append(test_count_error)
     return {
         'passed': passed,
         'reasons': reasons,

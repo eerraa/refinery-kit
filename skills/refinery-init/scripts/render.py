@@ -44,6 +44,21 @@ def _norm_hook(raw, label):
     return norm
 
 
+def _optional_regex(answers, existing, key):
+    value = answers.get(key, existing.get(key))
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        fail(f'checks.{key} must be a regex string or null')
+    try:
+        pattern = re.compile(value, re.M)
+    except (re.error, OverflowError, RecursionError) as e:
+        fail(f'invalid checks.{key} {value!r}: {e}')
+    if key == 'gate_count_regex' and pattern.groups > 1:
+        fail(f'checks.{key} must have at most one capture group')
+    return value
+
+
 def _normalize_answers(answers, primary, existing_cfg=None):
     ex = existing_cfg or {}
     ex_chk = ex.get('checks') or {}
@@ -99,6 +114,8 @@ def _normalize_answers(answers, primary, existing_cfg=None):
         'worker_slots': list(slots),
         'fast_cmd': fast_cmd, 'gate_cmd': gate_cmd, 'gate_script': gate_script,
         'gate_success_regex': gate_regex,
+        'gate_count_regex': _optional_regex(answers, ex_chk, 'gate_count_regex'),
+        'skip_regex': _optional_regex(answers, ex_chk, 'skip_regex'),
         'gate_timeout_seconds': int(answers.get('gate_timeout_seconds') or ex_chk.get('gate_timeout_seconds') or 900),
         'heavy_lock': heavy_lock,
         'gate_definition_globs': list(answers.get('gate_definition_globs') if 'gate_definition_globs' in answers else ex.get('gate_definition_globs', ['package.json', 'pyproject.toml', 'Makefile'])),
@@ -168,6 +185,8 @@ def _render_files(cfg, primary):
         'gate_cmd_json': json.dumps(cfg['gate_cmd'] or None),
         'gate_script_json': json.dumps(cfg['gate_script']),
         'gate_success_regex_json': json.dumps(cfg['gate_success_regex']),
+        'gate_count_regex_json': json.dumps(cfg['gate_count_regex']),
+        'skip_regex_json': json.dumps(cfg['skip_regex']),
         'heavy_lock_json': json.dumps(cfg['heavy_lock']),
         'gate_definition_globs_json': json.dumps(cfg['gate_definition_globs']),
         'post_prepare_json': json.dumps(cfg['post_prepare']),
