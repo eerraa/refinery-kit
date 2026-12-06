@@ -168,14 +168,14 @@ def _nested_custom_wt_rel(primary, wt_dir):
 def _stack_checklist(stacks):
     lines = []
     if 'node' in stacks or 'typescript' in stacks:
-        lines.append('5. **JS/TS Hygiene**: Strict type safety, no unpinned dependency drift, and clean worktree/node_modules isolation.')
+        lines.append('**JS/TS Hygiene**: Strict type safety, no unpinned dependency drift, and clean worktree/node_modules isolation.')
     if 'python' in stacks:
-        lines.append('5. **Python Hygiene**: Zero resource leaks (`-W error` clean), deterministic imports, and explicit UTF-8 file I/O.')
+        lines.append('**Python Hygiene**: Zero resource leaks (`-W error` clean), deterministic imports, and explicit UTF-8 file I/O.')
     if 'rust' in stacks:
-        lines.append('5. **Rust Hygiene**: No unjustified `unsafe`, explicit error handling, and clippy/test parity.')
+        lines.append('**Rust Hygiene**: No unjustified `unsafe`, explicit error handling, and clippy/test parity.')
     if 'go' in stacks:
-        lines.append('5. **Go Hygiene**: Race-detector clean, explicit error returns, and bounded goroutine lifetimes.')
-    return '\n'.join(lines)
+        lines.append('**Go Hygiene**: Race-detector clean, explicit error returns, and bounded goroutine lifetimes.')
+    return '\n'.join(f'{i}. {line}' for i, line in enumerate(lines, 4))
 
 
 def _render_files(cfg, primary):

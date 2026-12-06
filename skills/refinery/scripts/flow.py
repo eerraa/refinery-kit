@@ -5,7 +5,7 @@
   flow.py [--repo R] [--primary P] start CHANGE --slot S --base REF (--model M | --self) [--task-id T]
   flow.py [--repo R] [--primary P] submit CHANGE --sha SHA
   flow.py [--repo R] [--primary P] review CHANGE --model M [--task-id T]
-  flow.py [--repo R] [--primary P] verdict CHANGE --file F [--rule ID=pass:REASON | --rule ID=fail:REASON ...] [--dismiss Fn:REASON ...]
+  flow.py [--repo R] [--primary P] verdict CHANGE --file F [--rule ID=pass:REASON | --rule ID=fail:REASON ...] [--dismiss Fn:REASON ...] [--dry-run]
   flow.py [--repo R] [--primary P] fix CHANGE --slot S (--model M | --self) [--task-id T]
   flow.py [--repo R] [--primary P] stop CHANGE --reason TEXT
   flow.py [--repo R] [--primary P] charter FILE
@@ -39,9 +39,10 @@ from _git import (  # noqa: E402
     glob_match,
     resolve_repo_context,
     run_git,
+    run_git_bytes,
 )
 from _proc import build_command_argv, run_managed_process, sanitize_gate_env  # noqa: E402
-from _review import FULL_HARNESSES, POS_DECISIONS, active_run_slice, infer_family, resolve_review, sha_eq, writer_families  # noqa: E402
+from _review import FULL_HARNESSES, POS_DECISIONS, active_run_slice, infer_family, is_full_sha, resolve_review, sha_eq, writer_families  # noqa: E402
 from _state import (  # noqa: E402
     append_event_unlocked,
     iter_ledger_unlocked,
@@ -236,9 +237,9 @@ def load_contract(sdir, change, s):
 
 def derive(rows, change):
     """Fold the change's rows written by flow.py into its state; rows without a `flow` field never move it."""
-    s = dict(state=None, since=None, plan=None, first=None, writer=None, review=None, sha=None, failed=[], findings=[], found=0,
-             builds=0, reviews=0, own=0, at={}, verdicts=[], stop_reason=None)
-    for r in rows:
+    s = dict(state=None, since=None, plan=None, first=None, writer=None, review=None, first_review_sha=None, sha=None,
+             failed=[], findings=[], found=0, builds=0, reviews=0, own=0, at={}, verdicts=[], stop_reason=None)
+    for i, r in enumerate(rows):
         if r.get('ticket') != change or not isinstance(r.get('flow'), str):
             continue
         st, ev, verb, new = s['state'], r.get('event'), r['flow'], None
@@ -251,11 +252,13 @@ def derive(rows, change):
         elif (ev, verb) == ('RECEIPT', 'submit') and st in ('BUILDING', 'FIXING') and r.get('task_id') == s['writer'].get('task_id'):
             s['sha'], new = r.get('worker_sha'), 'SUBMITTED'
         elif (ev, verb, st) == ('DISPATCH', 'review', 'SUBMITTED'):
+            if s['reviews'] == 0:
+                s['first_review_sha'] = r.get('review_sha')
             s['review'], s['reviews'], new = r, s['reviews'] + 1, 'REVIEWING'
         elif (ev, verb, st) == ('REVIEW', 'verdict', 'REVIEWING') and r.get('task_id') == s['review'].get('task_id'):
             s['failed'], s['findings'] = list(r.get('failed') or []), list(r.get('findings') or [])
             s['found'] += len(s['findings']) + len(r.get('dismissed') or [])  # F ids stay unique within the change
-            s['verdicts'].append(r.get('task_id'))
+            s['verdicts'].append(i)
             new = 'READY' if r.get('verdict') == 'APPROVED' else 'REWORK' if s['reviews'] == 1 else 'STOPPED'
             if new == 'STOPPED':
                 s['stop_reason'] = 'second review did not approve'
@@ -682,14 +685,24 @@ def review_brief(primary, sdir, cpath, change, task, sha, base, prev, asked, fpa
             f'Repository: {primary}',
             f'Commit to review: {sha}',
             f'Base: {base}',
-            *([f'The first review read {prev} and failed it: review the difference between the two commits.'] if prev else []),
+            *([f'The first review read {prev} and failed it. Read the difference between the two commits. '
+               'Answer a carried criterion id for the whole criterion in the contract in force. If that id is absent, answer pass '
+               'and cite its removal. A carried F id passes when its recorded defect no longer exists in the reviewed commit, '
+               'wherever it was fixed.'] if prev else []),
             f"Ids to answer: {', '.join(asked)}",
             *([f'F ids are blocking findings of the first review; pass means closed: {fpath}'] if fpath else []),
             'Read only: do not edit, create or delete files, commit, switch branches or start other agents.',
             f'Read the change with: git -C "{primary}" diff {prev or base} {sha}',
             *review_gate_evidence(primary, sdir, base, sha),
-            'Answer each listed id exactly once with pass, fail or uncertain; a fail or uncertain needs',
-            'evidence (file:line and why). Ids that are not listed are refused; the Lead rules on each uncertain.',
+            'Answer each listed id exactly once, judging each on its own. Unlisted ids are refused.',
+            'Answer fail only for a demonstrated violation of what the id asks. Show a criterion the reviewed commit breaks '
+            'or, on second review, a carried criterion still broken or a carried finding still open.',
+            'For fail, name the clause by kind and id (criterion R2, requirement Q1, invariant I2), the trigger (input or steps), '
+            "and the expected and observed outcomes. For a regression, also give the base commit's outcome. "
+            'That evidence suffices. Give a source location (file:line) when there is one.',
+            'Answer uncertain when the stated cases hold but the contract leaves a relevant case undecided '
+            '(such as an input, limit or format). Naming that case suffices as evidence. The Lead rules on each uncertain. '
+            'Otherwise answer pass.',
             'Findings: report a defect outside the listed ids only when, on the default configuration of git and the tools,',
             "with the Lead's input and the repository's trusted config and hooks behaving, the reviewed commits bring in",
             'a wrong outcome that the base commit does not already give and that breaks a criterion of the contract or one',
@@ -794,6 +807,26 @@ def check_verdict(v, rules, asked, sha, label):
     return [i for i in asked if (rules[i][0] if got[i] == 'uncertain' else got[i]) != 'pass'], found
 
 
+def fix_diff_marks(primary, prev, sha, ids, findings):
+    if not is_full_sha(prev):
+        return ['fix diff unavailable']
+    try:
+        diff = run_git_bytes(primary, 'diff', '--name-only', '--no-renames', '-z', prev, sha, '--', check=False)
+    except OSError:
+        return ['fix diff unavailable']
+    if diff.returncode:
+        return ['fix diff unavailable']
+    changed = set(diff.stdout.decode('utf-8', errors='surrogateescape').split('\0'))
+    changed.discard('')
+    marks = []
+    for fid, finding in zip(ids, findings):
+        path = re.split(r':(?=\d)', finding['location'].strip(), maxsplit=1)[0].replace('\\', '/').removeprefix('./')
+        if path not in changed:
+            display = path if path.isprintable() else json.dumps(path)
+            marks.append(f'outside fix diff: {fid} {display}')
+    return marks
+
+
 def cmd_verdict(a, primary, sdir):
     with locked(sdir):
         rows = iter_ledger_unlocked(sdir)
@@ -812,17 +845,27 @@ def cmd_verdict(a, primary, sdir):
         rev = [('ticket', a.change), ('task_id', task), ('candidate_sha', sha), ('verdict', verdict), ('flow', 'verdict'),
                ('failed', failed), ('findings', blocking), ('dismissed', [i for i in ids if i in dismiss]),
                ('verdict_sha256', sha256_bytes(raw))]
-        _, err = resolve_review(rows + [dict(rcpt, event='RECEIPT')], a.change, sha, pending_review=dict(rev, event='REVIEW'))
+        with_receipt = rows + [dict(rcpt, event='RECEIPT')]
+        review_row = dict(rev, event='REVIEW')
+        _, err = resolve_review(with_receipt, a.change, sha, pending_review=review_row)
         if err:
             fail(f'refused: {err}')
-        write_bytes(stored(sdir, 'verdicts', task), raw)
-        write_json(stored(sdir, 'rulings', task), {i: {'outcome': o, 'reason': w} for i, (o, w) in rules.items()})
-        write_json(stored(sdir, 'findings', task), {i: dict(f, dismissed=dismiss.get(i)) for i, f in zip(ids, found)})
-        append_event_unlocked(sdir, 'RECEIPT', rcpt)
-        append_event_unlocked(sdir, 'REVIEW', rev)
-        state = derive(iter_ledger_unlocked(sdir), a.change)['state']
-    print(f'[verdict] {a.change} {verdict} -> {state}' + (f" failed={','.join(failed)}" if failed else '')
+        marks = fix_diff_marks(primary, s['first_review_sha'], sha, ids, found) if s['reviews'] == 2 else []
+        if a.dry_run:
+            load_queue_unlocked(sdir)
+            state = derive(with_receipt + [review_row], a.change)['state']
+        else:
+            write_bytes(stored(sdir, 'verdicts', task), raw)
+            write_json(stored(sdir, 'rulings', task), {i: {'outcome': o, 'reason': w} for i, (o, w) in rules.items()})
+            write_json(stored(sdir, 'findings', task), {i: dict(f, dismissed=dismiss.get(i)) for i, f in zip(ids, found)})
+            append_event_unlocked(sdir, 'RECEIPT', rcpt)
+            append_event_unlocked(sdir, 'REVIEW', rev)
+            state = derive(iter_ledger_unlocked(sdir), a.change)['state']
+    label = '[verdict] (dry run)' if a.dry_run else '[verdict]'
+    print(f'{label} {a.change} {verdict} -> {state}' + (f" failed={','.join(failed)}" if failed else '')
           + (f" findings={','.join(blocking)}" if blocking else ''))
+    for mark in marks:
+        print(mark)
     return 0
 
 
@@ -1064,18 +1107,26 @@ def cmd_report(a, primary, sdir):
         to = {k: '-' if v is None else f'{v}m' for k, v in m.items()}
         print(f"{n} to_ready={to['READY']} to_promoted={to['PROMOTED']} builds={s['builds']} reviews={s['reviews']} "
               f"fix_round={'yes' if s['builds'] > 1 else 'no'} state={s['state'] or 'UNPLANNED'}")
-        for task in s['verdicts']:
+        for i in s['verdicts']:
+            task = rows[i].get('task_id')
             if not task:
                 continue
+            prefix = rows[:i]
+            run, _ = active_run_slice(prefix)
+            run = run or {}
+            family = run.get('lead_family') or infer_family(run.get('lead_model'))
+            suffix = ''
+            if isinstance(family, str) and family != 'unknown' and family in writer_families(prefix, n):
+                suffix = ' (Lead family = writer family)'
             fpath = stored(sdir, 'findings', task)
             if os.path.isfile(fpath):
                 for fid, info in read_json(fpath, None)[1].items():
                     if info.get('dismissed'):
-                        print(f"  dismissed {fid}: {flat(info['dismissed'])}")
+                        print(f"  dismissed {fid}: {flat(info['dismissed'])}{suffix}")
             rpath = stored(sdir, 'rulings', task)
             if os.path.isfile(rpath):
                 for cid, info in read_json(rpath, None)[1].items():
-                    print(f"  ruling {cid}={info['outcome']}: {flat(info['reason'])}")
+                    print(f"  ruling {cid}={info['outcome']}: {flat(info['reason'])}{suffix}")
         for line in change_notes(s, change_lines.get(n, ())):
             print(line)
     for line in global_lines:
@@ -1114,6 +1165,7 @@ def main(argv=None):
         if verb == 'verdict':
             sp.add_argument('--rule', action='append', default=[])
             sp.add_argument('--dismiss', action='append', default=[])
+            sp.add_argument('--dry-run', action='store_true')
     sp = sub.add_parser('rule')
     sp.add_argument('text')
     sp.add_argument('--change', default=None)

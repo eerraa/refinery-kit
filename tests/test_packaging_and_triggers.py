@@ -490,15 +490,7 @@ class TestPackagingAndTriggers(unittest.TestCase):
             checklist = f.read()
 
         sec1 = review_md.split('## 1. Blocking standard', 1)[1].split('## 2.', 1)[0].lower()
-        for phrase in (
-            'wrong outcome',
-            'base commit does not already give',
-            'location',
-            'trigger',
-            'consequence',
-            'defect the base already has is a note',
-        ):
-            self.assertIn(phrase, sec1, f'review.md section 1 missing {phrase!r}')
+        self.assertEqual(sec1.strip(), 'the review brief states the blocking standard.')
 
         rev_low = review_md.lower()
         for phrase in (
@@ -524,14 +516,23 @@ class TestPackagingAndTriggers(unittest.TestCase):
         chk_low = checklist.lower()
         self.assertNotIn("applied alongside the `refinery` skill's blocking standard", chk_low)
         for phrase in (
-            'wrong outcome',
-            'base commit does not already give',
-            'location',
-            'trigger',
-            'consequence',
-            'defect the base commit already has is a note',
+            'the review brief states when a finding blocks',
+            'only through a criterion or invariant of the contract',
+            '**interfaces**',
+            '**test integrity**',
+            '**scope**',
+            '${stack_checklist_items}',
         ):
             self.assertIn(phrase, chk_low, f'review-checklist.md.tmpl missing {phrase!r}')
+        for phrase in (
+            'wrong outcome',
+            'base commit does not already give',
+            'blocking defect classes',
+            'unverified edge cases',
+            'missing fail-first coverage',
+            'owned_paths',
+        ):
+            self.assertNotIn(phrase, chk_low, f'review-checklist.md.tmpl still contains {phrase!r}')
 
     def test_documents_state_allocation_and_limits(self):
         with open(os.path.join(SKILLS_DIR, 'refinery', 'references', 'escalation.md'), encoding='utf-8') as f:

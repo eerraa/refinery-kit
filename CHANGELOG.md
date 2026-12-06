@@ -4,6 +4,8 @@ All notable changes to `refinery-kit` are documented in this file.
 
 ## [Unreleased]
 
+- **Review answers and verdict preview**. Both review briefs give the evidence needed for fail and uncertain answers. The second explains how to answer carried criteria and findings. `flow.py verdict --dry-run` runs read-only checks and previews the outcome. Second verdicts mark new findings outside the fix diff. The generated checklist points reviewers to interfaces, test integrity and scope. `flow.py report` marks verdict rulings and dismissals when the Lead shares a writer family.
+
 - **Contract requirements and writer briefs**. Contracts can tie numbered task requirements to criteria, and review briefs list them before numbered invariants. Writer briefs name applicable slot rule files, ask writers to compare base behaviour and give the answer form used by the worker envelope. Setup and preflight require a fast command only when the isolated gate is disabled at submit.
 
 - **Resume and handover**. `flow.py next` shows the awaited task's recorded host handle. Use `next --direction` for the charter, rulings, slots, submitted commits, stop reasons and stored verdict paths. `flow.py report` includes stop reasons and Lead rulings and labels its whole-ledger totals. All hosts follow the same resume rule for recovering answers and deciding when to dispatch again.

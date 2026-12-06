@@ -1,21 +1,22 @@
 # Review (`refinery`)
 
-Give the reviewer the brief, `.refinery/review-checklist.md` (blocks only via a criterion or invariant) and writer `concerns`.
+Give the reviewer the brief, `.refinery/review-checklist.md` and writer `concerns`.
 
 ## 1. Blocking standard
-A finding blocks only on default git/tool config with Lead input and trusted config/hooks behaving, when reviewed commits cause a wrong outcome the base commit does not already give, breaking a criterion or invariant (`location`, `trigger`, `consequence`). A defect the base already has is a note; unusual config, misbehaving trusted parts, extra tests, wording and style never block.
+The review brief states the blocking standard.
 
 ## 2. Answers, findings and rulings
-- Answer each asked id once (`pass`, `fail`, `uncertain`; `fail`/`uncertain` need `file:line` evidence; unasked refused).
-- Lead rules on `uncertain` (coverage gap included) via `--rule ID=pass|fail:REASON`.
-- Findings (F1, F2, ...) block unless dismissed via `--dismiss Fn:REASON` (`<state>/findings/`).
-- `APPROVED` when asked ids pass after rulings and no finding stays undismissed, else `REWORK`; close lists rulings/dismissals from `flow.py report`.
+- Judge each asked id independently. Answer it once. Unasked ids are refused.
+- Fail requires a demonstrated violation of that id, including a broken carried criterion or open carried finding. Name the clause kind and id, trigger, expected and observed outcomes, and base outcome for regressions. Give file:line if available.
+- For uncertain, stated cases must hold. Name the coverage gap the contract leaves undecided. Otherwise pass.
+- Use `--rule ID=pass|fail:REASON` only on uncertain answers. `flow.py report` lists rulings and dismissals.
 
 ## 3. One review, one fix round
-- Review 1 asks every `review` criterion; on `REWORK`, `fix` runs one round in start's slot/mode with failed criteria and blocking findings.
-- Review 2 asks failed criteria and blocking findings on the diff from review 1; `APPROVED` -> READY, else STOPPED.
+- Review 1 asks every review criterion. REWORK allows one fix in start's slot/mode. Review 2 reads the fix diff and revisits failures and blocking findings. Approval gives READY, else STOPPED.
+- Second-review findings may block anywhere in the change. `verdict` marks new findings outside the fix diff. Preview with `--dry-run`. If a new defect lies outside the fix diff, dismiss only with `--dismiss Fn:REASON` naming a follow-up planned with `flow.py plan`. Otherwise it blocks.
+- Answer a carried F id with pass only when its defect is closed. Lead rulings never defer open carried defects.
 - Both briefs list [test changes](flow.md#test-changes-in-review-briefs).
-- One reviewer per review in a fresh read-only session; never reuse reviewers.
+- Use a fresh read-only reviewer each time.
 
 ## 4. Independence
 - Full (`t3-code`, `paseo`): known reviewer family differing from every writer family recorded up to promotion, including rounds recorded after the approving `REVIEW` (Lead too after `--self`); `flow.py review` refuses others and `cp.py`/`slots.py promote` require `family_independent=true`.

@@ -357,6 +357,51 @@ class TestEnforcedControlPlane(unittest.TestCase):
             self.assertEqual(r_n.stderr, '')
         self.assertEqual(snap(), before)
 
+    def test_report_uses_lead_and_writer_families_before_verdict(self):
+        repo = os.path.join(self.tmp, 'report')
+        subprocess.run(['git', 'init', '-b', 'main', repo], check=True, capture_output=True)
+        sdir = os.path.join(repo, '.refinery', 'state')
+        for directory in ('findings', 'rulings'):
+            os.makedirs(os.path.join(sdir, directory))
+
+        rows = []
+        details = []
+        mark = ' (Lead family = writer family)'
+        for ticket, writer, lead_model, lead_info, suffix in (
+            ('A-same', 'openai/gpt-pro', 'gemini-pro', {'lead_family': 'openai'}, mark),
+            ('B-different', 'openai/gpt-pro', 'gemini-pro', {'lead_family': 'google'}, ''),
+            ('C-unknown', 'mystery-writer', 'mystery-lead', {'lead_family': 'unknown'}, ''),
+            ('D-legacy', 'openai/gpt-pro', 'openai/gpt-pro', {}, mark),
+        ):
+            task = f'{ticket}-r1'
+            sha = '1' * 40
+            rows.extend([
+                dict(event='DECISION', flow='plan', ticket=ticket),
+                dict(event='DISPATCH', flow='start', ticket=ticket, task_id=f'{ticket}-w1', role='implementation', model=writer),
+                dict(event='RECEIPT', flow='submit', ticket=ticket, task_id=f'{ticket}-w1', worker_sha=sha),
+                dict(event='DISPATCH', flow='review', ticket=ticket, task_id=task, role='review', model='claude-opus'),
+                dict(event='RUN_START', harness='t3-code', lead_model=lead_model, **lead_info),
+                dict(event='REVIEW', flow='verdict', ticket=ticket, task_id=task, verdict='APPROVED', candidate_sha=sha),
+            ])
+            for directory, content in (
+                ('findings', {'F1': {'dismissed': f'{ticket} follow-up'}}),
+                ('rulings', {'R1': {'outcome': 'pass', 'reason': f'{ticket} answer'}}),
+            ):
+                with open(os.path.join(sdir, directory, f'{task}.json'), 'w', encoding='utf-8') as f:
+                    json.dump(content, f)
+            details.extend([f'  dismissed F1: {ticket} follow-up{suffix}', f'  ruling R1=pass: {ticket} answer{suffix}'])
+
+        rows.extend([
+            dict(event='RUN_START', harness='t3-code', lead_model='gemini-pro', lead_family='google'),
+            dict(event='DISPATCH', ticket='B-different', task_id='B-later', role='implementation', model='gemini-pro'),
+        ])
+        with open(os.path.join(sdir, 'MERGE_LEDGER.jsonl'), 'w', encoding='utf-8') as f:
+            for row in rows:
+                f.write(json.dumps(row) + '\n')
+        r = run_tool(FLOW_PY, '--repo', repo, 'report')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([line for line in r.stdout.splitlines() if line.startswith('  ')], details)
+
     def test_8_review_chain_provider_prefix_cross_ticket_and_degraded(self):
         sha1 = '1' * 40
         sha2 = '2' * 40
