@@ -106,6 +106,7 @@ def write_bytes(path, raw):
             missing = os.path.dirname(missing)
             parents.append(missing)
     os.makedirs(directory, exist_ok=True)
+    # Failed writes or replacements can leave the sibling .tmp file and preserve the old destination.
     tmp = f'{path}.{os.getpid()}.tmp'
     with open(tmp, 'wb') as f:
         f.write(raw)

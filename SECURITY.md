@@ -35,6 +35,7 @@ Only the latest release on `main` is actively maintained.
 - If a process dies after binding a slot lease and before recording its `DISPATCH`, `check.py --strict` identifies the slot and task. For `flow.py start` or `fix`, release the slot with `slots.py release SLOT --reason TEXT` and retry the verb. For `cp.py event DISPATCH`, retry the same event. A process that dies earlier can leave an unbound reservation that `check.py` does not report. Release it before retrying.
 - After a squash merge on a host, reset the local target branch to the host's branch and rerun `slots.py init`; `slots.py prepare` resets a slot whose commit the ledger records as promoted and refuses, as before, a commit that is neither recorded as promoted nor held by another branch (until `slots.py prepare SLOT --base <target> --force-reset-unpromoted` resets it).
 - `flow.py land` refuses merges that conflict; stop the conflicting change with `flow.py stop` and plan its work again as a new change based on the target's new head ([escalation.md](skills/refinery/references/escalation.md)).
+- Atomic state and log writes use a sibling `.tmp` file. If writing or replacing a gate log fails, the temporary file can remain in `.refinery/state/logs/`.
 
 ## Reporting a Vulnerability
 

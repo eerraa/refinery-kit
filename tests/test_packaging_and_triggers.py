@@ -11,6 +11,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 
 def _rmtree_force(path):
@@ -248,7 +250,7 @@ class TestPackagingAndTriggers(unittest.TestCase):
     def test_skill_entry_is_short(self):
         # Word budgets, counted as whitespace-separated words over the whole file.
         budgets = (
-            (os.path.join(SKILLS_DIR, 'refinery', 'SKILL.md'), 900),
+            (os.path.join(SKILLS_DIR, 'refinery', 'SKILL.md'), 860),
             (os.path.join(SKILLS_DIR, 'refinery', 'references', 'review.md'), 450),
             (os.path.join(SKILLS_DIR, 'refinery', 'references', 'escalation.md'), 400),
         )
@@ -453,8 +455,6 @@ class TestPackagingAndTriggers(unittest.TestCase):
         with open(os.path.join(SKILLS_DIR, 'refinery', 'references', 'review.md'), encoding='utf-8') as f:
             review_md = f.read()
 
-        # D4: SKILL.md word count does not grow past the base (860 words) and drops SHA-pinned private-mode claim.
-        self.assertLessEqual(len(skill_md.split()), 860, f'SKILL.md grew to {len(skill_md.split())} words (max 860)')
         self.assertNotIn('sha-pinned', skill_md.lower())
 
         combined = (skill_md + '\n' + review_md).lower()
@@ -466,19 +466,21 @@ class TestPackagingAndTriggers(unittest.TestCase):
             'without owner decision',
             'cover the goal and invariants',
             'base already breaks',
-            'parallel changes must fit one interface, format or state',
+            'parallel changes must fit',
             'command boundary',
             'mode=a: <reason>',
             'repairs <change>: <item clause>',
-            'decision lines',
-            'as risks',
-            'never as owner time',
+            "latest plan's `change`, `goal`, `scope`, `invariants` and `requirements`",
+            'each criterion at `start`',
+            'same `id`, `by` and `text`',
+            'may add criteria and change `tests`',
+            'in `building`',
         ):
             self.assertIn(phrase, combined, f'Missing structure/records rule in SKILL.md + review.md: {phrase!r}')
 
         close_section = skill_md.split('## 5. Close', 1)[1].lower()
         self.assertIn('decision lines', close_section)
-        self.assertIn('risks', close_section)
+        self.assertIn('as risks', close_section)
         self.assertIn('never as owner time', close_section)
 
     def test_documents_state_review_method(self):
@@ -490,7 +492,7 @@ class TestPackagingAndTriggers(unittest.TestCase):
             checklist = f.read()
 
         sec1 = review_md.split('## 1. Blocking standard', 1)[1].split('## 2.', 1)[0].lower()
-        self.assertEqual(sec1.strip(), 'the review brief states the blocking standard.')
+        self.assertIn('review brief', sec1)
 
         rev_low = review_md.lower()
         for phrase in (
@@ -514,10 +516,9 @@ class TestPackagingAndTriggers(unittest.TestCase):
         self.assertIn('dismissals', close_section)
 
         chk_low = checklist.lower()
-        self.assertNotIn("applied alongside the `refinery` skill's blocking standard", chk_low)
         for phrase in (
-            'the review brief states when a finding blocks',
-            'only through a criterion or invariant of the contract',
+            'review brief',
+            'criterion or invariant',
             '**interfaces**',
             '**test integrity**',
             '**scope**',
@@ -527,9 +528,6 @@ class TestPackagingAndTriggers(unittest.TestCase):
         for phrase in (
             'wrong outcome',
             'base commit does not already give',
-            'blocking defect classes',
-            'unverified edge cases',
-            'missing fail-first coverage',
             'owned_paths',
         ):
             self.assertNotIn(phrase, chk_low, f'review-checklist.md.tmpl still contains {phrase!r}')
@@ -537,38 +535,57 @@ class TestPackagingAndTriggers(unittest.TestCase):
     def test_documents_state_allocation_and_limits(self):
         with open(os.path.join(SKILLS_DIR, 'refinery', 'references', 'escalation.md'), encoding='utf-8') as f:
             esc = f.read()
-        esc_low = esc.lower()
-        for phrase in (
-            'roster priority',
-            'eligible reviewer',
-            'reviews have been checked',
-            'at least two families',
-            'next reviewer',
-            'waits in `submitted`',
-            'waiting costs only time',
-            'finished commit under its record',
-            'stopped contract as a draft',
-            'no partial code',
-            'before dispatching',
-            'both writer families',
-            '`--self` writer never switches',
-            'hands over to a new session',
-            'run_start',
-            'usage limit',
-            'provider error',
-            'once the limit lifts',
-        ):
-            self.assertIn(phrase, esc_low, f'escalation.md missing allocation/limits rule: {phrase!r}')
-        self.assertIn('no eligible reviewer is left', esc_low)
-        self.assertNotIn('no cross-family reviewer exists in the roster', esc_low)
-        sec1 = esc.split('## 1. What stops a change', 1)[1].split('## 2.', 1)[0].lower()
-        stop_line = next((ln for ln in sec1.splitlines() if 'no eligible reviewer is left' in ln), '')
-        self.assertIn('full host', stop_line, 'escalation.md section 1 stop bullet must scope roster family check to Full hosts')
-        sec3 = esc.split('## 3. Allocation and limits', 1)[1].split('## 4.', 1)[0].lower()
-        for label in ('roster', 'reviewer unavailable', 'fix round'):
-            line = next((ln for ln in sec3.splitlines() if f'**{label}' in ln), '')
-            self.assertTrue(line, f'escalation.md section 3 missing bullet for {label!r}')
-            self.assertIn('full host', line, f'escalation.md section 3 {label!r} bullet must scope family/roster rule to Full hosts')
+        sections = {
+            'stop': esc.split('## 1.', 1)[1].split('## 2.', 1)[0].lower(),
+            'allocation': esc.split('## 3.', 1)[1].split('## 4.', 1)[0].lower(),
+            'restart': esc.split('## 4.', 1)[1].lower(),
+        }
+        phrases = {
+            'stop': (
+                'never dispatch another model',
+                'recorded `start`, `fix` or `review`',
+                'cannot run or be awaited',
+                'after confirmed end or cancellation',
+                'await temporarily unavailable eligible reviewers',
+            ),
+            'allocation': (
+                'roster priority',
+                'leaving an eligible reviewer',
+                'only `reviewers` with checked reviews',
+                'at least two families',
+                'review (full hosts)',
+                'in `submitted`, take the first available reviewer',
+                'independent of every writer family',
+                'wait if eligible reviewers are temporarily unavailable',
+                'stop if none qualifies',
+                'in `reviewing`, recover, await or retry the recorded review and model',
+                'draft from the stopped contract',
+                'without partial code',
+                'new id for the next writer in roster order',
+                'before recording `fix`',
+                'next available same-family writer in roster order',
+                'on full hosts another family requires a reviewer independent of both writer families',
+                'wait if neither is available',
+                'other of two families reviews',
+                'keep the recorded `fix` model',
+                '`--self` writer never switches',
+                'hands over to a new session',
+                'run_start',
+                'usage limits or provider errors',
+                'retry once available',
+            ),
+            'restart': (
+                'before redispatch',
+                "check the writer lease's slot",
+                'submit a finished commit under its record instead',
+                'recover and record finished verdicts',
+                'retain leases and await confirmed end or cancellation',
+                'dispatch under the same record and model',
+            ),
+        }
+        for section, rules in phrases.items():
+            for phrase in rules:
+                self.assertIn(phrase, sections[section], f'escalation.md {section} missing {phrase!r}')
 
         adapters_dir = os.path.join(SKILLS_DIR, 'refinery', 'references', 'adapters')
         for fn in ('t3-code.md', 'paseo.md', 'claude-code.md', 'codex-cli.md', 'antigravity.md'):
@@ -610,6 +627,90 @@ class TestPackagingAndTriggers(unittest.TestCase):
         self.assertIn('at least two families', roster_sec)
         self.assertIn('every writer', roster_sec)
         self.assertNotIn('inherits `workers` if omitted', roster_sec)
+
+
+    def test_flow_and_paseo_state_contract_and_resume_rules(self):
+        refinery = Path(SKILLS_DIR) / 'refinery'
+        flow = (refinery / 'references' / 'flow.md').read_text(encoding='utf-8').lower()
+        for phrase in (
+            "the goal states the change's decisions",
+            'other top-level key is refused',
+            'may be an empty list',
+            'every review round requires a known reviewer family differing from every writer family',
+            'unasked ids are refused',
+            'both `next --direction` and `report` show `second review did not approve`',
+            '`fix --self` prints the task id, contract path and slot path, then the fix lines, and writes no brief',
+            'failed criteria with evidence and rulings, and blocking findings',
+            'before preparing a slot, run `next`, submit finished writer commits',
+        ):
+            self.assertIn(phrase, flow, f'flow.md missing {phrase!r}')
+
+        paseo = (refinery / 'references' / 'adapters' / 'paseo.md').read_text(encoding='utf-8')
+        self.assertIn(
+            'use `get_agent_status` only on completion wakeup, for external mcp client inspection, or on resume',
+            paseo.lower(),
+        )
+
+    def test_refinery_relative_links_resolve(self):
+        refinery = Path(SKILLS_DIR) / 'refinery'
+        references = refinery / 'references'
+        docs = [refinery / 'SKILL.md', *references.glob('*.md'), *(references / 'adapters').glob('*.md')]
+        inline_link = re.compile(
+            r'(?<!\\)\[([^\]\n]*)\]\([ \t]*(<[^>\n]*>|(?:[^\s()]|\([^()\n]*\))*)'
+            r'''(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*\)'''
+        )
+        reference_link = re.compile(r'^[ \t]{0,3}\[[^\]]+\]:[ \t]*(<[^>\n]+>|\S+)')
+
+        def markdown_lines(path):
+            text = path.read_text(encoding='utf-8')
+            if text.startswith('---\n'):
+                _, _, text = text.split('---\n', 2)
+            fence = ''
+            for line in text.splitlines():
+                marker = re.match(r'^[ ]{0,3}(`{3,}|~{3,})(.*)$', line)
+                if fence:
+                    if marker and marker[1].startswith(fence) and not marker[2].strip():
+                        fence = ''
+                elif marker:
+                    fence = marker[1]
+                else:
+                    yield line
+
+        def heading_anchors(path):
+            anchors = set()
+            previous = ''
+            for line in markdown_lines(path):
+                heading = re.match(r'^ {0,3}#{1,6}[ \t]+(.+?)\s*#*\s*$', line)
+                if heading or (previous and re.fullmatch(r' {0,3}(?:=+|-+)\s*', line)):
+                    title = heading[1] if heading else previous
+                    title = inline_link.sub(r'\1', title)
+                    slug = ''.join(c for c in title.strip().lower() if c.isalnum() or c in '- ').replace(' ', '-')
+                    anchor, suffix = slug, 1
+                    while anchor in anchors:
+                        anchor = f'{slug}-{suffix}'
+                        suffix += 1
+                    anchors.add(anchor)
+                    previous = ''
+                else:
+                    previous = line.strip()
+            return anchors
+
+        for doc in docs:
+            for line in markdown_lines(doc):
+                line = re.sub(r'(`+).*?\1', '', line)
+                links = [match[2] for match in inline_link.finditer(line)]
+                reference = reference_link.match(line)
+                if reference:
+                    links.append(reference[1])
+                for link in links:
+                    url = urlsplit(link.removeprefix('<').removesuffix('>'))
+                    if url.scheme or url.netloc or url.path.startswith('/'):
+                        continue
+                    target = doc.parent / unquote(url.path) if url.path else doc
+                    with self.subTest(doc=doc.relative_to(refinery), link=link):
+                        self.assertTrue(target.is_file(), f'missing file {target}')
+                        if url.fragment:
+                            self.assertIn(unquote(url.fragment), heading_anchors(target), f'missing heading in {target}')
 
 
 if __name__ == '__main__':

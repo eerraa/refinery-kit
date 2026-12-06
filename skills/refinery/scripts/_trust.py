@@ -234,6 +234,7 @@ def read_gate_cmd_sha(primary, cfg, gov_ref):
 
 
 def compute_gate_cmd_sha(cfg, post_prepare_sha='', gate_script_sha=''):
+    """Hash the sorted JSON command and hook inputs, including a nonblank count regex."""
     checks = cfg.get('checks') or {}
     payload = {
         'gate_cmd': checks.get('gate_cmd'),

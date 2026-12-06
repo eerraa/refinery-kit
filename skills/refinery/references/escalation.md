@@ -1,29 +1,27 @@
 # Escalation (`refinery`)
 
 ## 1. What stops a change
-- A non-approving second review stops the change.
-- `flow.py stop C --reason TEXT` for writer `BLOCKED`, a wrong contract, a land conflict, when no eligible reviewer is left (Full hosts: no independent roster reviewer), or when the recorded model cannot run or be awaited (§3–4).
-- Stopped changes only accept `next`. Re-plan under a new id and use the target's new head after conflicts.
+- A non-approving second review stops the change. Use `flow.py stop C --reason TEXT` for writer `BLOCKED`, wrong contracts or land conflicts.
+- Never dispatch another model under a recorded `start`, `fix` or `review`. After confirmed end or cancellation (§4), stop if the recorded model cannot run or be awaited. Await temporarily unavailable eligible reviewers.
+- Stopped changes accept only `next`. After land conflicts, re-plan under a new id on the target's new head.
 
 ## 2. What goes to the owner
 Record only the owner's decisions with `cp.py "<state>" event USER_DECISION decision=APPROVE action=<action> <field> what="<the owner's words>"`.
 - `promote-protected candidate_sha=<sha>` for protected promotions.
 - `governance-change candidate_sha=<sha>` for `.refinery/` changes. Land with `--allow-governance-change`.
-- `contract-change contract_sha256=<sha>` after `start`, except writer-added criteria or tests while `BUILDING` before `submit`.
-- Product choices and scope beyond the contract.
+- Contract changes requiring approval (`plan` prints the command), product choices and extra scope.
 
 ## 3. Allocation and limits
-- **Roster (Full hosts)**: Follow roster priority, leaving an eligible reviewer. Use `reviewers` whose reviews have been checked, spanning at least two families.
-- **Reviewer unavailable (Full hosts)**: Use the next reviewer if independent of every writer. Otherwise the change waits in `SUBMITTED` (waiting costs only time).
-- **Writer unavailable**: Submit a finished commit under its record. Follow §4 before stopping. Re-plan with the stopped contract as a draft and no partial code.
-- **Fix round**: Keep start's slot and mode. Switch families only before dispatching `fix`. Full hosts need a reviewer independent of both writer families. A `--self` writer never switches.
-- **Lead handover & retries**: The Lead hands over to a new session, recording `RUN_START`. On usage limit or provider error, follow §4 before retrying once the limit lifts.
+- **Full roster**: Follow roster priority, leaving an eligible reviewer. Use only `reviewers` with checked reviews, spanning at least two families.
+- **Review (Full hosts)**: In `SUBMITTED`, take the first available reviewer independent of every writer family. Wait if eligible reviewers are temporarily unavailable. Stop if none qualifies. In `REVIEWING`, recover, await or retry the recorded review and model (§4).
+- **Writer unavailable**: Follow §4 before stopping. Draft from the stopped contract without partial code. Re-plan under a new id for the next writer in roster order.
+- **Fix**: Keep start's slot and mode. Before recording `fix`, optionally use the next available same-family writer in roster order. On Full hosts another family requires a reviewer independent of both writer families. Wait if neither is available (e.g., the other of two families reviews). Keep the recorded `fix` model. A `--self` writer never switches.
+- **Handover**: The Lead hands over to a new session (`RUN_START`) when unable to continue. Resume via §4 after usage limits or provider errors. Retry once available.
 
 ## 4. Restart
-[Record each delegate's handle](flow.md#resuming-work). On resume (new session, host restart, usage limit), run `flow.py next --direction`. Ask the host once per handle for status (`task_status` on T3 Code). Skip `waits=-`.
-- Read finished answers. Submit READY commits or record verdicts.
-- Retry only if the host confirms the task ended without an answer. Record `handle=-` before dispatching under the same record and model.
-- Host status unavailable (missing, `-` or unknown handle): check the slot's last commit and record findings with `flow.py rule`. Submit a finished writer commit under its record. Otherwise keep any lease and wait. Stop only after confirmed end or cancellation.
-- `--self` (`self: true`): inspect its slot and submit a finished commit under its record.
+[Record each delegate's handle](flow.md#resuming-work). Resume with `flow.py next --direction`. Check status once per awaited handle (`task_status` on T3 Code). Skip `waits=-`.
+- Check the writer lease's slot on resume and before redispatch, including `--self`. Submit a finished commit under its record instead. Recover and record finished verdicts.
+- Missing, `-` or unknown handle: record findings with `flow.py rule`, retain leases and await confirmed end or cancellation.
+- Retry only after confirmed end without answer. Record `handle=-`, then dispatch under the same record and model.
 
-A new `RUN_START` keeps earlier reviews valid.
+`RUN_START` preserves earlier reviews.
