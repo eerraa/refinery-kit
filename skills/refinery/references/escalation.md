@@ -3,7 +3,7 @@
 ## 1. What stops a change
 - A non-approving second review stops the change. On any host, run `flow.py stop C --reason TEXT` for writer `BLOCKED`, wrong contracts, land conflicts or no eligible reviewer.
 - Full hosts need a known-family roster reviewer independent of every writer family. See [Degraded eligibility](review.md#4-independence). Await temporarily unavailable eligible reviewers.
-- If a recorded `start`, `fix` or `review` model cannot run and cannot be awaited, run `stop` after confirmed end or cancellation (§4). Never dispatch another model under that record.
+- Never dispatch another model under a recorded `start`, `fix` or `review`. If its model cannot run and cannot be awaited, run `stop` after confirmed end or cancellation (§4).
 - [Re-plan after any stop](flow.md#states), using the target's new head after land conflicts.
 
 ## 2. What goes to the owner
