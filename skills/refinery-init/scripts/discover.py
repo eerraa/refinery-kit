@@ -65,7 +65,9 @@ def _cmake_presets(base_dir, prefix):
         if not isinstance(entries, list):
             continue
         for preset in entries:
-            name = preset.get('name') if isinstance(preset, dict) else None
+            if not isinstance(preset, dict) or preset.get('hidden') is True:
+                continue
+            name = preset.get('name')
             if isinstance(name, str) and name:
                 step = f'{chdir}{command} --preset {_command_arg(name)}{options}'
                 if kind == 'workflow':

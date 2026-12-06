@@ -420,8 +420,8 @@ def writer_brief(primary, cpath, change, task, spath, lease, extra, scope, gate_
             'status: READY or BLOCKED',
             'commit: for READY, the full 40-hex SHA of the slot HEAD. For BLOCKED, the full SHA of the last commit made this round or none.',
             'tests: the command and result of the last check you ran. For BLOCKED before any check, give not run.',
-            'concerns: every failing check, unmet criterion or mismatch seen, including those judged acceptable, or none',
-            'For BLOCKED, also give what blocks you and the last step finished in concerns.',
+            'concerns: every failing check, unmet criterion or mismatch seen, including those judged acceptable, or none. '
+            'For BLOCKED, also what blocks you and the last step finished.',
             *([
                 'Match each goal decision, requirement and invariant to a test or criterion that would show it.',
                 'Add criteria (by check or review) and tests where one is missing. Keep change, goal, scope,',
@@ -811,7 +811,8 @@ def fix_diff_marks(primary, prev, sha, ids, findings):
     if not is_full_sha(prev):
         return ['fix diff unavailable']
     try:
-        diff = run_git_bytes(primary, 'diff', '--name-only', '--no-renames', '-z', prev, sha, '--', check=False)
+        diff = run_git_bytes(primary, 'diff', '--name-only', '--no-renames', '--ignore-submodules=none',
+                             '-z', prev, sha, '--', check=False)
     except OSError:
         return ['fix diff unavailable']
     if diff.returncode:

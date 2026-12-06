@@ -61,7 +61,10 @@ class TestBuildDiscovery(unittest.TestCase):
 
     def test_discover_cmake_presets_at_root_and_below(self):
         presets = json.dumps({
-            f'{kind}Presets': [{'name': f'first-{kind}'}, {'name': f'next-{kind}'}]
+            f'{kind}Presets': [
+                None, {'name': 7}, {'name': ''}, {'name': f'hidden-{kind}', 'hidden': True},
+                {'name': f'first-{kind}', 'hidden': 1}, {'name': f'next-{kind}'},
+            ]
             for kind in ('configure', 'build', 'test', 'workflow')
         })
         for prefix in ('', 'native/'):
@@ -80,6 +83,18 @@ class TestBuildDiscovery(unittest.TestCase):
                 ]}])
                 self.assertEqual(report['gate_candidates'], [chdir + 'cmake --workflow --preset first-workflow'])
                 self.assertEqual(report['subcomponents'], [{'dir': component, 'stacks': ['cmake'], 'runners': []}] if prefix else [])
+
+    def test_discover_cmake_omits_hidden_only_preset_kind(self):
+        report = self.discover({
+            'CMakeLists.txt': '',
+            'CMakePresets.json': json.dumps({
+                'configurePresets': [{'name': 'configure'}],
+                'buildPresets': [{'name': 'hidden-build', 'hidden': True}],
+            }),
+        })
+        self.assertEqual(report['build_steps'], [
+            {'dir': '.', 'tool': 'cmake', 'steps': ['cmake --preset configure']},
+        ])
 
     def test_discover_cmake_without_usable_presets_and_meson(self):
         report = self.discover({

@@ -11,13 +11,13 @@ argument-hint: "[--team | --private] [--update]"
 Scaffold or safely update a repository's `.refinery/` workflow kit using **Inversion** (discover + interview + diff preview before any write) and **Generator** (fact-grounded templates with hard caps and zero placeholders).
 
 ## Hard Invariants (NEVER)
-- **No premature writes**: NEVER create or modify any file, `.gitignore`, or `info/exclude` entry before completing (1) `discover.py`, (2) the bounded interview (≤7 questions), and (3) presenting the full `render.py --dry-run` unified diff and receiving explicit user approval.
-- **Config-only boundary**: NEVER create or modify `.refinery/state/`, `QUEUE.json`, `MERGE_LEDGER.jsonl`, or Git worktrees. Runtime state and worktrees are initialized exclusively by the `refinery` skill (`slots.py init`).
-- **Safe re-run (`--update`)**: NEVER silently overwrite user-customized `.refinery/*.md` files (protected via `.refinery/.manifest.json` hashes) and NEVER change slot/branch topology while `.refinery/state/QUEUE.json` has any active (`IN_PROGRESS`/`PINNED`) lease.
-- **Zero placeholders & strict caps**: NEVER emit `TODO`, `TBD`, `FIXME`, or `<fill-in>`. Generated `.refinery/profile.md` MUST be ≤100 lines and `.refinery/worker-envelope.md` MUST be ≤40 lines.
-- **Zero personal leakage**: NEVER write personal absolute paths, private model slugs, or subscription settings into `.refinery/` (those belong in Layer 3 `~/.config/refinery/roster.json`).
-- **Passive context hygiene**: NEVER dump workflow prose into `AGENTS.md` or `CLAUDE.md`. Offer at most a 2-line optional pointer in `team` mode only if the user explicitly opts in.
-- **Bare repo guard**: If `discover.py` reports a bare repository, STOP unless the user supplies an explicit `--primary <checkout-path>`.
+- **No premature writes**: Never create or modify any file, `.gitignore`, or `info/exclude` entry before completing (1) `discover.py`, (2) the bounded interview (≤7 questions), and (3) presenting the full `render.py --dry-run` unified diff and receiving explicit user approval.
+- **Config-only boundary**: Never create or modify `.refinery/state/`, `QUEUE.json`, `MERGE_LEDGER.jsonl`, or Git worktrees. Runtime state and worktrees are initialized exclusively by the `refinery` skill (`slots.py init`).
+- **Safe re-run (`--update`)**: Never silently overwrite user-customized `.refinery/*.md` files (protected via `.refinery/.manifest.json` hashes) and never change slot/branch topology while `.refinery/state/QUEUE.json` has any active (`IN_PROGRESS`/`PINNED`) lease.
+- **Zero placeholders & strict caps**: Never emit `TODO`, `TBD`, `FIXME`, or `<fill-in>`. Generated `.refinery/profile.md` must be ≤100 lines and `.refinery/worker-envelope.md` must be ≤40 lines.
+- **Zero personal leakage**: Never write personal absolute paths, private model slugs, or subscription settings into `.refinery/` (those belong in Layer 3 `~/.config/refinery/roster.json`).
+- **Passive context hygiene**: Never dump workflow prose into `AGENTS.md` or `CLAUDE.md`. Offer at most a 2-line optional pointer in `team` mode only if the user explicitly opts in.
+- **Bare repo guard**: If `discover.py` reports a bare repository, stop unless the user supplies an explicit `--primary <checkout-path>`.
 
 ## Phase 1 — Automated Discovery (Read-Only)
 The kit scripts require Python 3.10 or later on the host, regardless of the project's language.
@@ -40,7 +40,7 @@ Read [references/interview-guide.md](references/interview-guide.md) when clarify
 2. **Worktree placement** *(ask when `has_primary_node_modules` is true, `scanner_collisions` are unproven, or `mode == private` with colliding tools)*: sibling `../<repo>-refinery-worktrees` + harness extra-dir guidance (recommended for JS/TS with `<primary>/node_modules` or unexcludable scanners) vs nested `.refinery/worktrees`.
 3. **Integration branch**: promote directly onto `<default_branch>` or a dedicated integration branch (e.g., `dev`)?
 4. **Worker slot count**: number of parallel worker slots (`w1..wN`, default `2`).
-5. **Checks & gate**: confirm the gate and optional success, count, and skip patterns. The fast command is optional while the gate runs at submit. Set the gate timeout to about twice the measured time for a cold build and test. Commands run without a shell and setup rejects standalone shell operators. Use a `.py` wrapper as `checks.gate_script` for multiple steps. See the interview guide for choosing and checking the test count pattern.
+5. **Checks & gate**: confirm the gate command or script and optional success, count, and skip patterns. The fast command is optional while the gate runs at submit. Set the gate timeout to about twice the measured time for a cold build and test. Commands run without a shell and setup rejects standalone shell operators. Use a `.py` wrapper as `checks.gate_script` for multiple steps. See the interview guide for choosing and checking the test count pattern.
 6. **Exclusive heavy/bench lock**: none (default) or a named exclusive lock (e.g., `heavy-build`, `gpu-bench`)?
 7. **Optional bootstrap hook**: none (default) or relative path under `.refinery/hooks/post_prepare.*` for post-checkout slot setup (venv/env link)?
 
