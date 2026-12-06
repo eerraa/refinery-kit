@@ -354,7 +354,7 @@ class TestEnforcedControlPlane(unittest.TestCase):
             r_n = run_tool(FLOW_PY, '--repo', repo, *args)
             self.assertEqual(r_n.returncode, 0, r_n.stderr)
             self.assertEqual(r_n.stdout, '')
-            self.assertEqual(r_n.stderr.splitlines(), ['charter: none'])
+            self.assertEqual(r_n.stderr, '')
         self.assertEqual(snap(), before)
 
     def test_8_review_chain_provider_prefix_cross_ticket_and_degraded(self):

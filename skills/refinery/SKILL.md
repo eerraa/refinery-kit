@@ -38,7 +38,7 @@ The first matching row wins; never fall back. Read only the matched adapter.
 5. `delegate_task` with `mode: "async"`, `isolation: "shared"`, `role` `implementation` or `review`, the entry's `providerInstanceId` and `model`, and `target.options` as an object (`{}` clears; never omit; convert legacy arrays); omit `runtimeMode`. Task names the brief (which names the slot).
 6. Every review is a fresh `delegate_task`, never `t3_thread_send`; never `t3_thread_send` to a top-level thread without `t3_thread_read` in the same turn.
 7. Never poll `task_status`; cancel unneeded runs with `task_cancel(taskId)`.
-8. After a `server restart` notice, call `task_status` once per in-flight `taskId` and check `git log -1` in each slot before dispatching again.
+8. Record each `delegate_task` handle. On resume, including after a `server restart` notice, call `task_status` once per handle from `flow.py next`. See [escalation.md §4](references/escalation.md#4-restart).
 9. NEVER use native subagents (`Agent`, `spawn_agent`, `invoke_subagent`) or T3 worktrees (`isolation: "worktree"`, `t3_worktree_handoff`).
 
 ## 3. Start of a run
@@ -47,7 +47,7 @@ The first matching row wins; never fall back. Read only the matched adapter.
 3. Record the run's charter (goal, limits, priorities; at most 16 KB): `flow.py charter FILE`.
 
 ## 4. The loop
-`flow.py --repo "<repo>" next` prints the charter, recent rulings and each change's allowed verb; run it. Read [references/flow.md](references/flow.md) first.
+Read [flow.md](references/flow.md). Run `next` for each change's allowed verb and `next --direction` at session start, after compaction and at handover.
 - `plan FILE`: store a contract (mode B default; mode A exception: [references/review.md](references/review.md)).
 - `start C --slot S --base REF (--model M | --self)`: reserve slot, write brief (none for `--self`), dispatch.
 - `submit C --sha SHA`: check slot, scope, tests and gate (`checks.fast_cmd` if `checks.gate_at_submit` is `false`).
@@ -58,7 +58,7 @@ The first matching row wins; never fall back. Read only the matched adapter.
 - `stop C --reason TEXT`: stop a live or READY change and free its slot.
 - `charter FILE`: record the run's direction.
 - `rule TEXT [--change C]`: record a ruling (`mode=A:`, `repairs`).
-- `next [C] [--all]`: print states.
+- `next [C] [--all] [--direction]`: print states.
 - `report`: print times, builds, reviews, rulings and dismissals.
 
 A finding blocks only on a wrong outcome reviewed commits bring in that the base commit does not already give, breaking a contract criterion or invariant on default configuration with trusted parts behaving; a defect the base already has is a note ([references/review.md](references/review.md)).

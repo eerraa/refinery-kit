@@ -145,8 +145,15 @@ class TestFlowLand(unittest.TestCase):
     def test_charter_and_rulings_printed_by_next(self):
         self.plan('C1')
         r = self.ok(self.flow('next'))
-        self.assertEqual(r.stderr.splitlines(), ['charter: none'])
+        self.assertEqual(r.stderr, '')
         self.assertEqual([ln.split()[0] for ln in r.stdout.splitlines()], ['C1'])
+
+        self.ok(self.flow('rule', 'before the first charter'))
+        prior = self.rows()[-1]
+        view = self.ok(self.flow('next', '--direction')).stdout.splitlines()
+        self.assertEqual(view[:3], ['charter: none', f"rule {prior['ts']} -: before the first charter",
+                                    'C1 state=PLANNED slot=- sha=-'])
+        self.ok(self.flow('rule', 'C1 ruling before both charters', '--change', 'C1'))
 
         stored = os.path.join(self.sdir, 'charter.md')
         before = self.snap()
@@ -158,6 +165,7 @@ class TestFlowLand(unittest.TestCase):
             self.assertEqual(self.snap(), before, label)
         self.assertFalse(os.path.exists(stored))
         self.ok(self.flow('charter', self.json_file(None, raw=b'x' * (16 * 1024))))
+        self.ok(self.flow('rule', 'between charters'))
         lines = [f'line {n}: keep the command line stable — ünïcode' for n in range(1, 21)]
         raw = ('\n'.join(lines) + '\n').encode('utf-8')
         self.ok(self.flow('charter', self.json_file(None, raw=raw)))
@@ -175,7 +183,7 @@ class TestFlowLand(unittest.TestCase):
         r = self.flow('rule', 'C9 waits for C1', '--change', 'C9')
         self.assertIn('refused: C9 is UNPLANNED; allowed: plan', r.stderr)
         self.assertEqual(self.snap(), before)
-        texts = [f'ruling {n}: no new dependencies' for n in range(1, 6)] + ['C1 keeps the old flag ' + 'x' * 278]
+        texts = [f'ruling {n}: no  new dependencies' for n in range(1, 7)] + ['C1 keeps the old flag ' + 'x' * 278]
         for text in texts[:-1]:
             self.ok(self.flow('rule', text))
         self.assertEqual(len(texts[-1]), 300)
@@ -185,17 +193,35 @@ class TestFlowLand(unittest.TestCase):
                          {'event': 'DECISION', 'flow': 'rule', 'ticket': 'C1', 'ruling': texts[-1]})
         self.assertEqual(self.states('C1'), ['PLANNED'])
 
-        # next prints the charter's path and first 12 lines, then the last five rulings, then the changes.
+        # Identical timestamps still separate earlier global rulings from those following the last charter row.
+        ts = '2026-11-02T09:00:00+00:00'
+        rows = self.rows()
+        for row in rows:
+            if row.get('flow') in ('charter', 'rule'):
+                row['ts'] = ts
+        with open(os.path.join(self.sdir, 'MERGE_LEDGER.jsonl'), 'w', encoding='utf-8', newline='\n') as f:
+            f.writelines(json.dumps(row) + '\n' for row in rows)
+
         r = self.ok(self.flow('next'))
-        err = r.stderr.splitlines()
-        self.assertEqual(len(err), 1 + 12 + 5, err)
-        self.same_path(err[0], f'charter: {stored}')
-        self.assertEqual(err[1:13], lines[:12])
-        for ln, (ticket, text) in zip(err[13:], [('-', t) for t in texts[1:5]] + [('C1', texts[-1])]):
-            self.assertTrue(ln.startswith('rule ') and ln.endswith(f' {ticket}: {text}'), ln)
+        self.assertEqual(r.stderr, '')
         self.assertEqual([ln.split()[0] for ln in r.stdout.splitlines()], ['C1'])
         r = self.ok(self.flow('next', 'C1'))
         self.assertEqual(r.stderr, '')
+
+        global_rules = [f'rule {ts} -: {text}' for text in texts[:-1]]
+        change_rules = [f'  rule {ts}: C1 ruling before both charters', f'  rule {ts}: {texts[-1]}']
+        r = self.ok(self.flow('next', '--direction', 'C1'))
+        out = r.stdout.splitlines()
+        self.assertEqual(r.stderr, '')
+        self.assertEqual(len(out), 1 + 12 + len(global_rules) + 1 + len(change_rules) + 1, out)
+        self.same_path(out[0], f'charter: {stored}')
+        self.assertEqual(out[1:13], lines[:12])
+        self.assertEqual(out[13:-1], [*global_rules, 'C1 state=PLANNED slot=- sha=-', *change_rules])
+        self.assertEqual(out[-1].split()[:5], ['C1', 'state=PLANNED', 'next=start', 'waits=-', 'handle=-'])
+
+        report = self.ok(self.flow('report')).stdout.splitlines()
+        self.assertEqual(report[1:-1], change_rules + global_rules)
+        self.assertTrue(report[-1].startswith('total (whole ledger) changes=1 model_runs=0 '))
 
     # B3
 
@@ -396,6 +422,17 @@ class TestFlowLand(unittest.TestCase):
                                                             ['C3', 'state=PLANNED', 'next=start']])
         self.assertEqual(self.states('C1', 'C2'), ['PROMOTED', 'STOPPED'])
 
+        lines = self.ok(self.flow('next', '--direction')).stdout.splitlines()
+        self.assertEqual(lines[:2], ['charter: none', 'C3 state=PLANNED slot=- sha=-'])
+        self.assertEqual(len(lines), 3)
+        lines = self.ok(self.flow('next', '--direction', '--all')).stdout.splitlines()
+        self.assertEqual(lines[:2], ['charter: none', f'C1 state=PROMOTED slot=w1 sha={sha}'])
+        self.same_path(lines[2], f"  verdict: {os.path.join(self.sdir, 'verdicts', 'C1-r1.json')}")
+        self.assertEqual(lines[3:6], ['C2 state=STOPPED slot=- sha=-', '  stopped: dropped', 'C3 state=PLANNED slot=- sha=-'])
+        self.assertEqual([ln.split()[:3] for ln in lines[6:]], [['C1', 'state=PROMOTED', 'next=none'],
+                                                                ['C2', 'state=STOPPED', 'next=none'],
+                                                                ['C3', 'state=PLANNED', 'next=start']])
+
         # A change promoted by slots.py promote itself: land records the promotion and runs neither gate nor promote.
         head = self.head()
         sha4 = self.ready('C4', NOTES, slot='w2', scope=['notes.md'], tests=[])
@@ -448,7 +485,7 @@ class TestFlowLand(unittest.TestCase):
             'C1 to_ready=10m to_promoted=25m builds=1 reviews=1 fix_round=no state=PROMOTED',
             'C2 to_ready=41m to_promoted=- builds=2 reviews=2 fix_round=yes state=READY',
             'C3 to_ready=- to_promoted=- builds=0 reviews=0 fix_round=no state=PLANNED',
-            'total changes=3 model_runs=5 median_to_ready=25.5m approved_at_first_review=1'])
+            'total (whole ledger) changes=3 model_runs=5 median_to_ready=25.5m approved_at_first_review=1'])
         self.assertEqual(files(), before)
 
     # S1
@@ -961,6 +998,8 @@ class TestFlowLand(unittest.TestCase):
         })
         self.ok(self.flow('verdict', 'C1', '--file', v2, '--rule', 'F1=pass:callers pass ints only',
                           '--dismiss', 'F3:naming style is a note'))
+        self.ok(self.flow('rule', 'leave caller validation to another change', '--change', 'C1'))
+        lead_rule = self.rows()[-1]
         self.ok(self.flow('land', 'C1'))
 
         # C2 has neither dismissed findings nor rulings: report prints nothing new for it.
@@ -982,14 +1021,15 @@ class TestFlowLand(unittest.TestCase):
         tot_idx = len(lines) - 1
         self.assertIn('builds=2 reviews=2 fix_round=yes state=PROMOTED', lines[c1_idx])
         self.assertIn('builds=1 reviews=1 fix_round=no state=READY', lines[c2_idx])
-        self.assertTrue(lines[tot_idx].startswith('total changes=2 model_runs=6 '), lines[tot_idx])
+        self.assertTrue(lines[tot_idx].startswith('total (whole ledger) changes=2 model_runs=6 '), lines[tot_idx])
         self.assertTrue(lines[tot_idx].endswith(' approved_at_first_review=1'), lines[tot_idx])
 
         # C2 has no extra lines between its summary line and total.
         self.assertEqual(c2_idx + 1, tot_idx, lines)
 
         # C1 has lines naming both dismissed findings (F2, F3) with reasons, and both rulings (R2=fail, F1=pass) with reasons.
-        c1_details = lines[c1_idx + 1:c2_idx]
+        self.assertEqual(lines[c2_idx - 1], f"  rule {lead_rule['ts']}: leave caller validation to another change")
+        c1_details = lines[c1_idx + 1:c2_idx - 1]
         self.assertEqual(len(c1_details), 4, c1_details)
         self.assertIn('  dismissed F2: already present in the base commit', c1_details)
         self.assertIn('  dismissed F3: naming style is a note', c1_details)

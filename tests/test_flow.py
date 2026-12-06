@@ -769,6 +769,16 @@ class TestFlow(unittest.TestCase):
                                'notes': ['REWORK would be wrong: naming nit only']})
         with open(path, 'rb') as f:
             raw = f.read()
+        verdicts = [os.path.join(self.sdir, 'verdicts', f'C1-r{round_num}.json') for round_num in (1, 2)]
+        # Simulate interruption after storing the second verdict file and before appending its REVIEW.
+        shutil.copyfile(path, verdicts[1])
+        before = self.snap()
+        pending = self.ok(self.flow('next', 'C1', '--direction')).stdout.splitlines()
+        self.assertEqual(pending[:2], ['charter: none', f'C1 state=REVIEWING slot=w1 sha={sha2}'])
+        self.assertEqual([os.path.normcase(line) for line in pending[2:-1]],
+                         [os.path.normcase(f'  verdict: {path}') for path in verdicts])
+        self.assertEqual(pending[-1].split()[:5], ['C1', 'state=REVIEWING', 'next=verdict', 'waits=C1-r2', 'handle=-'])
+        self.assertEqual(self.snap(), before)
         r = self.ok(self.flow('verdict', 'C1', '--file', path, '--rule', 'R2=pass:the new test covers sub(1, 4)'))
         self.assertIn('APPROVED -> READY', r.stdout)
         rows = self.rows()
@@ -787,6 +797,10 @@ class TestFlow(unittest.TestCase):
         self.assertIsNone(err)
         self.assertEqual(info['verdict'], 'APPROVED')
         self.assertEqual(self.next_fields('C1')['state'], 'READY')
+        ready = self.ok(self.flow('next', '--direction', 'C1')).stdout.splitlines()
+        self.assertEqual(ready[:2], ['charter: none', f'C1 state=READY slot=w1 sha={sha2}'])
+        self.assertEqual(ready[2:-1], pending[2:-1])
+        self.assertEqual(ready[-1].split()[:5], ['C1', 'state=READY', 'next=land', 'waits=-', 'handle=-'])
 
     # A6
 
@@ -829,6 +843,11 @@ class TestFlow(unittest.TestCase):
         self.assertIn('REWORK -> STOPPED', r.stdout)
         fields = self.next_fields('C1')
         self.assertEqual((fields['state'], fields['next'], fields['builds'], fields['reviews']), ('STOPPED', 'none', '2', '2'))
+        stopped = self.ok(self.flow('next', '--direction', 'C1')).stdout.splitlines()
+        self.assertEqual(stopped[:3], ['charter: none', f'C1 state=STOPPED slot=w1 sha={sha2}',
+                                      '  stopped: second review did not approve'])
+        report = self.ok(self.flow('report')).stdout.splitlines()
+        self.assertEqual(report[1:3], ['  ruling R3=fail: needs a test for callers', '  stopped: second review did not approve'])
         before = self.snap()
         r = self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER)
         self.assertNotEqual(r.returncode, 0)
@@ -1000,10 +1019,16 @@ class TestFlow(unittest.TestCase):
     def test_stop_releases_lease(self):
         self.plan()
         self.start()
-        self.ok(self.flow('stop', 'C1', '--reason', 'split into two changes'))
+        reason = 'split into two changes\n\tand re-plan'
+        self.ok(self.flow('stop', 'C1', '--reason', reason))
         b = self.rows()[-1]
         self.assertEqual({k: b.get(k) for k in ('event', 'ticket', 'reason', 'flow')},
-                         {'event': 'BLOCKED', 'ticket': 'C1', 'reason': 'split into two changes', 'flow': 'stop'})
+                         {'event': 'BLOCKED', 'ticket': 'C1', 'reason': reason, 'flow': 'stop'})
+        stopped = self.ok(self.flow('next', 'C1', '--direction')).stdout.splitlines()
+        self.assertEqual(stopped[:3], ['charter: none', 'C1 state=STOPPED slot=w1 sha=-',
+                                      '  stopped: split into two changes and re-plan'])
+        report = self.ok(self.flow('report')).stdout.splitlines()
+        self.assertEqual(report[1:-1], ['  stopped: split into two changes and re-plan'])
         lease = self.queue()['slots']['w1']
         self.assertEqual(lease['status'], 'IDLE')
         for key in ('ticket_id', 'task_id', 'dispatch_state', 'base_sha', 'branch'):
@@ -1038,12 +1063,50 @@ class TestFlow(unittest.TestCase):
 
     # A8
 
+    def test_next_uses_latest_handle_in_ledger_order(self):
+        self.plan('C0')
+        self.plan()
+        self.start()
+
+        def record(handle, ticket='C1', task='C1-w1', what='handle'):
+            self.ok(run_py(CP_PY, self.sdir, 'event', 'DECISION', f'what={what}', f'ticket={ticket}',
+                           f'task_id={task}', f'handle={handle}'))
+
+        queue = self.queue()
+        record('stale')
+        record('current')
+        record('other-task', task='C1-r1')
+        record('other-ticket', ticket='C0')
+        record('not-a-handle-record', what='finding')
+        rows = self.rows()
+        for row in rows:
+            if row.get('handle') == 'stale':
+                row['ts'] = '2099-01-01T00:00:00+00:00'
+        with open(os.path.join(self.sdir, 'MERGE_LEDGER.jsonl'), 'w', encoding='utf-8', newline='\n') as f:
+            f.writelines(json.dumps(row) + '\n' for row in rows)
+
+        before = self.snap()
+        lines = self.ok(self.flow('next')).stdout.splitlines()
+        self.assertEqual(lines[0].split()[:5], ['C0', 'state=PLANNED', 'next=start', 'waits=-', 'handle=-'])
+        self.assertEqual(lines[1].split()[:5], ['C1', 'state=BUILDING', 'next=submit', 'waits=C1-w1', 'handle=current'])
+        view = self.ok(self.flow('next', '--direction')).stdout.splitlines()
+        self.assertEqual(view[:3], ['charter: none', 'C0 state=PLANNED slot=- sha=-', 'C1 state=BUILDING slot=w1 sha=-'])
+        self.assertEqual([ln.split()[:5] for ln in view[3:]], [ln.split()[:5] for ln in lines])
+        self.assertEqual(self.snap(), before)
+        record('-')
+        self.assertEqual(self.next_fields('C1')['handle'], '-')
+        self.assertEqual(self.queue(), queue)
+        self.assertNotIn('flow', self.rows()[-1])
+
     def test_next_reports_state_and_minutes(self):
         self.plan('C1')
         sha = self.submitted('C2')
         self.ok(self.flow('review', 'C2', '--model', REVIEWER))
         fields = self.next_fields('C2')
         self.assertEqual((fields['state'], fields['next'], fields['waits']), ('REVIEWING', 'verdict', 'C2-r1'))
+        reviewing = self.ok(self.flow('next', 'C2', '--direction')).stdout.splitlines()
+        self.assertEqual(reviewing[:2], ['charter: none', f'C2 state=REVIEWING slot=w1 sha={sha}'])
+        self.assertEqual(len(reviewing), 3)
         self.ok(self.verdict('C2', sha, [('R1', 'fail', 'app.py:5 wrong'), ('R2', 'pass', ''), ('R3', 'pass', '')]))
         self.ok(self.flow('fix', 'C2', '--slot', 'w1', '--model', WRITER))
 
