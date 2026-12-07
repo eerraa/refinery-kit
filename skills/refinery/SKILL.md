@@ -63,7 +63,7 @@ Run `next` for each change's allowed verb and `next --direction` at session star
 
 If a gate can outlast the shell timeout, run `submit` or `land` in the background and wait for completion. Read [escalation.md](references/escalation.md) when a step does not pass.
 
-PLANNED, BUILDING, SUBMITTED, REVIEWING, then READY or REWORK. A fix continues through FIXING, SUBMITTED and REVIEWING to READY or STOPPED. `stop` gives STOPPED; `land` makes READY PROMOTED. READY means the review chain is complete and the gate still decides promotion. Only rows these verbs write (marked `flow`) move a state. After any stop, re-plan under a new id.
+PLANNED, BUILDING, SUBMITTED, REVIEWING, then READY or REWORK. A fix continues through FIXING, SUBMITTED and REVIEWING to READY or STOPPED. `stop` gives STOPPED; `land` makes READY PROMOTED. READY means the review chain is complete and the gate still decides promotion. Only rows these verbs write (marked `flow`) move a state. After any stop, re-plan under a new id only as allowed by [escalation](references/escalation.md#1-what-stops-a-change).
 
 Record only the owner's decisions as `USER_DECISION`.
 

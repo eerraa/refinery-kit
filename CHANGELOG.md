@@ -2,9 +2,16 @@
 
 All notable changes to `refinery-kit` are documented in this file.
 
-## [Unreleased]
+Each change gets its own provisional release number. The intended final release is `V1.0.0`. The historical `v1.0.0` tag remains part of the release history.
+
+## [4.0.1] - 2026-12-07
 
 - Added a README section on when to use `/refinery` and what a run costs.
+- Documented why `skills-ref` 0.1.1 rejects all three manifests and how hosts use their invocation settings.
+- Clarified the expected five-host checks, the observed T3 Code development run, and the missing comparable baseline and four host runs.
+- Corrected the Antigravity global skills directory to `~/.gemini/config/skills/`.
+- Instructed writers to preserve test coverage and Leads to escalate repeated failures to the owner.
+- Documented that the kit enforces no token or spending cap.
 
 ## [4.0.0] - 2026-12-07
 
