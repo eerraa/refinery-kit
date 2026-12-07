@@ -1,0 +1,36 @@
+{
+  "schema_version": 2,
+  "comment": "Copy to ~/.config/refinery/roster.json (or set REFINERY_USER_CONFIG) and keep only the harness blocks you use. Arrays are priority order (put your most abundant quota first). Put in reviewers only models whose reviews have been checked. For a cross-family run, keep at least two families in reviewers and ensure every worker leaves an eligible cross-family reviewer. Pass entries verbatim. List each T3 Code model or whole Paseo provider string under exactly one family label.",
+  "families": {
+    "azurel": ["m01", "m02", "m03", "p01/m01"],
+    "brinel": ["m04", "p02/m02"]
+  },
+  "harnesses": {
+    "t3-code": {
+      "note": "Run orchestrator_capabilities to replace placeholder providerInstanceId, model, and options values with your enabled targets (use {} to clear inherited options).",
+      "roles": {
+        "workers": [
+          {"providerInstanceId": "i01", "model": "m01", "options": {"thought_level": "high"}},
+          {"providerInstanceId": "i02", "model": "m04", "options": {"reasoningEffort": "high"}}
+        ],
+        "reviewers": [
+          {"providerInstanceId": "i03", "model": "m03", "options": {"effort": "max"}},
+          {"providerInstanceId": "i02", "model": "m04", "options": {"reasoningEffort": "max"}},
+          {"providerInstanceId": "i01", "model": "m01", "options": {"thought_level": "xhigh"}}
+        ],
+        "research": {"providerInstanceId": "i01", "model": "m02", "options": {"thought_level": "medium"}}
+      }
+    },
+    "paseo": {
+      "roles": {
+        "workers": [
+          {"provider": "p02/m02", "settings": {"thinkingOptionId": "high"}}
+        ],
+        "reviewers": [
+          {"provider": "p01/m01", "settings": {"thinkingOptionId": "max"}},
+          {"provider": "p02/m02", "settings": {"thinkingOptionId": "high"}}
+        ]
+      }
+    }
+  }
+}

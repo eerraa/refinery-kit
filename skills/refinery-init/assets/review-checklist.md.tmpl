@@ -1,0 +1,8 @@
+# Where to look in ${repo_name}
+
+The review brief states when a finding blocks, and each point below blocks only through a criterion or invariant of the contract.
+
+1. **Interfaces**. Public functions, file formats, command-line flags or wire formats changed without matching callers and tests.
+2. **Test integrity** (`${gate_definition_globs_csv}`). Removed or weakened tests, skip or disable markers, or runner configuration that lets `${gate_cmd}` pass without running the tests.
+3. **Scope**. Edits outside the contract's `scope`, or leftover debug code or files.
+${stack_checklist_items}

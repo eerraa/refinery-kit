@@ -1,0 +1,18 @@
+# Harness Adapter: Claude Code (Degraded)
+
+## 1. Detection (Priority 3)
+- Match when Claude Code's native `Agent` tool is present and neither T3 Code (`orchestrator_capabilities`) nor Paseo (`create_agent`) is present.
+
+## 2. Worktree & Extra-Directory Discipline
+- Never pass `isolation: "worktree"` to `Agent` — unmanaged `.claude/worktrees/` bypass `slots.py` and `QUEUE.json` leases.
+- If `worktrees_dir` is a sibling directory (e.g., JS/TS repo with `<primary>/node_modules`), launch Claude Code with `--add-dir <worktrees_dir>` (or configure `permissions.additionalDirectories`).
+
+## 3. Dispatch Signatures (Non-Forked Fresh Contexts)
+- **Writer**:
+  - Call `Agent` with a fresh non-forked general-purpose subagent (never fork the Lead conversation), `run_in_background: true` for parallel disjoint slots when supported, passing the writer brief path.
+- **Independent Reviewer**:
+  - Call `Agent` with **`subagent_type: "Plan"`** (read-only, non-forked fresh context, retains parent model reasoning capability — do not use search-oriented `Explore`).
+  - Provide only the review brief path that `flow.py review` printed and the writer's concerns (zero author reasoning history).
+- **Re-reviews**: Launch a brand-new `Agent(subagent_type="Plan")` with the second review brief.
+
+For resume, follow [escalation.md §4](../escalation.md#4-restart).

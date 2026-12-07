@@ -1,0 +1,1438 @@
+#!/usr/bin/env python3
+"""Refinery flow driver: carry changes from a fixed contract to an approved commit and on to the target branch with narrow verbs.
+
+  flow.py [--repo R] [--primary P] plan FILE
+  flow.py [--repo R] [--primary P] start CHANGE --slot S --base REF (--model M | --self) [--task-id T]
+  flow.py [--repo R] [--primary P] submit CHANGE --sha SHA
+  flow.py [--repo R] [--primary P] review CHANGE --model M [--task-id T]
+  flow.py [--repo R] [--primary P] verdict CHANGE --file F [--rule ID=pass:REASON | --rule ID=fail:REASON ...] [--dismiss Fn:REASON ...] [--dry-run]
+  flow.py [--repo R] [--primary P] fix CHANGE --slot S (--model M | --self) [--task-id T]
+  flow.py [--repo R] [--primary P] stop CHANGE --reason TEXT
+  flow.py [--repo R] [--primary P] charter FILE
+  flow.py [--repo R] [--primary P] rule TEXT [--change CHANGE]
+  flow.py [--repo R] [--primary P] land CHANGE [CHANGE ...] [--target BRANCH] [--dry-run] [--allow-governance-change]
+  flow.py [--repo R] [--primary P] next [CHANGE] [--all] [--direction]
+  flow.py [--repo R] [--primary P] report
+
+A change's state is derived only from the ledger rows these verbs append; each carries a `flow` field.
+"""
+import argparse
+import contextlib
+import datetime
+import io
+import json
+import ntpath
+import os
+import re
+import statistics
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import slots  # noqa: E402
+from _fs import fail, file_lock, sha256_bytes, write_bytes, write_json  # noqa: E402
+from _gate import check_gate_receipt, execute_gate, find_gate_receipt  # noqa: E402
+from _git import (  # noqa: E402
+    git_diff_changed_lines,
+    git_diff_names_no_renames,
+    git_diff_status_no_renames,
+    glob_match,
+    resolve_repo_context,
+    run_git,
+    run_git_bytes,
+)
+from _proc import build_command_argv, run_managed_process, sanitize_gate_env  # noqa: E402
+from _review import (  # noqa: E402
+    POS_DECISIONS, active_run_slice, is_full_sha, resolve_review, role_kind, run_is_cross_family, sha_eq,
+    writer_families, writer_models,
+)
+from _roster import model_family, reviewer_models, roster_path  # noqa: E402
+from _state import (  # noqa: E402
+    append_event_unlocked,
+    iter_ledger_unlocked,
+    load_queue_unlocked,
+    locked,
+)
+from _trust import (  # noqa: E402
+    compile_check_regex,
+    compute_gate_cmd_sha,
+    configured_slots,
+    gate_at_submit_enabled,
+    gate_timeout_seconds,
+    load_trusted_governance,
+    load_trusted_hooks,
+    read_gate_cmd_sha,
+    resolve_worktrees_dir,
+    state_dir_of,
+)
+
+ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+MAX_BYTES = 64 * 1024
+LIVE = ('PLANNED', 'BUILDING', 'SUBMITTED', 'REVIEWING', 'REWORK', 'FIXING')
+ALLOWED = {None: 'plan', 'PLANNED': 'start', 'BUILDING': 'submit', 'SUBMITTED': 'review', 'REVIEWING': 'verdict',
+           'REWORK': 'fix', 'FIXING': 'submit', 'READY': 'land', 'STOPPED': 'next', 'PROMOTED': 'next'}
+RELEASE_KEYS = ('ticket_id', 'task_id', 'dispatch_state', 'reservation_id', 'release_on', 'pinned_at', 'base_sha', 'branch')
+CHARTER_MAX = 16 * 1024
+
+
+def text(v):
+    return isinstance(v, str) and bool(v.strip())
+
+
+def flat(v):
+    return ' '.join(str(v).split())
+
+
+def _unique_keys(pairs):
+    if len({k for k, _ in pairs}) != len(pairs):
+        raise ValueError('duplicate key')
+    return dict(pairs)
+
+
+def read_json(path, limit=MAX_BYTES):
+    """Return (bytes, value) of a UTF-8 JSON file; duplicate keys are refused. limit=None reads a file flow.py wrote itself."""
+    try:
+        with open(path, 'rb') as f:
+            raw = f.read() if limit is None else f.read(limit + 1)
+    except OSError as e:
+        fail(f'cannot read {path}: {e}')
+    if limit is not None and len(raw) > limit:
+        fail(f'{path} is larger than 64 KB')
+    return raw, decode_json(raw, path)
+
+
+def decode_json(raw, path):
+    try:
+        return json.loads(raw.decode('utf-8-sig'), object_pairs_hook=_unique_keys)
+    except ValueError as e:
+        fail(f'{path} is not UTF-8 JSON: {e}')
+
+
+def write_brief(sdir, task, lines):
+    path = os.path.join(sdir, 'briefs', f'{task}.md')
+    write_bytes(path, ('\n'.join(lines) + '\n').encode('utf-8'))
+    return path
+
+
+def check_one_line(statement, label, bad):
+    if not text(statement) or statement.splitlines() != [statement]:
+        bad(f'{label} must have non-empty one-line text')
+    try:
+        statement.encode('utf-8')
+    except UnicodeEncodeError:
+        bad(f'{label} text must encode as UTF-8')
+
+
+def source_path(primary, source):
+    return os.path.abspath(os.path.join(primary, source))
+
+
+def check_requirements(requirements, criteria, tests, bad):
+    if not isinstance(requirements, list) or not requirements:
+        bad('requirements must be a non-empty list')
+    criterion_ids = {k['id'] for k in criteria}
+    ids = set()
+    uncited = []
+    criterion_texts = '\n'.join(k['text'] for k in criteria)
+    for requirement in requirements:
+        if not isinstance(requirement, dict) or requirement.keys() != {'id', 'text'}:
+            bad('each requirement needs exactly id and text')
+        rid, statement = requirement['id'], requirement['text']
+        if not isinstance(rid, str) or not ID_RE.fullmatch(rid):
+            bad('requirement id must be an id of at most 64 letters, digits, ".", "_" or "-"')
+        if re.fullmatch(r'[Ff][0-9]+', rid):
+            bad(f'requirement id {rid} is reserved for findings')
+        if rid in ids:
+            bad(f'requirement ids must be unique: {rid}')
+        if rid in criterion_ids:
+            bad(f'requirement id {rid} is also a criterion id')
+        ids.add(rid)
+        check_one_line(statement, f'requirement {rid}', bad)
+        citation = rf'(?<![A-Za-z0-9_.-]){re.escape(rid)}(?![A-Za-z0-9_-]|\.[A-Za-z0-9])'
+        if not re.search(citation, criterion_texts):
+            uncited.append(rid)
+    unchecked = [k['id'] for k in criteria if k['by'] == 'check' and not any(t in k['text'] for t in tests)]
+    problems = []
+    if uncited:
+        problems.append(f"uncited requirement ids: {', '.join(uncited)}")
+    if unchecked:
+        problems.append(f"check criterion ids without a tests text: {', '.join(unchecked)}")
+    if problems:
+        bad('. '.join(problems))
+
+
+def check_contract(c, label, primary=None):
+    """Validate the contract. Only plan supplies primary to check whether source files exist."""
+    def bad(msg):
+        fail(f'invalid contract {label}: {msg}')
+    keys = {'change', 'criteria', 'goal', 'scope', 'tests'}
+    if not isinstance(c, dict) or not keys <= set(c) <= keys | {'invariants', 'requirements', 'sources'}:
+        bad('keys must be exactly change, goal, scope, criteria, tests and optionally invariants, requirements and sources')
+    if not isinstance(c['change'], str) or not ID_RE.match(c['change']):
+        bad('change must be an id of at most 64 letters, digits, ".", "_" or "-"')
+    if not text(c['goal']):
+        bad('goal must be non-empty text')
+    if not isinstance(c['scope'], list) or not c['scope'] or not all(text(g) for g in c['scope']):
+        bad('scope must be a non-empty list of non-empty globs')
+    if not isinstance(c['tests'], list) or not all(text(t) and '\n' not in t and '\r' not in t for t in c['tests']):
+        bad('tests must be a list of non-empty one-line texts')
+    # Each invariant is one line of the review brief, so no text may hold a line boundary that str.splitlines knows.
+    inv = c.get('invariants', [])
+    if not isinstance(inv, list) or not all(text(t) and t.splitlines() == [t] for t in inv):
+        bad('invariants must be a list of non-empty one-line texts')
+    crit = c['criteria']
+    if not isinstance(crit, list) or not crit:
+        bad('criteria must be a non-empty list')
+    for k in crit:
+        if not (isinstance(k, dict) and sorted(k) == ['by', 'id', 'text'] and isinstance(k['id'], str) and ID_RE.match(k['id'])
+                and k['by'] in ('check', 'review') and text(k['text'])):
+            bad(f'each criterion needs exactly id (an id), by (check or review) and text: {json.dumps(k)[:200]}')
+    if len({k['id'] for k in crit}) != len(crit):
+        bad('criteria ids must be unique')
+    if any(re.fullmatch(r'[Ff][0-9]+', k['id']) for k in crit):
+        bad('criterion ids made of F (either case) and digits are reserved for findings')
+    if all(k['by'] != 'review' for k in crit):
+        bad('at least one criterion must be by review')
+    if 'requirements' in c:
+        check_requirements(c['requirements'], crit, c['tests'], bad)
+    if 'sources' in c:
+        sources = c['sources']
+        if not isinstance(sources, list) or not sources:
+            bad('sources must be a non-empty list')
+        for source in sources:
+            check_one_line(source, 'each source', bad)
+            if primary is not None and not os.path.isfile(os.path.join(primary, source)):
+                bad(f'source {source!r} is not an existing file')
+    return c
+
+
+def contract_path(sdir, change):
+    return os.path.join(sdir, 'contracts', f'{change}.json')
+
+
+def revision_path(sdir, digest):
+    """Name a revision by the SHA-256 of the exact planned contract bytes."""
+    if isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest):
+        return os.path.join(sdir, 'contract_revisions', f'{digest}.json')
+    return None
+
+
+def matching_bytes(path, digest):
+    if path is None:
+        return None
+    try:
+        with open(path, 'rb') as f:
+            raw = f.read()
+    except OSError:
+        return None
+    return raw if sha256_bytes(raw) == digest else None
+
+
+def stored(sdir, kind, task):
+    """One directory per kind of stored file, named by task id, so no two tasks share a path."""
+    return os.path.join(sdir, kind, f'{task}.json')
+
+
+def load_contract(sdir, change, s):
+    path = contract_path(sdir, change)
+    digest = (s['plan'] or {}).get('contract_sha256')
+
+    def refuse_for_reconcile():
+        if matching_bytes(revision_path(sdir, digest), digest) is not None:
+            fail(f'refused: {path} is missing or differs from the contract recorded by plan. To restore it, run check.py --reconcile.')
+
+    try:
+        with open(path, 'rb') as f:
+            raw = f.read()
+    except OSError as e:
+        if isinstance(e, FileNotFoundError):
+            refuse_for_reconcile()
+        fail(f'cannot read {path}: {e}')
+    matches = sha256_bytes(raw) == digest
+    if not matches:
+        refuse_for_reconcile()
+    c = decode_json(raw, path)
+    if not matches:
+        fail(f'refused: {path} differs from the contract recorded by plan; plan it again')
+    return path, check_contract(c, path)
+
+
+def derive(rows, change):
+    """Fold the change's rows written by flow.py into its state; rows without a `flow` field never move it."""
+    s = dict(state=None, since=None, plan=None, first=None, writer=None, review=None, first_review_sha=None, sha=None,
+             failed=[], findings=[], found=0, builds=0, reviews=0, own=0, at={}, verdicts=[], stop_reason=None, stop_head=None)
+    for i, r in enumerate(rows):
+        if r.get('ticket') != change or not isinstance(r.get('flow'), str):
+            continue
+        st, ev, verb, new = s['state'], r.get('event'), r['flow'], None
+        if (ev, verb) == ('DECISION', 'plan') and st not in ('READY', 'STOPPED', 'PROMOTED'):
+            s['plan'], new = r, st or 'PLANNED'
+        elif ev == 'DISPATCH' and (verb, st) in (('start', 'PLANNED'), ('fix', 'REWORK')):
+            s['writer'], s['first'], s['builds'] = r, s['first'] or r, s['builds'] + 1
+            s['own'] += r.get('self') is True  # builds by the Lead itself (--self)
+            new = 'BUILDING' if verb == 'start' else 'FIXING'
+        elif (ev, verb) == ('RECEIPT', 'submit') and st in ('BUILDING', 'FIXING') and r.get('task_id') == s['writer'].get('task_id'):
+            s['sha'], new = r.get('worker_sha'), 'SUBMITTED'
+        elif (ev, verb, st) == ('DISPATCH', 'review', 'SUBMITTED'):
+            if s['reviews'] == 0:
+                s['first_review_sha'] = r.get('review_sha')
+            s['review'], s['reviews'], new = r, s['reviews'] + 1, 'REVIEWING'
+        elif (ev, verb, st) == ('REVIEW', 'verdict', 'REVIEWING') and r.get('task_id') == s['review'].get('task_id'):
+            s['failed'], s['findings'] = list(r.get('failed') or []), list(r.get('findings') or [])
+            s['found'] += len(s['findings']) + len(r.get('dismissed') or [])  # F ids stay unique within the change
+            s['verdicts'].append(i)
+            new = 'READY' if r.get('verdict') == 'APPROVED' else 'REWORK' if s['reviews'] == 1 else 'STOPPED'
+            if new == 'STOPPED':
+                s['stop_reason'] = 'second review did not approve'
+        elif (ev, verb) == ('BLOCKED', 'stop') and st in LIVE + ('READY',):
+            s['stop_reason'], s['stop_head'] = r.get('reason'), r.get('head')
+            new = 'STOPPED'
+        elif (ev, verb, st) == ('DECISION', 'land', 'READY') and sha_eq(r.get('approved_sha'), s['sha']):
+            new = 'PROMOTED'
+        if new and new != st:
+            s['state'], s['since'], s['at'][new] = new, r.get('ts'), r.get('ts')
+    return s
+
+
+def expect(rows, change, states):
+    s = derive(rows, change)
+    if s['state'] not in states:
+        fail(f"refused: {change} is {s['state'] or 'UNPLANNED'}; allowed: {ALLOWED[s['state']]}")
+    return s
+
+
+def recorded_changes(rows):
+    # derive always accepts the first plan for a change, even if it ignores a later plan in a terminal state.
+    return {r['ticket'] for r in rows if r.get('event') == 'DECISION' and r.get('flow') == 'plan'
+            and isinstance(r.get('ticket'), str) and ID_RE.match(r['ticket'])}
+
+
+def new_task(rows, task):
+    # A Windows device name (NUL, NUL.x, ...) would make the files of two tasks the same device.
+    if not ID_RE.match(task) or re.fullmatch(r'(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?', task, re.I):
+        fail(f'invalid task id {task!r}')
+    if any(r.get('event') == 'DISPATCH' and str(r.get('task_id')).lower() == task.lower() for r in rows):
+        fail(f'refused: task id {task} is already used; pass another --task-id')
+    return task
+
+
+def consented(rows, digest):
+    """Latest-wins owner decision with action=contract-change naming this contract file's sha256."""
+    for r in reversed(rows):
+        if r.get('event') == 'USER_DECISION' and str(r.get('contract_sha256') or '').strip().lower() == digest:
+            if str(r.get('action') or '').strip().lower() == 'contract-change':
+                return str(r.get('decision') or '').strip().upper() in POS_DECISIONS
+    return False
+
+
+def trusted_cfg(primary, sdir):
+    """Trusted config, with the trusted hooks loaded as prepare and receipt load them."""
+    cfg, _, gov_ref = load_trusted_governance(primary)
+    load_trusted_hooks(primary, cfg, gov_ref, sdir)
+    return cfg
+
+
+def slot_path(primary, cfg, slot):
+    return os.path.realpath(os.path.join(resolve_worktrees_dir(primary, cfg), slot))
+
+
+def check_plan_case(rows, change, path):
+    cdir = os.path.dirname(path)
+    files = os.listdir(cdir) if os.path.isdir(cdir) else []
+    if (any(n.lower() == f'{change}.json'.lower() and n != f'{change}.json' for n in files)
+            or any(n.lower() == change.lower() and n != change for n in recorded_changes(rows))):
+        fail(f'refused: a planned change id differs from {change} only in case')
+
+
+def complete_contract(sdir, change, s, additions):
+    if s['plan'] is None:
+        fail(f'refused: {change} has no planned contract; run plan with a whole contract first')
+    task = (s['first'] or {}).get('task_id')
+    sp = stored(sdir, 'start_contract', task) if task else None
+    if sp is None or not os.path.isfile(sp):
+        fail(f'refused: {change} has no start contract')
+    start_ids = {k['id'] for k in read_json(sp, None)[1]['criteria']}
+    latest = load_contract(sdir, change, s)[1]
+    originals = [k for k in latest['criteria'] if k['id'] in start_ids]
+    return dict(latest, criteria=originals + additions['criteria'], tests=additions['tests'])
+
+
+def cmd_plan(a, primary, sdir):
+    """Save the contract bytes in contract_revisions before recording their digest.
+
+    Backfill the preceding revision when the active contract matches its digest.
+    Update contracts/<change>.json only after the DECISION append succeeds.
+    """
+    raw, c = read_json(a.file)
+    added_parts = isinstance(c, dict) and c.keys() == {'change', 'criteria', 'tests'}
+    if added_parts:
+        if not isinstance(c['change'], str) or not ID_RE.fullmatch(c['change']):
+            fail(f'invalid contract {a.file}: change must be an id of at most 64 letters, digits, ".", "_" or "-"')
+        for key in ('criteria', 'tests'):
+            if not isinstance(c[key], list):
+                fail(f'invalid contract {a.file}: {key} must be a list')
+    else:
+        check_contract(c, a.file, primary)
+    change = c['change']
+    path = contract_path(sdir, change)
+    with locked(sdir):
+        rows = iter_ledger_unlocked(sdir)
+        s = derive(rows, change)
+        state = s['state']
+        if state in ('READY', 'STOPPED', 'PROMOTED'):
+            expect(rows, change, LIVE)
+        if added_parts:
+            check_plan_case(rows, change, path)
+            c = complete_contract(sdir, change, s, c)
+            raw = json.dumps(c, separators=(',', ':')).encode('utf-8')
+            if len(raw) > MAX_BYTES:
+                fail(f'contract built from {a.file} is larger than 64 KB')
+            check_contract(c, a.file, primary)
+        digest = sha256_bytes(raw)
+        if state not in (None, 'PLANNED') and not consented(rows, digest) and not writer_completion(sdir, change, s, c):
+            fail(f"refused: {change} is {state}; a contract change after start needs the owner's decision: cp.py \"{sdir}\" event "
+                 f"USER_DECISION decision=APPROVE action=contract-change contract_sha256={digest} what=\"<the owner's words>\"")
+        if not added_parts:
+            check_plan_case(rows, change, path)
+        load_queue_unlocked(sdir)
+        prior_digest = (s['plan'] or {}).get('contract_sha256')
+        prior_revision = revision_path(sdir, prior_digest)
+        if prior_revision is not None and not os.path.exists(prior_revision):
+            prior_raw = matching_bytes(path, prior_digest)
+            if prior_raw is not None:
+                write_bytes(prior_revision, prior_raw)
+        write_bytes(revision_path(sdir, digest), raw)
+        append_event_unlocked(sdir, 'DECISION', [('ticket', change), ('what', f'flow plan {change}'), ('flow', 'plan'),
+                                                 ('contract_sha256', digest)])
+        write_bytes(path, raw)
+    print(f"[plan] {change} {state or 'PLANNED'} contract={path} sha256={digest}")
+    return 0
+
+
+def writer_completion(sdir, change, s, c):
+    """True when c keeps the latest plan's fixed fields and start's criteria while BUILDING."""
+    if s['state'] != 'BUILDING' or not (s['first'] and s['first'].get('task_id')):
+        return False
+    sp = stored(sdir, 'start_contract', s['first']['task_id'])
+    if not os.path.isfile(sp):
+        return False
+    old = load_contract(sdir, change, s)[1]
+    if (c['change'], c['goal'], c['scope'], c.get('invariants', []), c.get('requirements'), c.get('sources')) != (
+            old['change'], old['goal'], old['scope'], old.get('invariants', []), old.get('requirements'), old.get('sources')):
+        return False
+    by_id = {k['id']: k for k in c['criteria']}
+    return all(by_id.get(k['id']) == k for k in read_json(sp, None)[1]['criteria'])
+
+
+def writer_rule_lines(spath, scope):
+    """List AGENTS.md, CLAUDE.md and GEMINI.md from the root and scope prefixes.
+
+    Walk existing directories up to the first glob segment with *, ? or [.
+    Drive-qualified globs and fixed prefixes containing .. contribute only the root.
+    """
+    directories = {os.path.normcase(''): ''}
+    for glob in scope:
+        normalized = glob.replace('\\', '/').lstrip('/')
+        if ntpath.splitdrive(normalized)[0]:
+            continue
+        fixed = []
+        for part in normalized.split('/'):
+            if any(marker in part for marker in '*?['):
+                break
+            fixed.append(part)
+        if '..' in fixed:
+            continue
+        prefix = []
+        for part in fixed:
+            if part in ('', '.'):
+                continue
+            prefix.append(part)
+            rel = os.sep.join(prefix)
+            if not os.path.isdir(os.path.join(spath, rel)):
+                break
+            directories.setdefault(os.path.normcase(rel), rel)
+
+    files = [os.path.join(rel, name)
+             for rel in directories.values()
+             for name in ('AGENTS.md', 'CLAUDE.md', 'GEMINI.md')
+             if os.path.isfile(os.path.join(spath, rel, name))]
+    if files:
+        yield 'Repository rule files (a nearer file applies to its directory):'
+        for rel in sorted(files, key=lambda path: (path.count(os.sep), path)):
+            yield f'- {os.path.join(spath, rel)}'
+
+
+def source_lines(primary, sources, instruction):
+    if sources:
+        yield f'Read these files for the original statement of the task. The contract in force decides. {instruction}'
+        yield from (source_path(primary, source) for source in sources)
+
+
+def writer_brief(primary, cpath, change, task, spath, lease, extra, scope, gate_at_submit=True,
+                 add_criteria=False, start_base=None, sources=()):
+    env = os.path.join(primary, '.refinery', 'worker-envelope.md')
+    check = 'the isolated gate' if gate_at_submit else 'checks.fast_cmd'
+    return [f'# Writer brief: change {change}, task {task}',
+            f'Contract (read it in full for the complete statement of the change): {cpath}',
+            *source_lines(primary, sources,
+                          'Report anything the contract leaves out under concerns or answer BLOCKED if it blocks the work.'),
+            f'Slot (edit and commit only here): {spath}',
+            f"Branch: {lease['branch']}",
+            f"Base commit: {lease['base_sha']}",
+            *([f'Worker envelope (repository rules): {env}'] if os.path.isfile(env) else []),
+            *writer_rule_lines(spath, scope),
+            *([f"Start's base commit (for comparisons): {start_base}"] if start_base is not None else []),
+            *extra,
+            'Before building, read the contract against the base commit. If a decision, requirement, invariant or',
+            'criterion is ambiguous, already broken by the base, or conflicts with another, report it under concerns.',
+            'Answer BLOCKED before building when it blocks the work. For an invariant that keeps base behaviour,',
+            "run the start's base commit and the change on the same inputs and compare.",
+            'Commit on this branch on top of the base commit named above. Change only paths a scope glob matches,',
+            'make each tests text occur in a file of the commit, and leave the slot clean.',
+            f'The Lead then runs flow.py submit, which runs {check} on the commit.',
+            'Return exactly four lines in this form. It takes precedence over any form in an older or customized envelope.',
+            'status: READY or BLOCKED',
+            'commit: for READY, the full 40-hex SHA of the slot HEAD. For BLOCKED, the full SHA of the last commit made this round or none.',
+            'tests: the command and result of the last check you ran. For BLOCKED before any check, give not run.',
+            'concerns: every failing check, unmet criterion or mismatch seen, including those judged acceptable, or none. '
+            'For BLOCKED, also what blocks you and the last step finished.',
+            *([
+                'Match each goal decision, requirement and invariant to a test or criterion that would show it.',
+                'Add criteria (by check or review) and tests where one is missing. Keep change, goal, scope,',
+                'invariants, requirements, sources and the existing criteria exactly. If you add criteria or change tests,',
+                'return one JSON object after the four answer lines so the Lead can plan it before submit:',
+                f'{{"change": {json.dumps(change)}, "criteria": [every criterion you added], "tests": [the full tests list]}}',
+            ] if add_criteria else [])]
+
+
+def fix_lines(sdir, s, c):
+    """Fix brief lines: the last review's failed criteria (evidence, Lead's ruling) and its blocking findings."""
+    task = s['review']['task_id']
+    answers = {x['id']: x for x in read_json(stored(sdir, 'verdicts', task), None)[1]['answers']}
+    rules, found = (read_json(stored(sdir, kind, task), None)[1] for kind in ('rulings', 'findings'))
+    texts = {k['id']: k['text'] for k in c['criteria']}
+    lines = [f"The base commit is the previous submission {s['sha']}: add commits on top of it.",
+             "Fix each failed criterion (with the reviewer's evidence) and each blocking finding:"]
+    for i in s['failed']:
+        ruling = f" | ruling: {flat(rules[i]['reason'])}" if i in rules else ''
+        lines.append(f"- {i}: {flat(texts.get(i, ''))} | evidence: {flat(answers[i]['evidence'])}{ruling}")
+    for i in s['findings']:
+        lines.append(f"- {i}: {flat(found[i]['location'])} | trigger: {flat(found[i]['trigger'])} | "
+                     f"consequence: {flat(found[i]['consequence'])}")
+    return lines
+
+
+def writer_model(a, verb, s, run, run_rows):
+    """--self: the writer is the Lead of the current run. A --self round (start or fix) binds the run to its change."""
+    mode = s['first'].get('self') is True if verb == 'fix' else a.self
+    if a.self != mode:
+        fail(f"refused: fix uses the mode of {a.change}'s start; pass {'--self' if mode else '--model M'}")
+    others = sorted({str(r.get('ticket')) for r in run_rows if r.get('event') == 'DISPATCH' and r.get('flow') in ('start', 'fix')
+                     and r.get('ticket') != a.change and (a.self or r.get('self') is True)})
+    if others:
+        why = 'a --self round binds the run to one change, and it holds a writer round of' if a.self else 'this run is bound by --self to'
+        fail(f"refused: {why} {', '.join(others)}; record a new RUN_START in a fresh session to build another change")
+    return run.get('lead_model') if a.self else a.model
+
+
+def keep_stopped_tips(primary, spath, slot, rows):
+    if not os.path.isdir(spath):
+        return
+    head = run_git(spath, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}', check=False)
+    tip = run_git(primary, 'show-ref', '--verify', '--hash', f'refs/heads/slot/{slot}', check=False)
+    tips = {result.stdout.strip() for result in (head, tip) if result.returncode == 0}
+    for change in sorted(recorded_changes(rows)):
+        s = derive(rows, change)
+        if s['state'] != 'STOPPED':
+            continue
+        owned = {sha.strip().lower() for sha in (s['sha'], s['stop_head']) if isinstance(sha, str)}
+        for sha in sorted(tips & owned):
+            branch = f'stopped/{change}-{sha[:12]}'
+            ref = f'refs/heads/{branch}'
+            old = run_git(primary, 'show-ref', '--verify', '--hash', ref, check=False)
+            if old.returncode == 0:
+                if old.stdout.strip() != sha:
+                    fail(f'refused: {ref} points to {old.stdout.strip()}, expected {sha}')
+            else:
+                created = run_git(primary, 'branch', '--', branch, sha, check=False)
+                if created.returncode != 0:
+                    fail(f"refused: cannot create {ref}: {(created.stderr or created.stdout).strip()}")
+
+
+def unknown_family_hint(model, path):
+    example = json.dumps({'families': {'<family-label>': [model.strip() or '<model-id>']}})
+    return (f'Use a non-blank model ID and list it under exactly one family label. '
+            f'Create or repair the families table in {path}.\n{example}')
+
+
+def writer_round(a, primary, sdir, verb):
+    """start and fix: reserve the slot as `slots.py prepare --reserve` does, then record the writer DISPATCH and brief."""
+    want = 'PLANNED' if verb == 'start' else 'REWORK'
+    cfg = trusted_cfg(primary, sdir)
+    gate_at_submit = gate_at_submit_enabled(cfg)
+    with locked(sdir):
+        rows = iter_ledger_unlocked(sdir)
+        s = expect(rows, a.change, (want,))
+        cpath, c = load_contract(sdir, a.change, s)
+        task = new_task(rows, a.task_id or f"{a.change}-w{s['builds'] + 1}")
+        run, run_rows = active_run_slice(rows)
+        if run is None:
+            fail(f'refused: record RUN_START first: cp.py "{sdir}" event RUN_START harness=<host> lead_model=<model>')
+        model = writer_model(a, verb, s, run, run_rows)
+        if not text(model):
+            fail('refused: --model must be non-empty')
+        slot_names = configured_slots(cfg)
+        if a.slot not in slot_names:
+            fail(f'refused: slot {a.slot!r} is not in configured worker slots {slot_names}')
+        if verb == 'start' and a.self and isinstance(run.get('harness'), str) and run_is_cross_family(run):
+            lead_family = run.get('lead_family')
+            if not isinstance(lead_family, str) or lead_family == 'unknown':
+                fail("refused: on a Full host the Lead's recorded family must be known. "
+                     "Record a new RUN_START after correcting the roster.\n"
+                     f"{unknown_family_hint(model, roster_path())}")
+        base, branch, extra = (a.base, None, []) if verb == 'start' else (s['sha'], s['first'].get('branch'), fix_lines(sdir, s, c))
+        if verb == 'fix' and a.slot != s['first'].get('slot'):
+            fail(f"refused: fix runs in slot {s['first'].get('slot')}, the only slot that may hold the change's branch {branch}")
+        if verb == 'start':
+            keep_stopped_tips(primary, slot_path(primary, cfg, a.slot), a.slot, rows)
+    prep = argparse.Namespace(repo=a.repo, primary=a.primary, slot=a.slot, base=base, ticket=a.change, branch=branch,
+                              reserve=True, discard_dirty=False, force_reset_unpromoted=False)
+    with contextlib.redirect_stdout(sys.stderr):
+        slots.cmd_prepare(prep)
+    spath = slot_path(primary, cfg, a.slot)
+    with locked(sdir):
+        rows = iter_ledger_unlocked(sdir)
+        s = expect(rows, a.change, (want,))
+        cpath, c = load_contract(sdir, a.change, s)
+        new_task(rows, task)
+        lease = load_queue_unlocked(sdir)[1]['slots'].get(a.slot) or {}
+        if lease.get('status') != 'IN_PROGRESS' or lease.get('ticket_id') != a.change or lease.get('task_id'):
+            fail(f'refused: slot {a.slot} is not reserved for {a.change} by prepare')
+        if verb == 'start':
+            # Keep the start contract in start_contract/<task>.json for writer_completion.
+            write_bytes(stored(sdir, 'start_contract', task), read_json(cpath, None)[0])
+        brief = None if a.self else write_brief(
+            sdir, task,
+            writer_brief(primary, cpath, a.change, task, spath, lease, extra, c['scope'],
+                         gate_at_submit=gate_at_submit, add_criteria=(verb == 'start'),
+                         start_base=s['first']['base_sha'] if verb == 'fix' else None, sources=c.get('sources', ())),
+        )
+        append_event_unlocked(sdir, 'DISPATCH', [('ticket', a.change), ('task_id', task), ('role', 'implementation'),
+                                                 ('model', model.strip()), ('slot', a.slot), ('flow', verb),
+                                                 ('base_sha', lease['base_sha']), ('branch', lease['branch']),
+                                                 *([('self', True)] if a.self else [])])
+    # --self writes no brief: the Lead reads the contract itself (and, in a fix, the lines a fix brief would hold).
+    if a.self:
+        paths = (source_path(primary, source) for source in c.get('sources', ()))
+        print(task, cpath, spath, *extra, *paths, sep='\n')
+    else:
+        print(task, brief, spath, sep='\n')
+    return 0
+
+
+def cmd_start(a, primary, sdir):
+    return writer_round(a, primary, sdir, 'start')
+
+
+def cmd_fix(a, primary, sdir):
+    return writer_round(a, primary, sdir, 'fix')
+
+
+def receipt_fails(rargs, record, tracked_only=False):
+    """Apply every check of `slots.py receipt` for the slot and task; return its FAIL lines (none when all pass)."""
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = slots.cmd_receipt(rargs, record=record, tracked_only=tracked_only)
+    return [] if rc == 0 else [ln for ln in buf.getvalue().splitlines() if ln.startswith('FAIL ')] or ['FAIL receipt: refused']
+
+
+def fast_check(cfg, sdir, primary, spath, sha, base, task):
+    """Run the trusted checks.fast_cmd in the slot with the gate's environment, timeout and heavy lock; return (log, problem)."""
+    checks = cfg.get('checks') or {}
+    cmd, heavy, timeout = checks.get('fast_cmd'), cfg.get('heavy_lock'), gate_timeout_seconds(checks)
+    if not cmd:
+        return None, 'the trusted config has no checks.fast_cmd'
+    env = sanitize_gate_env(os.environ, {'REFINERY_CANDIDATE_SHA': sha, 'REFINERY_BASE_SHA': base,
+                                          'REFINERY_WORKTREE': spath, 'REFINERY_PRIMARY': primary})
+    lock = file_lock(os.path.join(sdir, f'.lock.{heavy}'), timeout=max(timeout, 1800)) if heavy else contextlib.nullcontext()
+    t0 = time.monotonic()
+    try:
+        with lock:
+            rc, out, errs, timed_out = run_managed_process(build_command_argv(cmd, env=env), cwd=spath, timeout=timeout, env=env)
+    except OSError as e:
+        rc, out, errs, timed_out = 127, '', f'launch failed: {e}', False
+    log = os.path.join(sdir, 'logs', f'{task}.log')
+    write_bytes(log, f'$ {cmd}\nexit={rc} timed_out={timed_out} seconds={time.monotonic() - t0:.1f}\n{out}\n{errs}\n'.encode('utf-8'))
+    dirty = [ln for ln in run_git(spath, 'status', '--porcelain', '--untracked-files=no').stdout.splitlines() if ln.strip()]
+    head = run_git(spath, 'rev-parse', 'HEAD').stdout.strip().lower()
+    problems = ([f'exit {rc}'] if rc else []) + (['timed out'] if timed_out else [])
+    problems += ([f'changed {len(dirty)} tracked file(s)'] if dirty else []) + ([f'moved HEAD to {head[:12]}'] if head != sha else [])
+    return log, '; '.join(problems)
+
+
+def cmd_submit(a, primary, sdir):
+    with locked(sdir):
+        s = expect(iter_ledger_unlocked(sdir), a.change, ('BUILDING', 'FIXING'))
+        c = load_contract(sdir, a.change, s)[1]
+    plan_sha = (s['plan'] or {}).get('contract_sha256')
+    cfg = trusted_cfg(primary, sdir)
+    gate_at_submit = gate_at_submit_enabled(cfg)
+    task, slot, base, sha = s['writer']['task_id'], s['writer']['slot'], s['first']['base_sha'], a.sha.strip().lower()
+    rargs = argparse.Namespace(repo=a.repo, primary=a.primary, slot=slot, task_id=task, worker_sha=a.sha)
+    fails, log, err, gate_res = receipt_fails(rargs, lambda *_: 0), None, '', None
+    if not fails:
+        out = [p for p in git_diff_names_no_renames(primary, base, sha) if not any(glob_match(p, g) for g in c['scope'])]
+        if out:
+            fails.append(f"FAIL scope: {len(out)} changed path(s) match no scope glob: {', '.join(out[:10])}")
+        miss = [t for t in c['tests'] if run_git(primary, 'grep', '-q', '-F', '-e', t, sha, '--', check=False).returncode != 0]
+        if miss:
+            fails.append(f"FAIL tests: not found in any file of {sha[:12]}: {'; '.join(miss)}")
+    if not fails:
+        if gate_at_submit:
+            gate_res = execute_gate(a.repo, a.primary, sha, base, ticket=a.change)
+            if not gate_res['passed']:
+                fails.append(f"FAIL gate: {'; '.join(gate_res['reasons'])}")
+        else:
+            log, err = fast_check(cfg, sdir, primary, slot_path(primary, cfg, slot), sha, base, task)
+            if err:
+                fails.append(f'FAIL fast_cmd: {err}')
+    if not fails:
+        extra = [('gate', gate_res['result_path'])] if gate_at_submit else [('log', log)]
+
+        def record(rows, tid, base_sha, wsha):
+            # Inside the receipt checks' hold of the state lock: the change must still wait for this writer task.
+            cur = expect(rows, a.change, ('BUILDING', 'FIXING'))
+            if cur['writer']['task_id'] != task:
+                fail(f'refused: {a.change} no longer waits for {task}')
+            now_sha = (cur['plan'] or {}).get('contract_sha256')
+            if now_sha != plan_sha and not (isinstance(now_sha, str) and consented(rows, now_sha.strip().lower())):
+                fail(f'refused: the contract of {a.change} changed while submit ran; run flow.py submit again')
+            append_event_unlocked(sdir, 'RECEIPT', [('ticket', tid), ('task_id', task), ('status', 'READY'), ('worker_sha', wsha),
+                                                    ('base_sha', base_sha), ('flow', 'submit'), *extra])
+            return 0
+        # For fast_cmd, the full checks passed before it ran so untracked files it leaves in the slot are allowed.
+        fails = receipt_fails(rargs, record, tracked_only=not gate_at_submit)
+    if fails:
+        print(*fails, sep='\n')
+        if gate_res is not None and not gate_res['passed']:
+            if gate_res['log_path']:
+                print(f"log: {gate_res['log_path']}")
+            print(f"gate: {gate_res['result_path']}", *gate_res['record'].get('output_tail', []), sep='\n')
+        elif err and log:
+            with open(log, encoding='utf-8', errors='replace') as f:
+                print(f'log: {log}', *f.read().splitlines()[-20:], sep='\n')
+        return 1
+    if gate_at_submit:
+        print(f"[submit] {a.change} SUBMITTED {sha} gate={gate_res['result_path']}")
+    else:
+        print(f'[submit] {a.change} SUBMITTED {sha} log={log}')
+    return 0
+
+
+DEFAULT_SKIP_REGEX = re.compile(r'skip|xfail|expectedfailure|^\s*#\s*if\s+0\b|\bDISABLED_|\b(?:DISABLED|WILL_FAIL)\b', re.I)
+
+
+def is_test_file(path):
+    *dirs, name = path.split('/')
+    stem, _, ext = name.rpartition('.')
+    return ('test' in dirs or 'tests' in dirs or name.startswith('test')
+            or bool(ext and stem.endswith(('_test', '.test', '.spec'))))
+
+
+def review_test_change_lines(primary, base, sha, cfg):
+    removed_files, definitions, skip_markers = [], [], []
+    globs = cfg.get('gate_definition_globs')
+    globs = [pattern for pattern in globs if isinstance(pattern, str)] if isinstance(globs, list) else []
+    checks = cfg.get('checks')
+    try:
+        skip_regex = compile_check_regex(checks, 'skip_regex') if isinstance(checks, dict) else None
+    except ValueError:
+        yield 'Invalid checks.skip_regex. Using default skip and disable markers.'
+        skip_regex = None
+    skip_regex = skip_regex or DEFAULT_SKIP_REGEX
+    incomplete = False
+    try:
+        for status, path in git_diff_status_no_renames(primary, base, sha):
+            test_file = is_test_file(path)
+            definition = any(glob_match(path, pattern) for pattern in globs)
+            display_path = path if path.isprintable() else repr(path)
+            if test_file and status == 'D':
+                removed_files.append(display_path)
+            if definition:
+                definitions.append(display_path)
+            if status != 'D' and (test_file or definition):
+                for sign, line in git_diff_changed_lines(primary, base, sha, path):
+                    if sign == '+' and skip_regex.search(line):
+                        skip_markers.append(f'{display_path}: {line.strip()}')
+    except OSError:
+        incomplete = True
+
+    for heading, entries in (
+        ('Removed test files', removed_files),
+        ('Changed test and build definitions', definitions),
+        ('New skip or disable markers', skip_markers),
+    ):
+        if entries:
+            yield f'{heading}:'
+            yield from (f'- {entry}' for entry in entries[:50])
+            if len(entries) > 50:
+                yield f'and {len(entries) - 50} more'
+        else:
+            yield f'{heading}: none'
+    if incomplete:
+        yield 'Test change lists may be incomplete (git diff failed).'
+    yield 'These lists compare the original base with the reviewed commit.'
+    yield 'The diff treats a renamed file as a removal and an addition.'
+    yield 'Weigh this evidence when answering, and never change an answer on this evidence alone.'
+
+
+def review_gate_evidence(primary, sdir, base, sha):
+    with contextlib.redirect_stderr(io.StringIO()):
+        try:
+            cfg, cfg_sha, gov_ref = load_trusted_governance(primary)
+        except (AttributeError, OSError, SystemExit):
+            cfg, cfg_sha, gov_ref = {}, None, None
+    cmd_sha = read_gate_cmd_sha(primary, cfg, gov_ref) if cfg_sha is not None else None
+    for label, commit in (('Reviewed tree', sha), ('Base tree', base)):
+        receipt = find_gate_receipt(primary, sdir, commit, cfg_sha, cmd_sha)
+        count = receipt.get('test_count') if receipt is not None else None
+        yield f'{label} test count: {count if type(count) is int else "unknown"}'
+    yield from review_test_change_lines(primary, base, sha, cfg)
+
+
+def review_brief(primary, sdir, cpath, change, task, sha, base, prev, asked, fpath, invariants, requirements=(), sources=()):
+    checklist = os.path.join(primary, '.refinery', 'review-checklist.md')
+    return [f'# Review brief: change {change}, task {task}',
+            f'Contract (goal, scope, criteria): {cpath}',
+            *source_lines(primary, sources, 'Answer only the listed ids and put anything the contract leaves out in notes.'),
+            *([f'Review checklist: {checklist}'] if os.path.isfile(checklist) else []),
+            f'Repository: {primary}',
+            f'Commit to review: {sha}',
+            f'Base: {base}',
+            *([f'The first review read {prev} and failed it. Read the difference between the two commits. '
+               'Answer a carried criterion id for the whole criterion in the contract in force. If that id is absent, answer pass '
+               'and cite its removal. A carried F id passes when its recorded defect no longer exists in the reviewed commit, '
+               'wherever it was fixed.'] if prev else []),
+            f"Ids to answer: {', '.join(asked)}",
+            *([f'F ids are blocking findings of the first review; pass means closed: {fpath}'] if fpath else []),
+            'Read only: do not edit, create or delete files, commit, switch branches or start other agents.',
+            f'Read the change with: git -C "{primary}" diff {prev or base} {sha}',
+            *review_gate_evidence(primary, sdir, base, sha),
+            'Answer each listed id exactly once, judging each on its own. Unlisted ids are refused.',
+            'Answer fail only for a demonstrated violation of what the id asks. Show a criterion the reviewed commit breaks '
+            'or, on second review, a carried criterion still broken or a carried finding still open.',
+            'For fail, name the clause by kind and id (criterion R2, requirement Q1, invariant I2), the trigger (input or steps), '
+            "and the expected and observed outcomes. For a regression, also give the base commit's outcome. "
+            'That evidence suffices. Give a source location (file:line) when there is one.',
+            'Answer uncertain when the stated cases hold but the contract leaves a relevant case undecided '
+            '(such as an input, limit or format). Naming that case suffices as evidence. The Lead rules on each uncertain. '
+            'Otherwise answer pass.',
+            'Findings: report a defect outside the listed ids only when, on the default configuration of git and the tools,',
+            "with the Lead's input and the repository's trusted config and hooks behaving, the reviewed commits bring in",
+            'a wrong outcome that the base commit does not already give and that breaks a criterion of the contract or one',
+            'of its invariants (location, trigger, consequence). Each finding blocks unless the Lead dismisses it. A defect',
+            'the base commit already has is a note, which the Lead may plan as a new change; unusual local configuration,',
+            'misbehaving trusted parts, more tests, wording and style are also notes: notes never change the verdict.',
+            *(['Requirements of this contract:', *(f"- {r['id']}: {r['text']}" for r in requirements)] if requirements else []),
+            *(['Invariants of this contract:', *(f'- I{i}: {t}' for i, t in enumerate(invariants, 1))] if invariants
+              else ['Invariants of this contract: none stated.']),
+            'Return only this JSON object (UTF-8, at most 64 KB; findings may be empty):',
+            f'{{"review_sha": "{sha}", "answers": [{{"id": "<listed id>", "answer": "pass|fail|uncertain",',
+            '  "evidence": "<text>"}], "findings": [{"location": "<file:line>", "trigger": "<input or steps>",',
+            '  "consequence": "<what goes wrong>"}], "notes": ["<text>"]}']
+
+
+def cmd_review(a, primary, sdir):
+    with locked(sdir):
+        rows = iter_ledger_unlocked(sdir)
+        s = expect(rows, a.change, ('SUBMITTED',))
+        cpath, c = load_contract(sdir, a.change, s)
+        task = new_task(rows, a.task_id or f"{a.change}-r{s['reviews'] + 1}")
+        run, _ = active_run_slice(rows)
+        cross_family = run_is_cross_family(run)
+        fam = None
+        if cross_family:
+            path = roster_path()
+            fam = model_family(a.model, path)
+            writers = writer_families(rows, a.change)
+            if fam == 'unknown' or fam in writers:
+                message = (f"refused: on a Full host the reviewer's family ({fam}) must be known and differ from every writer's "
+                           f"({', '.join(sorted(writers))})")
+                if fam == 'unknown':
+                    message += f"\n{unknown_family_hint(a.model, path)}"
+                fail(message)
+        asked = s['failed'] + s['findings'] if s['reviews'] else [k['id'] for k in c['criteria'] if k['by'] == 'review']
+        if not text(a.model) or not asked:
+            fail('refused: --model must be non-empty and the review must have criteria to ask')
+        harness = ((run or {}).get('harness') or '').strip()
+        if not cross_family and harness:
+            path = roster_path()
+            reviewers = reviewer_models(harness, path)
+            writers = set(writer_models(rows, a.change))
+            if a.model.strip() in writers:
+                alternate = next((model for model in reviewers if model not in writers), None)
+                if alternate is not None:
+                    fail(f"refused: --model matches a writer's model; use reviewer {alternate!r} from the roster at {path}")
+        prev = s['review']['review_sha'] if s['reviews'] else None
+        fpath = stored(sdir, 'findings', s['review']['task_id']) if s['findings'] else None
+        brief = write_brief(sdir, task, review_brief(primary, sdir, cpath, a.change, task, s['sha'], s['first']['base_sha'], prev, asked,
+                                                     fpath, c.get('invariants', []), c.get('requirements', []), c.get('sources', ())))
+        append_event_unlocked(sdir, 'DISPATCH', [('ticket', a.change), ('task_id', task), ('role', 'review'), ('model', a.model.strip()),
+                                                 ('slot', f"{s['first']['slot']}-readonly"), ('review_sha', s['sha']),
+                                                 ('read_only', True), ('flow', 'review'), ('asked', asked)],
+                              dispatch_family=fam)
+    print(task, brief, sep='\n')
+    return 0
+
+
+def parse_rules(items):
+    rules = {}
+    for item in items:
+        m = re.fullmatch(r'([^=]+)=(pass|fail):(.*\S.*)', item, re.S)
+        if not m or m.group(1) in rules:
+            fail(f'--rule {item!r} must be ID=pass:REASON or ID=fail:REASON, once per id')
+        rules[m.group(1)] = (m.group(2), m.group(3).strip())
+    return rules
+
+
+def parse_dismiss(items, ids):
+    out = {}
+    for item in items:
+        m = re.fullmatch(r'(F[1-9][0-9]*):(.*\S.*)', item, re.S)
+        if not m or m.group(1) in out:
+            fail(f'--dismiss {item!r} must be Fn:REASON with a non-empty reason, once per finding')
+        if m.group(1) not in ids:
+            fail(f"--dismiss {m.group(1)} names no finding of this verdict file (its findings: {', '.join(ids) or 'none'})")
+        out[m.group(1)] = m.group(2).strip()
+    return out
+
+
+def check_verdict(v, rules, asked, sha, label):
+    """Return (asked ids that are not pass after the Lead's rulings, findings); refuse a verdict file outside the form."""
+    def bad(msg):
+        fail(f'refused verdict {label}: {msg}')
+    if not isinstance(v, dict) or not {'answers', 'notes', 'review_sha'} <= set(v) <= {'answers', 'findings', 'notes', 'review_sha'}:
+        bad('keys must be exactly review_sha, answers, notes and optionally findings')
+    if not sha_eq(v['review_sha'], sha):
+        bad(f'review_sha must be the submitted commit {sha}')
+    if not isinstance(v['notes'], list) or not all(isinstance(n, str) for n in v['notes']):
+        bad('notes must be a list of text')
+    found = v.get('findings', [])
+    if not isinstance(found, list) or not all(isinstance(f, dict) and sorted(f) == ['consequence', 'location', 'trigger']
+                                              and all(text(x) for x in f.values()) for f in found):
+        bad('findings must be a list of objects with exactly location, trigger and consequence, each non-empty text')
+    if not isinstance(v['answers'], list):
+        bad('answers must be a list')
+    got = {}
+    for x in v['answers']:
+        if not isinstance(x, dict) or sorted(x) != ['answer', 'evidence', 'id'] or not isinstance(x['evidence'], str):
+            bad('each answer needs exactly id, answer and evidence (text)')
+        i, ans = x['id'], x['answer']
+        if not isinstance(i, str) or i not in asked:
+            bad(f'id {i!r} was not asked')
+        if i in got:
+            bad(f'id {i} has more than one answer')
+        if ans not in ('pass', 'fail', 'uncertain'):
+            bad(f'{i}: answer must be pass, fail or uncertain')
+        if ans != 'pass' and not x['evidence'].strip():
+            bad(f'{i}: the answer {ans} needs evidence')
+        if ans == 'uncertain' and i not in rules:
+            bad(f'{i}: an uncertain answer needs --rule {i}=pass:REASON or --rule {i}=fail:REASON')
+        got[i] = ans
+    missing = [i for i in asked if i not in got]
+    if missing:
+        bad(f"asked ids without an answer: {', '.join(missing)}")
+    wrong = [i for i in rules if got.get(i) != 'uncertain']
+    if wrong:
+        bad(f"--rule names an answer that is not uncertain: {', '.join(wrong)}")
+    return [i for i in asked if (rules[i][0] if got[i] == 'uncertain' else got[i]) != 'pass'], found
+
+
+def fix_diff_marks(primary, prev, sha, ids, findings):
+    """Compare finding paths with `git diff --name-only --no-renames --ignore-submodules=none -z prev sha --`.
+
+    Trim the location, cut before the first colon followed by a digit, replace
+    backslashes with slashes and drop a leading ./ before testing membership.
+    Render non-printable paths as JSON strings.
+    """
+    if not is_full_sha(prev):
+        return ['fix diff unavailable']
+    try:
+        diff = run_git_bytes(primary, 'diff', '--name-only', '--no-renames', '--ignore-submodules=none',
+                             '-z', prev, sha, '--', check=False)
+    except OSError:
+        return ['fix diff unavailable']
+    if diff.returncode:
+        return ['fix diff unavailable']
+    changed = set(diff.stdout.decode('utf-8', errors='surrogateescape').split('\0'))
+    changed.discard('')
+    marks = []
+    for fid, finding in zip(ids, findings):
+        path = re.split(r':(?=\d)', finding['location'].strip(), maxsplit=1)[0].replace('\\', '/').removeprefix('./')
+        if path not in changed:
+            display = path if path.isprintable() else json.dumps(path)
+            marks.append(f'outside fix diff: {fid} {display}')
+    return marks
+
+
+def require_dismissal_links(rows, change, marks, dismiss):
+    if marks == ['fix diff unavailable']:
+        missing = {fid: f'{fid}: {marks[0]}' for fid in dismiss}
+    else:
+        missing = {}
+        for mark in marks:
+            fid = mark.removeprefix('outside fix diff: ').partition(' ')[0]
+            if fid in dismiss:
+                missing[fid] = mark
+    if not missing:
+        return
+
+    prefix = f'repairs {change}: '
+    for row in rows:
+        follow, ruling = row.get('ticket'), row.get('ruling')
+        if ((row.get('event'), row.get('flow')) != ('DECISION', 'rule') or not text(follow) or follow == change
+                or not isinstance(ruling, str) or not ruling.startswith(prefix)):
+            continue
+        suffix = ruling[len(prefix):]
+        match = re.match(r'F[0-9]+', suffix)
+        if (match and match[0] in missing and not suffix[match.end():match.end() + 1].isdigit()
+                and derive(rows, follow)['state'] in LIVE + ('READY', 'PROMOTED')):
+            del missing[match[0]]
+            if not missing:
+                return
+    lines = ['refused: marked dismissals require recorded follow-up links']
+    for fid, mark in missing.items():
+        lines.extend((mark, '  flow.py plan FILE',
+                      f'  flow.py rule "repairs {change}: {fid} <what it repairs>" --change <follow-up id>'))
+    fail('\n'.join(lines))
+
+
+def cmd_verdict(a, primary, sdir):
+    with locked(sdir):
+        rows = iter_ledger_unlocked(sdir)
+        s = expect(rows, a.change, ('REVIEWING',))
+        d, sha, rules = s['review'], s['sha'].lower(), parse_rules(a.rule)
+        task = d['task_id']
+        if not sha_eq(d.get('review_sha'), sha) or not d.get('asked'):
+            fail(f'refused: review {task} does not ask criteria about the submitted commit {sha}')
+        raw, v = read_json(a.file)
+        failed, found = check_verdict(v, rules, list(d.get('asked') or []), sha, a.file)
+        ids = [f"F{s['found'] + n}" for n in range(1, len(found) + 1)]
+        dismiss = parse_dismiss(a.dismiss, ids)
+        blocking = [i for i in ids if i not in dismiss]
+        verdict = 'REWORK' if failed or blocking else 'APPROVED'
+        rcpt = [('ticket', a.change), ('task_id', task), ('status', verdict), ('review_sha', sha), ('flow', 'verdict')]
+        rev = [('ticket', a.change), ('task_id', task), ('candidate_sha', sha), ('verdict', verdict), ('flow', 'verdict'),
+               ('failed', failed), ('findings', blocking), ('dismissed', [i for i in ids if i in dismiss]),
+               ('verdict_sha256', sha256_bytes(raw))]
+        with_receipt = rows + [dict(rcpt, event='RECEIPT')]
+        review_row = dict(rev, event='REVIEW')
+        _, err = resolve_review(with_receipt, a.change, sha, pending_review=review_row)
+        if err:
+            fail(f'refused: {err}')
+        marks = fix_diff_marks(primary, s['first_review_sha'], sha, ids, found) if s['reviews'] == 2 else []
+        require_dismissal_links(rows, a.change, marks, dismiss)
+        # Preview holds the same state lock and checks queuing and review provenance without writing.
+        if a.dry_run:
+            load_queue_unlocked(sdir)
+            state = derive(with_receipt + [review_row], a.change)['state']
+        else:
+            # Store per-task verdicts, rulings and findings (with dismissals) before recording RECEIPT and REVIEW.
+            write_bytes(stored(sdir, 'verdicts', task), raw)
+            write_json(stored(sdir, 'rulings', task), {i: {'outcome': o, 'reason': w} for i, (o, w) in rules.items()})
+            write_json(stored(sdir, 'findings', task), {i: dict(f, dismissed=dismiss.get(i)) for i, f in zip(ids, found)})
+            append_event_unlocked(sdir, 'RECEIPT', rcpt)
+            append_event_unlocked(sdir, 'REVIEW', rev)
+            state = derive(iter_ledger_unlocked(sdir), a.change)['state']
+    label = '[verdict] (dry run)' if a.dry_run else '[verdict]'
+    print(f'{label} {a.change} {verdict} -> {state}' + (f" failed={','.join(failed)}" if failed else '')
+          + (f" findings={','.join(blocking)}" if blocking else ''))
+    for mark in marks:
+        print(mark)
+    return 0
+
+
+def cmd_stop(a, primary, sdir):
+    if not text(a.reason):
+        fail('--reason must be non-empty text')
+    with locked(sdir):
+        rows = iter_ledger_unlocked(sdir)
+        s = expect(rows, a.change, LIVE + ('READY',))
+        q_path, q = load_queue_unlocked(sdir)
+        fields = [('ticket', a.change), ('reason', a.reason), ('flow', 'stop')]
+        if s['first']:
+            slot, branch = s['first'].get('slot'), s['first'].get('branch')
+            last = next((r for r in reversed(rows) if r.get('event') == 'DISPATCH' and r.get('slot') == slot
+                         and role_kind(r.get('role')) == 'writer' and not r.get('read_only')), {})
+            if text(slot) and text(branch) and last.get('ticket') == a.change:
+                tip = run_git(primary, 'show-ref', '--verify', '--hash', f'refs/heads/{branch}', check=False)
+                if tip.returncode == 0:
+                    fields.extend((('slot', slot), ('branch', branch), ('head', tip.stdout.strip())))
+        freed = [n for n, ls in q['slots'].items() if isinstance(ls, dict) and ls.get('status') == 'IN_PROGRESS'
+                 and ls.get('ticket_id') == a.change]
+        for n in freed:
+            for k in RELEASE_KEYS:
+                q['slots'][n].pop(k, None)
+            q['slots'][n].update(status='IDLE', reason=f'flow stop {a.change}')
+        if freed:
+            write_json(q_path, q)
+        append_event_unlocked(sdir, 'BLOCKED', fields)
+    print(f"[stop] {a.change} STOPPED released={','.join(freed) or 'none'}")
+    return 0
+
+
+def planned(sdir, rows):
+    cdir = os.path.join(sdir, 'contracts')
+    files = {n[:-5] for n in (os.listdir(cdir) if os.path.isdir(cdir) else []) if n.endswith('.json') and ID_RE.match(n[:-5])}
+    return sorted(files | recorded_changes(rows))
+
+
+def lead_rulings(rows):
+    """Keep global rulings since the last charter and all change rulings, in ledger append order."""
+    global_lines, change_lines = [], {}
+    for r in rows:
+        if r.get('event') != 'DECISION':
+            continue
+        if r.get('flow') == 'charter':
+            global_lines.clear()
+        elif r.get('flow') == 'rule':
+            ts, ruling = r.get('ts'), r.get('ruling')
+            if 'ticket' in r:
+                change_lines.setdefault(r['ticket'], []).append(f'  rule {ts}: {ruling}')
+            else:
+                global_lines.append(f'rule {ts} -: {ruling}')
+    return global_lines, change_lines
+
+
+def change_notes(s, rulings):
+    if s['state'] == 'STOPPED':
+        yield f"  stopped: {flat(s['stop_reason'])}"
+    yield from rulings
+
+
+def awaited_handle(rows, change, task):
+    """Use the last DECISION what=handle for the awaited change and task in ledger append order."""
+    if task != '-':
+        for r in reversed(rows):
+            if (r.get('event') == 'DECISION' and r.get('what') == 'handle'
+                    and r.get('ticket') == change and r.get('task_id') == task):
+                return r.get('handle') or '-'
+    return '-'
+
+
+def charter_revision_path(sdir, digest):
+    if isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest):
+        return os.path.join(sdir, 'charter_revisions', f'{digest}.md')
+    return None
+
+
+def direction(sdir, rows, changes):
+    """List verdict paths in review DISPATCH append order, even before the REVIEW row is recorded."""
+    path = os.path.join(sdir, 'charter.md')
+    charter = next((r for r in reversed(rows) if (r.get('event'), r.get('flow')) == ('DECISION', 'charter')), None)
+    raw = None
+    if os.path.isfile(path):
+        with open(path, 'rb') as f:
+            raw = f.read()
+    out = []
+    missing = 'charter: none'
+    if charter is not None:
+        digest = charter.get('charter_sha256')
+        if raw is None or sha256_bytes(raw) != digest:
+            out.append('charter.md differs from the recorded charter')
+            path = charter_revision_path(sdir, digest)
+            raw = matching_bytes(path, digest)
+            missing = f'charter: recorded charter {digest} not found'
+    if raw is None:
+        out.append(missing)
+    else:
+        out.extend([f'charter: {path}', *raw.decode('utf-8', errors='replace').splitlines()[:12]])
+    global_lines, change_lines = lead_rulings(rows)
+    out.extend(global_lines)
+    for n, s in changes.items():
+        slot = (s['first'] or {}).get('slot') or '-'
+        out.append(f"{n} state={s['state'] or 'UNPLANNED'} slot={slot} sha={s['sha'] or '-'}")
+        out.extend(change_notes(s, change_lines.get(n, ())))
+        for r in rows:
+            if r.get('ticket') == n and r.get('event') == 'DISPATCH' and r.get('flow') == 'review':
+                path = stored(sdir, 'verdicts', r['task_id'])
+                if os.path.isfile(path):
+                    out.append(f'  verdict: {path}')
+    print(*out, sep='\n')
+
+
+def cmd_next(a, primary, sdir):
+    rows = iter_ledger_unlocked(sdir)
+    names = planned(sdir, rows)
+    if a.change:
+        if a.change not in names:
+            fail(f'no contract for {a.change}')
+        names = [a.change]
+    changes = {}
+    for n in names:
+        s = derive(rows, n)
+        if s['state'] not in ('PROMOTED', 'STOPPED') or a.change or a.all:
+            changes[n] = s
+    if a.direction:
+        direction(sdir, rows, changes)
+    now = datetime.datetime.now().astimezone()
+
+    def mins(ts):
+        d = datetime.datetime.fromisoformat(ts) if ts else None
+        return f'{int((now - (d if d.tzinfo else d.astimezone())).total_seconds() // 60)}m' if d else '-'
+    for n, s in changes.items():
+        st = s['state']
+        waits = (s['review'] if st == 'REVIEWING' else s['writer'] if st in ('BUILDING', 'FIXING') else None) or {}
+        task = waits.get('task_id', '-')
+        step = {'STOPPED': 'none', 'PROMOTED': 'none'}.get(st, ALLOWED[st])
+        print(f"{n} state={st or 'UNPLANNED'} next={step} waits={task} handle={awaited_handle(rows, n, task)} "
+              f"in_state={mins(s['since'])} since_start={mins((s['first'] or {}).get('ts'))} "
+              f"builds={s['builds']} reviews={s['reviews']}")
+    return 0
+
+
+def cmd_charter(a, primary, sdir):
+    try:
+        with open(a.file, 'rb') as f:
+            raw = f.read(CHARTER_MAX + 1)
+    except OSError as e:
+        fail(f'cannot read {a.file}: {e}')
+    if len(raw) > CHARTER_MAX:
+        fail(f'{a.file} is larger than 16 KB')
+    try:
+        raw.decode('utf-8')
+    except UnicodeDecodeError as e:
+        fail(f'{a.file} is not UTF-8 text: {e}')
+    path, digest = os.path.join(sdir, 'charter.md'), sha256_bytes(raw)
+    with locked(sdir):
+        load_queue_unlocked(sdir)
+        write_bytes(charter_revision_path(sdir, digest), raw)
+        append_event_unlocked(sdir, 'DECISION', [('what', 'flow charter'), ('flow', 'charter'), ('charter_sha256', digest)])
+        write_bytes(path, raw)
+    print(f'[charter] {path} sha256={digest}')
+    return 0
+
+
+def cmd_rule(a, primary, sdir):
+    ruling = a.text.strip()
+    if len(ruling.splitlines()) != 1 or len(ruling) > 300:
+        fail('a ruling must be one non-empty line of at most 300 characters')
+    with locked(sdir):
+        if a.change:
+            expect(iter_ledger_unlocked(sdir), a.change, LIVE + ('READY',))
+        # Global rulings omit ticket; change rulings record it in the same DECISION type.
+        append_event_unlocked(sdir, 'DECISION', [*([('ticket', a.change)] if a.change else []), ('what', 'flow rule'), ('flow', 'rule'),
+                                                 ('ruling', ruling)])
+    print(f"[rule] {a.change or '-'}: {ruling}")
+    return 0
+
+
+def git_ok(cwd, *args):
+    return run_git(cwd, *args, check=False).returncode == 0
+
+
+def merge_all(primary, head, shas):
+    """Build the candidate without a working tree, index or ref: for each approved commit in the given order, a merge commit of
+    the running head (first parent) and the commit with the tree `git merge-tree --write-tree` gives for them, the commit
+    `git merge --no-ff` would make. Refused on a missing merge base with head or on a conflict."""
+    for ch, sha in shas.items():
+        mb = run_git(primary, 'merge-base', head, sha, check=False)
+        if mb.returncode != 0 or not mb.stdout.strip():
+            fail(f'refused: {ch} ({sha[:12]}) has no merge base with target head {head[:12]}; nothing was landed')
+    # Dates fixed by the inputs: the same head and approved commits give the same merge SHAs, so a later land of the same
+    # list builds the candidate whose stored gate result and owner decisions it can reuse.
+    ts = max(int(t) for t in run_git(primary, 'show', '-s', '--format=%ct', head, *shas.values()).stdout.split())
+    env = dict(os.environ, GIT_AUTHOR_DATE=f'{ts} +0000', GIT_COMMITTER_DATE=f'{ts} +0000')
+    cand = head
+    for ch, sha in shas.items():
+        mt = run_git(primary, 'merge-tree', '--write-tree', '-z', '--name-only', '--no-messages', cand, sha, check=False)
+        tree, *paths = mt.stdout.split('\0')  # the merged tree, then the conflicting paths
+        if mt.returncode == 1:
+            fail(f"refused: merging {ch} conflicts in: {', '.join(filter(None, paths))}; nothing was landed")
+        if mt.returncode:
+            fail(f'git merge-tree failed: {flat(mt.stderr or mt.stdout)[:300]}')
+        cand = run_git(primary, 'commit-tree', tree, '-p', cand, '-p', sha, '-m', f'Merge {ch} ({sha[:12]}) by flow.py land',
+                       env=env).stdout.strip()
+    return cand
+
+
+def gate_kept(primary, sdir, cand):
+    """True when a passing gate receipt already exists for cand's tree under the current trusted config and gate command."""
+    cfg, cfg_sha, gov_ref = load_trusted_governance(primary, allow_uncommitted_team=False)
+    _, pp_sha, _, gs_sha = load_trusted_hooks(primary, cfg, gov_ref, sdir)
+    cmd_sha = compute_gate_cmd_sha(cfg, pp_sha, gs_sha)
+    tree_sha = run_git(primary, 'rev-parse', '--verify', f'{cand}^{{tree}}').stdout.strip()
+    _, err = check_gate_receipt(sdir, tree_sha, cfg_sha, cmd_sha)
+    return err is None
+
+
+def cmd_land(a, primary, sdir):
+    cfg = trusted_cfg(primary, sdir)
+    target = a.target or str(cfg.get('integration_branch') or cfg.get('default_branch') or 'main')
+    if len(set(a.changes)) != len(a.changes):
+        fail('refused: a change is named more than once')
+    with locked(sdir):
+        rows = iter_ledger_unlocked(sdir)
+        shas = {ch: expect(rows, ch, ('READY',))['sha'] for ch in a.changes}
+    head = run_git(primary, 'rev-parse', '--verify', f'refs/heads/{target}^{{commit}}').stdout.strip()
+    tickets, cand = ','.join(f'{ch}={sha}' for ch, sha in shas.items()), head
+
+    def landed(ch, sha):  # on the target already, promoted by slots.py promote or by a land stopped before its rows
+        return git_ok(primary, 'merge-base', '--is-ancestor', sha, head) and any(
+            r.get('event') == 'PROMOTE' and r.get('target_branch') == target and isinstance(r.get('tickets'), dict)
+            and sha_eq(r['tickets'].get(ch), sha) for r in rows)
+
+    # Pass the candidate, expected target head, change-to-SHA map and caller options to promote.
+    def pargs(dry):
+        return argparse.Namespace(repo=a.repo, primary=a.primary, candidate=cand, expected_head=head, ticket=None, tickets=tickets,
+                                  target=a.target, allow_governance_change=a.allow_governance_change, dry_run=dry)
+    if not all(landed(ch, sha) for ch, sha in shas.items()):
+        cand = next(iter(shas.values()))
+        if len(shas) > 1 or not git_ok(primary, 'merge-base', '--is-ancestor', head, cand):
+            cand = merge_all(primary, head, shas)
+        try:
+            if not gate_kept(primary, sdir, cand):
+                slots.run_gate(argparse.Namespace(repo=a.repo, primary=a.primary, candidate=cand, base=head, ticket=None, tickets=tickets))
+            slots.run_promote(pargs(a.dry_run))
+        except SystemExit:  # the gate or promote refused, and said why
+            print(f"[land] {','.join(shas)} still READY: land again, or stop with flow.py stop CHANGE --reason TEXT", file=sys.stderr)
+            raise
+    if not a.dry_run:
+        with locked(sdir):
+            for ch, sha in shas.items():
+                # One flow: land DECISION per promoted change, even if promotion was already recorded.
+                append_event_unlocked(sdir, 'DECISION', [('ticket', ch), ('what', f'flow land {ch}'), ('flow', 'land'),
+                                                         ('approved_sha', sha), ('candidate_sha', cand), ('target_branch', target)])
+    print(f"[land] {','.join(shas)} {'dry-run PASS' if a.dry_run else 'PROMOTED'} target={target} candidate={cand}")
+    return 0
+
+
+def when(ts):
+    d = datetime.datetime.fromisoformat(ts)
+    return d if d.tzinfo else d.astimezone()
+
+
+def cmd_report(a, primary, sdir):
+    rows = iter_ledger_unlocked(sdir)
+    names, ready, first, runs = planned(sdir, rows), [], 0, 0
+    global_lines, change_lines = lead_rulings(rows)
+    one_family = False
+    dispatches, one_family_verdicts = {}, {}
+    for i, row in enumerate(rows):
+        event = row.get('event')
+        task = row.get('task_id')
+        ticket = row.get('ticket')
+        if event == 'RUN_START':
+            harness = row.get('harness')
+            one_family = isinstance(harness, str) and bool(harness.strip()) and not run_is_cross_family(row)
+        elif event == 'DISPATCH' and isinstance(task, str):
+            dispatches[task] = row
+        elif event == 'REVIEW' and one_family and isinstance(ticket, str):
+            dispatch = dispatches.get(task) if isinstance(task, str) else None
+            model = None
+            if dispatch and dispatch.get('ticket') == ticket and role_kind(dispatch.get('role')) == 'review':
+                model = dispatch.get('model')
+            one_family_verdicts[ticket] = i, model
+    for n in names:
+        s = derive(rows, n)
+        t0 = (s['first'] or {}).get('ts')
+        m = {k: int((when(s['at'][k]) - when(t0)).total_seconds() // 60) if t0 and k in s['at'] else None for k in ('READY', 'PROMOTED')}
+        ready += [] if m['READY'] is None else [m['READY']]
+        first += m['READY'] is not None and s['reviews'] == 1
+        runs += s['builds'] - s['own'] + s['reviews']  # --self builds are no model runs
+        to = {k: '-' if v is None else f'{v}m' for k, v in m.items()}
+        print(f"{n} to_ready={to['READY']} to_promoted={to['PROMOTED']} builds={s['builds']} reviews={s['reviews']} "
+              f"fix_round={'yes' if s['builds'] > 1 else 'no'} state={s['state'] or 'UNPLANNED'}")
+        if n in one_family_verdicts:
+            i, reviewer = one_family_verdicts[n]
+            print(f'  one-family review: writer_models={json.dumps(writer_models(rows[:i], n))} '
+                  f'reviewer_model={json.dumps(reviewer)}')
+        for i in s['verdicts']:
+            task = rows[i].get('task_id')
+            if not task:
+                continue
+            # Measure family overlap before this REVIEW in ledger order, using the last
+            # preceding RUN_START's recorded lead_family.
+            prefix = rows[:i]
+            run, _ = active_run_slice(prefix)
+            run = run or {}
+            family = run.get('lead_family')
+            suffix = ''
+            if isinstance(family, str) and family != 'unknown' and family in writer_families(prefix, n):
+                suffix = ' (Lead family = writer family)'
+            fpath = stored(sdir, 'findings', task)
+            if os.path.isfile(fpath):
+                for fid, info in read_json(fpath, None)[1].items():
+                    if info.get('dismissed'):
+                        print(f"  dismissed {fid}: {flat(info['dismissed'])}{suffix}")
+            rpath = stored(sdir, 'rulings', task)
+            if os.path.isfile(rpath):
+                for cid, info in read_json(rpath, None)[1].items():
+                    print(f"  ruling {cid}={info['outcome']}: {flat(info['reason'])}{suffix}")
+        for line in change_notes(s, change_lines.get(n, ())):
+            print(line)
+    for line in global_lines:
+        print(line)
+    median = f'{statistics.median(ready):g}m' if ready else '-'
+    mode_suffix = ' latest_review_mode=one-family' if one_family else ''
+    print(f'total (whole ledger) changes={len(names)} model_runs={runs} median_to_ready={median} '
+          f'approved_at_first_review={first}{mode_suffix}')
+    return 0
+
+
+VERBS = {'plan': cmd_plan, 'start': cmd_start, 'submit': cmd_submit, 'review': cmd_review, 'verdict': cmd_verdict,
+         'fix': cmd_fix, 'stop': cmd_stop, 'next': cmd_next, 'charter': cmd_charter, 'rule': cmd_rule, 'land': cmd_land,
+         'report': cmd_report}
+
+
+def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding='utf-8', errors='replace')
+    p = argparse.ArgumentParser(prog='flow.py', description='Refinery flow driver: changes from a fixed contract to the target branch.')
+    p.add_argument('--repo', default='.')
+    p.add_argument('--primary', default=None)
+    sub = p.add_subparsers(dest='verb', required=True)
+    sub.add_parser('plan').add_argument('file')
+    sub.add_parser('charter').add_argument('file')
+    for verb, opts in (('start', ('--slot', '--base')), ('submit', ('--sha',)), ('review', ('--model',)),
+                       ('verdict', ('--file',)), ('fix', ('--slot',)), ('stop', ('--reason',))):
+        sp = sub.add_parser(verb)
+        sp.add_argument('change')
+        for opt in opts:
+            sp.add_argument(opt, required=True)
+        if verb in ('start', 'fix'):
+            mode = sp.add_mutually_exclusive_group(required=True)
+            mode.add_argument('--model')
+            mode.add_argument('--self', action='store_true')
+        if verb in ('start', 'review', 'fix'):
+            sp.add_argument('--task-id', default=None)
+        if verb == 'verdict':
+            sp.add_argument('--rule', action='append', default=[])
+            # argparse treats --d as ambiguous and still accepts --di for --dismiss.
+            sp.add_argument('--dismiss', action='append', default=[])
+            sp.add_argument('--dry-run', action='store_true')
+    sp = sub.add_parser('rule')
+    sp.add_argument('text')
+    sp.add_argument('--change', default=None)
+    sp = sub.add_parser('land')
+    sp.add_argument('changes', nargs='+')
+    sp.add_argument('--target', default=None)
+    sp.add_argument('--dry-run', action='store_true')
+    sp.add_argument('--allow-governance-change', action='store_true')
+    sp = sub.add_parser('next')
+    sp.add_argument('change', nargs='?')
+    sp.add_argument('--all', action='store_true')
+    sp.add_argument('--direction', action='store_true')
+    sub.add_parser('report')
+    a = p.parse_args(argv)
+    for change in [getattr(a, 'change', None), *getattr(a, 'changes', [])]:
+        if change is not None and not ID_RE.match(change):
+            fail(f'invalid change id {change!r}')
+    primary = resolve_repo_context(a.repo, a.primary)['primary']
+    # land and stop run one at a time, so no change is stopped between land's READY check and its promote.
+    with file_lock(os.path.join(state_dir_of(primary), '.land.lock'), timeout=10800) if a.verb in ('land', 'stop') else contextlib.nullcontext():
+        return VERBS[a.verb](a, primary, state_dir_of(primary))
+
+
+if __name__ == '__main__':
+    sys.exit(main())

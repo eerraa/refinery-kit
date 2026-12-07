@@ -1,0 +1,4 @@
+interface:
+  short_description: "Scaffold or safely update a repo-local .refinery/ workflow kit."
+policy:
+  allow_implicit_invocation: false

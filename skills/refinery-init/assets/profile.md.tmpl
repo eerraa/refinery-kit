@@ -1,0 +1,23 @@
+# Refinery Profile: ${repo_name}
+
+Repository-specific workflow deltas for `${repo_name}`. Core invariants live in the `refinery` skill; worker contract lives in `.refinery/worker-envelope.md`. The review brief states when a finding blocks. `.refinery/review-checklist.md` says where reviewers look.
+
+## Hard Invariants (NEVER)
+- **Primary checkout**: Never edit tracked files or author commits directly in the primary checkout; all changes flow through prepared manual worktree slots.
+${extra_never_block}
+
+## 1. Topology & Slots
+- **Tracking mode**: `${mode}` | **Default branch**: `${default_branch}` | **Integration branch**: `${integration_branch}`
+- **Worktrees directory**: `${worktrees_dir}` (${worktree_placement_note})
+- **Slots**: worker slots `${worker_slots_csv}`
+- **Bootstrap hook**: `${post_prepare_label}`
+
+## 2. Checks, Gates & Concurrency
+- **Worker fast check**: `${fast_cmd_label}`
+- **Promotion gate**: `${gate_cmd}` (timeout `${gate_timeout_seconds}s`; success regex: `${gate_success_regex_label}`)
+- **Heavy / exclusive lock**: `${heavy_lock_label}`
+- **Gate scope**: Single-change landings descending from the target's head gate the approved SHA; multi-change waves build deterministic merges via `flow.py land` and run one gate covering the exact `{ticket: sha}` map.
+
+## 3. Conflict Surfaces & Sequencing
+- Promote shared interfaces, schemas, and build/test config changes as serialized tickets before dependent parallel leaf tickets.
+- Existing repository guidance: `${existing_guidance_label}`
