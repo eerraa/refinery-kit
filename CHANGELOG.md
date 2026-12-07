@@ -2,7 +2,15 @@
 
 All notable changes to `refinery-kit` are documented in this file.
 
-## [Unreleased]
+## [4.0.0] - 2026-12-07
+
+### Upgrading from 3.0.x
+1. Finish or stop changes in flight before upgrading. The `DISPATCH` and `RECEIPT` rows from 3.0.x lack recorded model families, so a pending approval or promotion that depends on them cannot satisfy cross-family independence.
+2. Use the flat `gate_count_regex` answer to set `checks.gate_count_regex` in the trusted `.refinery/config.json`. For Python's unittest, `^Ran ([0-9]+) tests? in ` counts skipped tests. Run `refinery-init`'s `render.py --repo "<repo>" --answers "<answers.json>" --update --dry-run`. Read the diff, then rerun with `--apply --plan-hash "<PLAN_HASH>"` in place of `--dry-run`. In `team` mode, commit the updated config to the integration branch.
+3. Add a top-level `families` table to your schema 2 roster. List every model string passed as `--model` or `lead_model` under exactly one label. On Full hosts with a usable table, one label gives one-family runs and two or more give cross-family runs. Degraded hosts always run one-family.
+4. Run `slots.py --repo "<repo>" init`, then `check.py --repo "<repo>" --strict`.
+5. Record a new `RUN_START` before the next change with `cp.py "<state>" event RUN_START harness=<harness> lead_model="<model>" goal="<goal>"`. It records `review_mode`.
+6. Read [SKILL.md](skills/refinery/SKILL.md) and the reference named on the verb line you are following. `references/flow.md` was removed.
 
 - **One-family runs on every host**. `RUN_START` records `review_mode`. Full hosts use a one-family run when the schema 2 roster has a usable `families` table with exactly one label, and a cross-family run otherwise. Degraded hosts always run one-family. Both modes use a checked reviewer in a fresh read-only context separate from the Lead and writers. One-family reviews record `family_independent=false` and use a roster reviewer with a different model from every writer when one is listed. Cross-family approvals still require independence, and a one-family approval cannot be promoted during a cross-family run. The report lists writer and reviewer models for the last one-family verdict per change and marks a one-family latest run in the totals.
 

@@ -99,4 +99,5 @@ Verify each external agent runtime manually against a no-skill baseline before t
 
 - Release history: [CHANGELOG.md](CHANGELOG.md)
 - To continue a repository that ran 2.0.x, follow [Upgrading from 2.0.x](CHANGELOG.md#upgrading-from-20x).
+- To continue a repository that ran 3.0.x, follow [Upgrading from 3.0.x](CHANGELOG.md#upgrading-from-30x).
 - License: MIT — see [LICENSE](LICENSE)
