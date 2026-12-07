@@ -416,7 +416,7 @@ class TestEnforcedControlPlane(unittest.TestCase):
         ledger = sdir / 'MERGE_LEDGER.jsonl'
         sha = '1' * 40
         cross = dict(event='RUN_START', harness='t3-code', review_mode='cross-family')
-        one = dict(cross, review_mode='one-family')
+        one = dict(cross, harness='test-host')
         rows = [
             cross,
             dict(event='DECISION', flow='plan', ticket='C1'),
@@ -521,6 +521,14 @@ class TestEnforcedControlPlane(unittest.TestCase):
                 r = run_tool(CP_PY, self.tmp, 'event', 'RUN_START', 'harness=t3-code', 'lead_model=m01', supplied)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(json.loads(r.stdout)['review_mode'], 'cross-family')
+
+        with unittest.mock.patch.object(sys, 'path', [REF_SCRIPTS, *sys.path]):
+            from _state import append_event_locked
+        fields = [('harness', 'claude-code'), ('lead_model', ' ')]
+        with unittest.mock.patch('builtins.open', wraps=open) as opened:
+            run, _ = append_event_locked(self.tmp, 'RUN_START', fields)
+        self.assertNotIn(str(self.roster), [args[0] for args, _ in opened.call_args_list])
+        self.assertEqual((run['lead_family'], run['review_mode']), ('unknown', 'one-family'))
 
     def test_8_review_chain_roster_cross_ticket_and_degraded(self):
         sha1 = '1' * 40

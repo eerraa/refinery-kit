@@ -859,6 +859,20 @@ class TestFlow(unittest.TestCase):
                 flow.cmd_review(args, self.repo, self.sdir)
         self.assertEqual(refused.exception.code, 2)
         self.assertIn('the review must have criteria to ask', err.getvalue())
+
+        roster = json.loads(self.roster.read_text(encoding='utf-8'))
+        roster['harnesses'] = {'test-host': {'roles': {'reviewers': [{'model': REVIEWER}]}}}
+        self.roster.write_text(json.dumps(roster), encoding='utf-8')
+        rows = self.rows() + [dict(event='RUN_START', harness='test-host', lead_model='m01', review_mode='cross-family')]
+        err = io.StringIO()
+        before = self.snap()
+        with mock.patch.object(flow, 'iter_ledger_unlocked', return_value=rows), redirect_stderr(err):
+            with self.assertRaises(SystemExit) as refused:
+                flow.cmd_review(args, self.repo, self.sdir)
+        self.assertEqual(refused.exception.code, 2)
+        self.assertIn(f'use reviewer {REVIEWER!r}', err.getvalue())
+        self.assertEqual(self.snap(), before)
+
         r = self.ok(self.flow('review', 'C1', '--model', 'm52'))
         task, brief = r.stdout.splitlines()
         self.assertEqual(task, 'C1-r1')

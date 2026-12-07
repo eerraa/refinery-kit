@@ -43,7 +43,7 @@ from _git import (  # noqa: E402
 )
 from _proc import build_command_argv, run_managed_process, sanitize_gate_env  # noqa: E402
 from _review import (  # noqa: E402
-    POS_DECISIONS, VALID_HARNESSES, active_run_slice, is_full_sha, resolve_review, role_kind, run_is_cross_family, sha_eq,
+    POS_DECISIONS, active_run_slice, is_full_sha, resolve_review, role_kind, run_is_cross_family, sha_eq,
     writer_families, writer_models,
 )
 from _roster import model_family, reviewer_models, roster_path  # noqa: E402
@@ -865,7 +865,7 @@ def cmd_review(a, primary, sdir):
         if not text(a.model) or not asked:
             fail('refused: --model must be non-empty and the review must have criteria to ask')
         harness = ((run or {}).get('harness') or '').strip()
-        if not cross_family and harness in VALID_HARNESSES:
+        if not cross_family and harness:
             path = roster_path()
             reviewers = reviewer_models(harness, path)
             writers = set(writer_models(rows, a.change))
@@ -1324,7 +1324,7 @@ def cmd_report(a, primary, sdir):
         ticket = row.get('ticket')
         if event == 'RUN_START':
             harness = row.get('harness')
-            one_family = isinstance(harness, str) and harness.strip() in VALID_HARNESSES and not run_is_cross_family(row)
+            one_family = isinstance(harness, str) and bool(harness.strip()) and not run_is_cross_family(row)
         elif event == 'DISPATCH' and isinstance(task, str):
             dispatches[task] = row
         elif event == 'REVIEW' and one_family and isinstance(ticket, str):

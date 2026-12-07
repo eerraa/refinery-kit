@@ -46,7 +46,7 @@ READING_PATHS = (
      'Roster or role arrays missing, or MCP tools absent'),
     ('Contract', ('refinery/references/contract.md',), 1050, 'Planning or starting a change'),
     ('Review', ('refinery/references/review.md',), 993, 'Dispatching review, recording a verdict or starting a fix'),
-    ('Escalation', ('refinery/references/escalation.md',), 1419, 'Handling an incident'),
+    ('Escalation', ('refinery/references/escalation.md',), 1427, 'Handling an incident'),
     ('Setup', ('refinery-init/SKILL.md',), 850, 'Invoking refinery-init'),
     ('Setup interview', ('refinery-init/references/interview-guide.md',), 950,
      'Clarifying interview answers and configuring gate evidence'),
@@ -306,6 +306,14 @@ class TestPackagingAndTriggers(unittest.TestCase):
         )
         for snip in required_snippets:
             self.assertIn(snip, text, f'Missing 0-hop T3 invariant in refinery/SKILL.md: {snip}')
+        t3_rules = text.split('## 2. T3 Code rules', 1)[1].split('## 3.', 1)[0]
+        for snip in (
+            'In cross-family runs, `reviewers` holds checked models from ≥2 families and `unknown` never qualifies',
+            'In cross-family runs, choose the first available known-family `workers` entry leaving an eligible reviewer',
+            "in `SUBMITTED`, the first available `reviewers` entry whose family differs from every writer's",
+            'Mark unmapped ids ineligible for cross-family runs',
+        ):
+            self.assertIn(snip, t3_rules)
 
     def test_reading_path_word_limits(self):
         skills = Path(SKILLS_DIR)
@@ -640,14 +648,16 @@ class TestPackagingAndTriggers(unittest.TestCase):
             'allocation': (
                 'fixes the mode for the run',
                 'exactly one label, even with an empty member list',
-                'in cross-family runs, stop if the host has only one configured family',
+                'the exact recorded `one-family` or `cross-family` value governs',
+                'an absent or other value means cross-family',
+                '**cross-family allocation**: stop if the host has only one configured family',
                 'exclude unmapped models',
                 'roster priority',
                 'leaving an eligible reviewer',
                 'use checked reviewers in both modes',
                 'at least two reviewer families',
                 'cross-family review',
-                'in `submitted`, take the first available [eligible reviewer]',
+                'in `submitted`, take the first available [eligible reviewer](#1-what-stops-a-change) from `reviewers`',
                 "first roster reviewer for this host whose model differs from every writer model",
                 'await that reviewer if temporarily unavailable',
                 'in `reviewing`, recover, await or retry the recorded review and model',
@@ -685,7 +695,7 @@ class TestPackagingAndTriggers(unittest.TestCase):
                 'never the lead or a writer of the change',
             ),
             'run start': (
-                'full hosts run one-family with exactly one usable roster `families` label, cross-family otherwise',
+                'full hosts run one-family with a usable one-label `families` table, cross-family otherwise',
                 'degraded hosts always run one-family',
             ),
         }

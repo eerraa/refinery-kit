@@ -32,9 +32,9 @@ The first matching row wins; never fall back. Read only the matched adapter. `RU
 
 ## 2. T3 Code rules
 1. Call `orchestrator_capabilities` once per thread before the first `delegate_task`; its `models` lists are short (`omittedModels`), so only a `delegate_task` error makes a roster model unavailable.
-2. Roster: `$REFINERY_USER_CONFIG`, else if unset or empty `~/.config/refinery/roster.json` ([sample roster](assets/sample-roster.json)); schema 2, priority-ordered `harnesses.<harness>.roles` arrays `workers` and `reviewers`. Pass `model` verbatim as `--model`. Use `families` for lookup.
-3. Follow [allocation, waiting and limits](references/escalation.md#3-allocation-and-limits) for the recorded mode.
-4. Missing roster or role arrays: never pick roles yourself. List every `canRunChildTask: true` provider's models and option keys. Report `omittedModels` counts. Ask for each model's family and `workers`/`reviewers` order. Show path and draft JSON with both. Write only after approval.
+2. Roster: `$REFINERY_USER_CONFIG`, else if unset or empty `~/.config/refinery/roster.json` ([sample roster](assets/sample-roster.json)); schema 2, priority-ordered `harnesses.<harness>.roles` arrays `workers` and `reviewers`. Pass `model` verbatim as `--model`. Use `families` for lookup. In cross-family runs, `reviewers` holds checked models from ≥2 families and `unknown` never qualifies.
+3. In cross-family runs, choose the first available known-family `workers` entry leaving an eligible reviewer and, in `SUBMITTED`, the first available `reviewers` entry whose family differs from every writer's. See [allocation, waiting and limits](references/escalation.md#3-allocation-and-limits).
+4. Missing roster or role arrays: never pick roles yourself. List every `canRunChildTask: true` provider's models and option keys. Report `omittedModels` counts. Ask for each model's family and `workers`/`reviewers` order. Mark unmapped ids ineligible for cross-family runs. Show path and draft JSON with both. Write only after approval.
 5. `delegate_task` with `mode: "async"`, `isolation: "shared"`, `role` `implementation` or `review`, the entry's `providerInstanceId` and `model`, and `target.options` as an object (`{}` clears; never omit; convert legacy option arrays to objects); omit `runtimeMode`; `delegate_task` takes no `cwd`. Task names the brief (which names the slot).
 6. Every review is a fresh `delegate_task`, never `t3_thread_send`; never `t3_thread_send` to a top-level thread without `t3_thread_read` in the same turn.
 7. Never poll `task_status`; cancel unneeded runs with `task_cancel(taskId)`.
@@ -43,7 +43,7 @@ The first matching row wins; never fall back. Read only the matched adapter. `RU
 
 ## 3. Start of a run
 1. Preflight: `slots.py --repo "<repo>" init`, then `check.py --repo "<repo>" --strict`; fix errors (torn ledger line, leftover gate worktree or pending journal: `check.py --reconcile`).
-2. Before the first change: `cp.py "<state>" event RUN_START harness=<harness> lead_model="<model>" goal="<goal>"`. Full hosts run one-family with exactly one usable roster `families` label, cross-family otherwise. Degraded hosts always run one-family.
+2. Before the first change: `cp.py "<state>" event RUN_START harness=<harness> lead_model="<model>" goal="<goal>"`. Full hosts run one-family with a usable one-label `families` table, cross-family otherwise. Degraded hosts always run one-family.
 3. Record the run's charter (goal, limits, priorities; at most 16 KB): `flow.py charter FILE`. Put standing decisions and active and superseded requirements in the first lines. Record it again when they change.
 
 ## 4. The loop

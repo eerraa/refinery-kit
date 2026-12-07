@@ -276,8 +276,12 @@ def append_event_unlocked(state_dir, event, fields, _internal=False, *, dispatch
             fail(f"RUN_START harness must be one of {sorted(VALID_HARNESSES)} (got {harness!r})")
         rec['harness'] = harness
         rec['lead_model'] = lead_model
-        rec['lead_family'], single_family = run_roster(lead_model)
-        rec['review_mode'] = 'one-family' if single_family or harness not in FULL_HARNESSES else 'cross-family'
+        if harness in FULL_HARNESSES:
+            rec['lead_family'], single_family = run_roster(lead_model)
+            rec['review_mode'] = 'one-family' if single_family else 'cross-family'
+        else:
+            rec['lead_family'] = model_family(lead_model)
+            rec['review_mode'] = 'one-family'
 
     elif ev == 'DISPATCH':
         eff_role = rec['role']
