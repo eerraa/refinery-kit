@@ -1,4 +1,4 @@
-# Harness Adapter: Claude Code (Degraded Single-Family Mode)
+# Harness Adapter: Claude Code (Degraded)
 
 ## 1. Detection (Priority 3)
 - Match when Claude Code's native `Agent` tool is present and neither T3 Code (`orchestrator_capabilities`) nor Paseo (`create_agent`) is present.
@@ -14,3 +14,5 @@
   - Call `Agent` with **`subagent_type: "Plan"`** (read-only, non-forked fresh context, retains parent model reasoning capability — do not use search-oriented `Explore`).
   - Provide only the review brief path that `flow.py review` printed and the writer's concerns (zero author reasoning history).
 - **Re-reviews**: Launch a brand-new `Agent(subagent_type="Plan")` with the second review brief.
+
+For resume, follow [escalation.md §4](../escalation.md#4-restart).

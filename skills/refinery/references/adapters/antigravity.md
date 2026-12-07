@@ -1,4 +1,4 @@
-# Harness Adapter: Antigravity Standalone (Degraded Single-Family Mode)
+# Harness Adapter: Antigravity Standalone (Degraded)
 
 ## 1. Detection & Discovery (Priority 5)
 - Match when `invoke_subagent` is present and `orchestrator_capabilities` (including deferred lookup / ACP env) is absent and Paseo `create_agent` is absent.
@@ -15,3 +15,5 @@ Detect whether the host exposes single-subagent (`{TypeName, Role, Prompt, Works
 - **Independent Reviewer**:
   - `TypeName: "research"` *(read-only sandbox, no edits)*, `Workspace: "inherit"`, `Role: "Independent Reviewer (<change>)"`, `Prompt`: the review brief path that `flow.py review` printed and the writer's concerns.
 - **Cancellation**: Cancel unneeded or superseded subagents via `manage_subagents(Action="kill", ConversationIds=[...])`.
+
+For resume, follow [escalation.md §4](../escalation.md#4-restart).

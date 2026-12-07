@@ -32,11 +32,11 @@ Both preview and recording refuse a dismissal of a marked finding, or any dismis
 
 ## 4. Independence
 
-Use a fresh read-only reviewer each time.
+Use a checked, fresh read-only reviewer each time, never the Lead or a writer of the change. Give each review its own task id and record one verdict per task. Follow the [recorded run mode and allocation rules](escalation.md#3-allocation-and-limits).
 
-- Full (`t3-code`, `paseo`): Every review round requires a known reviewer family differing from every writer family of the change. Use the roster's `families` table. Full-host approval and promotion require `family_independent=true`. Promotion counts recorded writer families through promotion, including rounds after the approving `REVIEW` and the Lead after `--self`.
+- Cross-family run: Every review round requires a known reviewer family differing from every writer family of the change. Use the roster's `families` table. Approval requires `family_independent=true` and a cross-family `RUN_START` for every row in its review chain. Promotion requires independence when the review's run or the latest run is cross-family. Promotion counts recorded writer families through promotion, including rounds after the approving `REVIEW` and the Lead after `--self`.
 - A `read_only` writer-role `DISPATCH` counts in both `writer_families` and writer pairs only with a paired `RECEIPT` naming a full 40-hex `worker_sha` (see `SECURITY.md` at the repository root).
-- Degraded (`claude-code`, `codex-cli`, `antigravity`): `family_independent=false`. Follow the [degraded reviewer rule](../SKILL.md#hard-invariants-never).
+- One-family run: `family_independent=false`. Use a roster reviewer whose model differs from every writer's when one is listed. Follow the [one-family reviewer rule](escalation.md#3-allocation-and-limits).
 
 ## 5. Wave commits
 

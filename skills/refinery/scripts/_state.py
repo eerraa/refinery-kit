@@ -5,6 +5,7 @@ import os
 
 from _fs import fail, file_lock, now, sync_directory, warn, write_json
 from _review import (
+    FULL_HARNESSES,
     READ_ONLY_ROLES,
     REVIEW_RECEIPT_STATUSES,
     VALID_HARNESSES,
@@ -15,7 +16,7 @@ from _review import (
     role_kind,
     sha_eq,
 )
-from _roster import model_family
+from _roster import model_family, run_roster
 
 CONTROL_PLANE_ID = 'refinery'
 SCHEMA_VERSION = 1
@@ -275,7 +276,8 @@ def append_event_unlocked(state_dir, event, fields, _internal=False, *, dispatch
             fail(f"RUN_START harness must be one of {sorted(VALID_HARNESSES)} (got {harness!r})")
         rec['harness'] = harness
         rec['lead_model'] = lead_model
-        rec['lead_family'] = model_family(lead_model)
+        rec['lead_family'], single_family = run_roster(lead_model)
+        rec['review_mode'] = 'one-family' if single_family or harness not in FULL_HARNESSES else 'cross-family'
 
     elif ev == 'DISPATCH':
         eff_role = rec['role']
@@ -365,7 +367,7 @@ def append_event_unlocked(state_dir, event, fields, _internal=False, *, dispatch
     if ev in ('DISPATCH', 'RECEIPT'):
         model = rec.get('model')
         if isinstance(model, str) and model.strip():
-            # Full-host review already read the roster for its admission check.
+            # Cross-family review already read the roster for its admission check.
             if ev == 'DISPATCH' and dispatch_family is not None:
                 rec['family'] = dispatch_family
             else:
