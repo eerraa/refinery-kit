@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Single-source-of-truth review chain validator, family inference, and consent engine."""
+"""Single-source-of-truth review chain validator and consent engine."""
 import re
 
 FULL_HEX_SHA_RE = re.compile(r'^[0-9a-f]{40}$', re.I)
@@ -16,32 +16,6 @@ TEXT_FIELDS = (
     'candidate_sha', 'worker_sha', 'review_sha',
 )
 FLAG_FIELDS = ('lead_fast_path', 'family_independent')
-
-_VENDOR_SEGMENTS = {
-    'anthropic': 'claude',
-    'claude': 'claude',
-    'claudeagent': 'claude',
-    'openai': 'openai',
-    'codex': 'openai',
-    'google': 'google',
-    'gemini': 'google',
-    'deepseek': 'deepseek',
-    'xai': 'xai',
-    'meta': 'meta',
-    'mistral': 'mistral',
-    'mistralai': 'mistral',
-    'qwen': 'qwen',
-}
-_MODEL_TOKEN_FAMILIES = (
-    (re.compile(r'(^|[^a-z])(claude|opus|sonnet|haiku)([^a-z]|$)'), 'claude'),
-    (re.compile(r'(^|[^a-z])((gpt|codex)([^a-z]|$)|o[134]([^a-z0-9]|$))'), 'openai'),
-    (re.compile(r'(^|[^a-z])(gemini|gemma|palm)([^a-z]|$)'), 'google'),
-    (re.compile(r'(^|[^a-z])deepseek([^a-z]|$)'), 'deepseek'),
-    (re.compile(r'(^|[^a-z])grok([^a-z]|$)'), 'xai'),
-    (re.compile(r'(^|[^a-z])llama([^a-z]|$)'), 'meta'),
-    (re.compile(r'(^|[^a-z])(mistral|mixtral|devstral|codestral)([^a-z]|$)'), 'mistral'),
-    (re.compile(r'(^|[^a-z])qwen([^a-z]|$)'), 'qwen'),
-)
 
 
 def is_full_sha(val):
@@ -68,35 +42,16 @@ def find_malformed_field(rec):
 
 
 def _model_field(row):
-    """Return inferred model family for row['model'], or None when absent or blank."""
-    val = row.get('model')
-    if val is None:
+    """Return the recorded model family, or None when the model is absent or blank."""
+    model = row.get('model')
+    if model is None:
         return None
-    if not isinstance(val, str):
-        return 'unknown'
-    s = val.strip()
-    return infer_family(s) if s else None
-
-
-def infer_family(model):
-    """Infer model family from the final model component first, then its immediate single-vendor namespace."""
     if not isinstance(model, str):
         return 'unknown'
-    s = model.strip().lower()
-    if not s:
-        return 'unknown'
-    parts = s.split('/')
-    leaf = parts[-1].strip()
-    if not leaf:
-        return 'unknown'
-    for pat, fam in _MODEL_TOKEN_FAMILIES:
-        if pat.search(leaf):
-            return fam
-    if len(parts) >= 2:
-        vendor = parts[-2].strip()
-        if vendor in _VENDOR_SEGMENTS:
-            return _VENDOR_SEGMENTS[vendor]
-    return 'unknown'
+    if not model.strip():
+        return None
+    family = row.get('family')
+    return family if isinstance(family, str) and family.strip() else 'unknown'
 
 
 def role_kind(role):

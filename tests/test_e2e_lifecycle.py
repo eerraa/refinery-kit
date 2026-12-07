@@ -22,6 +22,8 @@ def _rmtree_force(path):
     else:
         shutil.rmtree(path, onerror=_onerr)
 
+from _roster_fixture import use_roster
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INIT_SCRIPTS = os.path.join(REPO_ROOT, 'skills', 'refinery-init', 'scripts')
 REF_SCRIPTS = os.path.join(REPO_ROOT, 'skills', 'refinery', 'scripts')
@@ -53,6 +55,7 @@ class TestEndToEndGitLifecycle(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix='refinery-e2e-')
         self.addCleanup(lambda: _rmtree_force(self.tmp))
+        use_roster(self, self.tmp)
 
     def _seed_python_repo(self, name):
         repo = os.path.join(self.tmp, name)
@@ -111,7 +114,7 @@ class TestEndToEndGitLifecycle(unittest.TestCase):
         self.assertEqual(run_py(CHECK_PY, '--repo', repo, '--bootstrap').returncode, 0)
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'init').returncode, 0)
         sdir = os.path.join(repo, '.refinery', 'state')
-        self.assertEqual(run_py(CP_PY, sdir, 'event', 'RUN_START', 'harness=t3-code', 'lead_model=gemini-pro', 'goal=e2e-team').returncode, 0)
+        self.assertEqual(run_py(CP_PY, sdir, 'event', 'RUN_START', 'harness=t3-code', 'lead_model=m21', 'goal=e2e-team').returncode, 0)
         self.assertEqual(run_py(CHECK_PY, '--repo', repo, '--strict').returncode, 0)
 
         def flow(*args):
@@ -131,7 +134,7 @@ class TestEndToEndGitLifecycle(unittest.TestCase):
             ],
             'tests': ['def test_sub'],
         }))
-        task, brief, spath = flow('start', 'E2E-1', '--slot', 'w1', '--base', 'dev', '--model', 'gemini-pro').splitlines()
+        task, brief, spath = flow('start', 'E2E-1', '--slot', 'w1', '--base', 'dev', '--model', 'm21').splitlines()
         self.assertEqual(task, 'E2E-1-w1')
         self.assertTrue(os.path.isfile(brief))
         w1 = os.path.join(repo, '.refinery', 'worktrees', 'w1')
@@ -147,7 +150,7 @@ class TestEndToEndGitLifecycle(unittest.TestCase):
         self.assertIn(f'E2E-1 SUBMITTED {sha1}', flow('submit', 'E2E-1', '--sha', sha1))
 
         # 5. Independent cross-family review and its verdict
-        r_task, r_brief = flow('review', 'E2E-1', '--model', 'claude-opus').splitlines()
+        r_task, r_brief = flow('review', 'E2E-1', '--model', 'm01').splitlines()
         self.assertEqual(r_task, 'E2E-1-r1')
         self.assertTrue(os.path.isfile(r_brief))
         v_path = self._write_json('verdict.json', {

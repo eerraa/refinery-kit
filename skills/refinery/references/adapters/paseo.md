@@ -8,9 +8,9 @@
 - Pin `harness="paseo"` and `lead_model="<provider/model>"` in `RUN_START`.
 
 ## 2. Roster & Cross-Family Enforcement
-- Read `$REFINERY_USER_CONFIG` or, if unset, `~/.config/refinery/roster.json` (see the [sample roster](../../assets/sample-roster.json), `schema_version: 2`) for `harnesses.paseo.roles` (`workers`/`reviewers`). Follow [escalation.md](../escalation.md) for writer/reviewer allocation, roster rules, waiting, fix-round switching, handovers and usage limits, and [SKILL.md §2 rule 4](../../SKILL.md#2-t3-code-rules) to draft an absent roster (never auto-pick roles).
-- Every `create_agent` call requires an explicit `<provider>/<model>` pair (e.g., `codex/gpt-pro`, `claude/opus`); pass the same string to `flow.py` as `--model`.
-- `flow.py review` and `cp.py` infer model family from that string and enforce Full-mode independence ([review.md](../review.md)). If Paseo has only one model family configured, stop and report the lack of a cross-family reviewer.
+- Read `$REFINERY_USER_CONFIG` or, if unset or empty, `~/.config/refinery/roster.json` (see the [sample roster](../../assets/sample-roster.json), `schema_version: 2`) for `harnesses.paseo.roles` (`workers`/`reviewers`). Follow [escalation.md](../escalation.md) for writer/reviewer allocation, roster rules, waiting, fix-round switching, handovers and usage limits, and [SKILL.md §2 rule 4](../../SKILL.md#2-t3-code-rules) to draft an absent roster (never auto-pick roles).
+- Every `create_agent` call requires an explicit `<provider>/<model>` pair (e.g., `p01/m01`, `p02/m02`); pass the same string to `flow.py` as `--model`.
+- Look up the whole pair in the roster's `families` table. `flow.py review` and `cp.py` enforce Full-mode independence ([review.md](../review.md)). If Paseo has only one model family configured, stop and report the lack of a cross-family reviewer.
 
 ## 3. Manual Worktree Binding (No Unmanaged Paseo Worktrees)
 - Do not ask Paseo to create unmanaged worktree workspaces that bypass `slots.py` and `QUEUE.json` leases.

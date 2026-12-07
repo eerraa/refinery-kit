@@ -43,8 +43,9 @@ from _git import (  # noqa: E402
 )
 from _proc import build_command_argv, run_managed_process, sanitize_gate_env  # noqa: E402
 from _review import (  # noqa: E402
-    FULL_HARNESSES, POS_DECISIONS, active_run_slice, infer_family, is_full_sha, resolve_review, role_kind, sha_eq, writer_families,
+    FULL_HARNESSES, POS_DECISIONS, active_run_slice, is_full_sha, resolve_review, role_kind, sha_eq, writer_families,
 )
+from _roster import model_family, roster_path  # noqa: E402
 from _state import (  # noqa: E402
     append_event_unlocked,
     iter_ledger_unlocked,
@@ -497,6 +498,12 @@ def keep_stopped_tips(primary, spath, slot, rows):
                     fail(f"refused: cannot create {ref}: {(created.stderr or created.stdout).strip()}")
 
 
+def unknown_family_hint(model, path):
+    example = json.dumps({'families': {'<family-label>': [model.strip() or '<model-id>']}})
+    return (f'Use a non-blank model ID and list it under exactly one family label. '
+            f'Create or repair the families table in {path}.\n{example}')
+
+
 def writer_round(a, primary, sdir, verb):
     """start and fix: reserve the slot as `slots.py prepare --reserve` does, then record the writer DISPATCH and brief."""
     want = 'PLANNED' if verb == 'start' else 'REWORK'
@@ -516,6 +523,13 @@ def writer_round(a, primary, sdir, verb):
         slot_names = configured_slots(cfg)
         if a.slot not in slot_names:
             fail(f'refused: slot {a.slot!r} is not in configured worker slots {slot_names}')
+        harness = run.get('harness')
+        if verb == 'start' and a.self and isinstance(harness, str) and harness.strip() in FULL_HARNESSES:
+            lead_family = run.get('lead_family')
+            if not isinstance(lead_family, str) or lead_family == 'unknown':
+                fail("refused: on a Full host the Lead's recorded family must be known. "
+                     "Record a new RUN_START after correcting the roster.\n"
+                     f"{unknown_family_hint(model, roster_path())}")
         base, branch, extra = (a.base, None, []) if verb == 'start' else (s['sha'], s['first'].get('branch'), fix_lines(sdir, s, c))
         if verb == 'fix' and a.slot != s['first'].get('slot'):
             fail(f"refused: fix runs in slot {s['first'].get('slot')}, the only slot that may hold the change's branch {branch}")
@@ -764,12 +778,18 @@ def cmd_review(a, primary, sdir):
         s = expect(rows, a.change, ('SUBMITTED',))
         cpath, c = load_contract(sdir, a.change, s)
         task = new_task(rows, a.task_id or f"{a.change}-r{s['reviews'] + 1}")
-        fam = infer_family(a.model)
-        writers = writer_families(rows, a.change)
         full = ((active_run_slice(rows)[0] or {}).get('harness') or '').strip() in FULL_HARNESSES
-        if full and (fam == 'unknown' or fam in writers):
-            fail(f"refused: on a Full host the reviewer's family ({fam}) must be known and differ from every writer's "
-                 f"({', '.join(sorted(writers))})")
+        fam = None
+        if full:
+            path = roster_path()
+            fam = model_family(a.model, path)
+            writers = writer_families(rows, a.change)
+            if fam == 'unknown' or fam in writers:
+                message = (f"refused: on a Full host the reviewer's family ({fam}) must be known and differ from every writer's "
+                           f"({', '.join(sorted(writers))})")
+                if fam == 'unknown':
+                    message += f"\n{unknown_family_hint(a.model, path)}"
+                fail(message)
         asked = s['failed'] + s['findings'] if s['reviews'] else [k['id'] for k in c['criteria'] if k['by'] == 'review']
         if not text(a.model) or not asked:
             fail('refused: --model must be non-empty and the review must have criteria to ask')
@@ -779,7 +799,8 @@ def cmd_review(a, primary, sdir):
                                                      fpath, c.get('invariants', []), c.get('requirements', [])))
         append_event_unlocked(sdir, 'DISPATCH', [('ticket', a.change), ('task_id', task), ('role', 'review'), ('model', a.model.strip()),
                                                  ('slot', f"{s['first']['slot']}-readonly"), ('review_sha', s['sha']),
-                                                 ('read_only', True), ('flow', 'review'), ('asked', asked)])
+                                                 ('read_only', True), ('flow', 'review'), ('asked', asked)],
+                              dispatch_family=fam)
     print(task, brief, sep='\n')
     return 0
 
@@ -1230,11 +1251,11 @@ def cmd_report(a, primary, sdir):
             if not task:
                 continue
             # Measure family overlap before this REVIEW in ledger order, using the last
-            # preceding RUN_START's lead_family or inferring it from lead_model.
+            # preceding RUN_START's recorded lead_family.
             prefix = rows[:i]
             run, _ = active_run_slice(prefix)
             run = run or {}
-            family = run.get('lead_family') or infer_family(run.get('lead_model'))
+            family = run.get('lead_family')
             suffix = ''
             if isinstance(family, str) and family != 'unknown' and family in writer_families(prefix, n):
                 suffix = ' (Lead family = writer family)'

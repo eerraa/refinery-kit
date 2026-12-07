@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from _roster_fixture import use_roster
 from test_flow import CHECK_PY, CP_PY, FLOW_PY, REF_SCRIPTS, SLOTS_PY, WRITER, _load, git, make_repo, run_py
 
 
@@ -18,6 +19,7 @@ class TestCrashRecovery(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        use_roster(self, tmp.name)
         self.repo = make_repo(tmp.name)
         self.base = git(self.repo, 'rev-parse', 'HEAD')
         self.wt_root = Path(self.repo, '.refinery', 'worktrees')
@@ -169,7 +171,7 @@ flow.cmd_plan(Namespace(file=source), repo, sdir)
         self.ok(self.check('--strict'))
         queue = self.sdir / 'QUEUE.json'
         dispatch = [('ticket', 'T1'), ('task_id', 'T1-w1'), ('slot', 'w1'),
-                    ('role', 'writer'), ('model', 'openai/gpt-pro')]
+                    ('role', 'writer'), ('model', 'm51')]
         receipt = [('ticket', 'T1'), ('task_id', 'T1-w1'), ('status', 'READY')]
 
         original = self.ledger.read_bytes()
@@ -242,7 +244,7 @@ flow.cmd_plan(Namespace(file=source), repo, sdir)
         self.assert_reconciles_plan(path, first)
         self.ok(self.flow('plan', str(first)))
 
-        self.ok(self.event('RUN_START', 'harness=t3-code', 'lead_model=gemini-pro'))
+        self.ok(self.event('RUN_START', 'harness=t3-code', 'lead_model=m21'))
         self.ok(self.flow(*start))
         start_contract = json.loads(first.read_bytes())
         completed = self.contract_input('completed', 'C1', tests=['def test_add'], criteria=[
