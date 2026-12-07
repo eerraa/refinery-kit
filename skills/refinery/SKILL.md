@@ -15,15 +15,15 @@ Run `<skill-dir>/scripts/*.py` with `python3` (`py -3` on Windows). `<state>` is
 - **Lead context**: A Lead session spanning several changes holds no per-change detail: never edit tracked files, author commits, or read multi-KB logs or diffs; read the charter, `flow.py next` and short receipts.
 - **Lead builds**: Self-build only with `flow.py start --self`, ending the session when promoted or stopped.
 - **Promotion**: Promote only with `flow.py land` or `slots.py promote`, which load trusted governance (committed in team mode, primary disk in private mode). A protected target needs the owner's `USER_DECISION decision=APPROVE action=promote-protected candidate_sha=<sha>`; a `.refinery/` change needs `action=governance-change` and `--allow-governance-change`.
-- **Degraded-mode honesty**: On single-family (Degraded) hosts reviews record `family_independent=false`: state this at `RUN_START` and close; never review your own work.
+- **Degraded-mode honesty**: On single-family (Degraded) hosts reviews record `family_independent=false`: state this at `RUN_START` and close. Use a fresh read-only subagent, never the Lead or a writer of the change.
 - Never invoke `refinery-council` during a run or create harness-managed worktrees.
 
 ## 1. Harness detection (fail-closed)
-The first matching row wins; never fall back. Read only the matched adapter.
+The first matching row wins; never fall back. Read only the matched row's adapter.
 
 |Priority|Target (`harness`)|Mode|Signal|Adapter|
 |:-:|:--|:--|:--|:--|
-|1|T3 Code (`t3-code`)|Full|`orchestrator_capabilities` (try one deferred tool lookup first) or `T3_ACP_MCP_CALL` / `T3_ACP_MCP_NODE` set; NEVER match `delegate_task` alone|§2, [t3-code.md](references/adapters/t3-code.md)|
+|1|T3 Code (`t3-code`)|Full|`orchestrator_capabilities` (try one deferred tool lookup first) or `T3_ACP_MCP_CALL` / `T3_ACP_MCP_NODE` set; NEVER match `delegate_task` alone|§2; [t3-code.md](references/adapters/t3-code.md) only if the roster or required role arrays are missing or the host's MCP tools are absent|
 |2|Paseo (`paseo`)|Full|`create_agent` with `get_agent_status` / `cancel_agent`|[paseo.md](references/adapters/paseo.md)|
 |3|Claude Code (`claude-code`)|Degraded|native `Agent`|[claude-code.md](references/adapters/claude-code.md)|
 |4|Codex CLI (`codex-cli`)|Degraded|native `spawn_agent`|[codex-cli.md](references/adapters/codex-cli.md)|
@@ -35,7 +35,7 @@ The first matching row wins; never fall back. Read only the matched adapter.
 2. Roster: `$REFINERY_USER_CONFIG`, else `~/.config/refinery/roster.json` ([sample roster](assets/sample-roster.json)); schema 2 `harnesses.<harness>.roles` has priority-ordered `workers` and `reviewers` (`reviewers` holds checked models from ≥2 families). Pass `model` verbatim as `--model`. The `families` table gives model families. `unknown` never qualifies.
 3. Writer: first available known-family `workers` entry leaving an eligible reviewer; reviewer in `SUBMITTED`: first available `reviewers` entry whose family differs from every writer's. Allocation, waiting and limits: [references/escalation.md](references/escalation.md).
 4. Missing roster or role arrays: never pick roles yourself. List every `canRunChildTask: true` provider's models and option keys. Report `omittedModels` counts. Ask for each model's family and `workers`/`reviewers` order. Mark unmapped ids ineligible. Show path and draft JSON with both. Write only after approval.
-5. `delegate_task` with `mode: "async"`, `isolation: "shared"`, `role` `implementation` or `review`, the entry's `providerInstanceId` and `model`, and `target.options` as an object (`{}` clears; never omit; convert legacy option arrays to objects); omit `runtimeMode`. Task names the brief (which names the slot).
+5. `delegate_task` with `mode: "async"`, `isolation: "shared"`, `role` `implementation` or `review`, the entry's `providerInstanceId` and `model`, and `target.options` as an object (`{}` clears; never omit; convert legacy option arrays to objects); omit `runtimeMode`; `delegate_task` takes no `cwd`. Task names the brief (which names the slot).
 6. Every review is a fresh `delegate_task`, never `t3_thread_send`; never `t3_thread_send` to a top-level thread without `t3_thread_read` in the same turn.
 7. Never poll `task_status`; cancel unneeded runs with `task_cancel(taskId)`.
 8. Record each `delegate_task` handle. On resume, including after a `server restart` notice, call `task_status` once per handle from `flow.py next`. See [escalation.md §4](references/escalation.md#4-restart).
@@ -44,26 +44,28 @@ The first matching row wins; never fall back. Read only the matched adapter.
 ## 3. Start of a run
 1. Preflight: `slots.py --repo "<repo>" init`, then `check.py --repo "<repo>" --strict`; fix errors (torn ledger line, leftover gate worktree or pending journal: `check.py --reconcile`).
 2. Before the first change: `cp.py "<state>" event RUN_START harness=<harness> lead_model="<model>" goal="<goal>"`.
-3. Record the run's charter (goal, limits, priorities; at most 16 KB): `flow.py charter FILE`.
+3. Record the run's charter (goal, limits, priorities; at most 16 KB): `flow.py charter FILE`. Put standing decisions and active and superseded requirements in the first lines. Record it again when they change.
 
 ## 4. The loop
-Read [flow.md](references/flow.md). Run `next` for each change's allowed verb and `next --direction` at session start, after compaction and at handover.
-- `plan FILE`: store a contract (mode B default; mode A exception: [references/review.md](references/review.md)).
-- `start C --slot S --base REF (--model M | --self)`: reserve slot, write brief (none for `--self`), dispatch.
-- `submit C --sha SHA`: check slot, scope, tests and gate (`checks.fast_cmd` if `checks.gate_at_submit` is `false`).
-- `review C --model M`: write brief; dispatch fresh read-only reviewer (brief and writer concerns).
-- `verdict C --file F [--rule ID=pass|fail:REASON]... [--dismiss Fn:REASON]... [--dry-run]`: record reviewer JSON, rulings and dismissals.
-- `fix C --slot S (--model M | --self)`: one fix round in start's slot and mode.
-- `land C...`: promote READY changes (reuses matching tree receipt; merges and gates a new tree).
+Run `next` for each change's allowed verb and `next --direction` at session start, after compaction and at handover.
+- `plan FILE`: store a [contract](references/contract.md) (Mode B default; Mode A exception).
+- `start C --slot S --base REF (--model M | --self)`: reserve slot, write brief unless `--self`, dispatch ([contract.md](references/contract.md#6-start-and-self-builds)).
+- `submit C --sha SHA`: check slot, scope, tests and gate (`checks.fast_cmd` if `checks.gate_at_submit` is `false`). Submit READY commits; stop on a BLOCKED answer. Plan writer completion before the first `submit`. A failed submit leaves the ledger and lease as they were.
+- `review C --model M`: write brief; dispatch fresh read-only reviewer (brief and writer concerns). See [review.md](references/review.md).
+- `verdict C --file F [--rule ID=pass|fail:REASON]... [--dismiss Fn:REASON]... [--dry-run]`: record reviewer JSON, rulings and dismissals ([review.md](references/review.md#2-answers-findings-and-rulings)).
+- `fix C --slot S (--model M | --self)`: one fix round in start's slot and mode. See [review.md](references/review.md#3-one-review-one-fix-round).
+- `land C... [--target B] [--dry-run] [--allow-governance-change]`: promote READY changes in merge order to an allowed target. Merge as needed. Reuse a matching tree receipt or gate the candidate tree. `--dry-run` gates if needed without promoting.
 - `stop C --reason TEXT`: stop a live or READY change and free its slot.
 - `charter FILE`: record the run's direction.
 - `rule TEXT [--change C]`: record a ruling (`mode=A:`, `repairs`).
-- `next [C] [--all] [--direction]`: print states.
+- `next [C] [--all] [--direction]`: print states. Without C, list PROMOTED and STOPPED only with `--all`.
 - `report`: print times, builds, reviews, rulings and dismissals.
 
-A finding blocks only on a wrong outcome reviewed commits bring in that the base commit does not already give, breaking a contract criterion or invariant on default configuration with trusted parts behaving; a defect the base already has is a note ([references/review.md](references/review.md)).
+If a gate can outlast the shell timeout, run `submit` or `land` in the background and wait for completion. Read [escalation.md](references/escalation.md) when a step does not pass.
 
-[Escalation](references/escalation.md) covers land conflicts, allocation, limits, stops, owner decisions and restarts.
+PLANNED, BUILDING, SUBMITTED, REVIEWING, READY or REWORK. Fix: FIXING, SUBMITTED, REVIEWING, READY or STOPPED. `stop` gives STOPPED; `land` makes READY PROMOTED. READY means the review chain is complete and the gate still decides promotion. Only rows these verbs write (marked `flow`) move a state. After any stop, re-plan under a new id.
+
+Record only the owner's decisions as `USER_DECISION`.
 
 ## 5. Close
 Run `flow.py report` and report its totals, rulings and dismissals, each stopped change with its reason, and Lead or writer decision lines as risks (never as owner time).
