@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for flow.py: contract, state machine, verbs, and acceptance of a flow change by slots.py gate and promote."""
 import argparse
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import datetime
 import hashlib
 import importlib.util
@@ -18,6 +18,8 @@ import time
 import unittest
 from unittest import mock
 
+from _roster_fixture import use_roster
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REF_SCRIPTS = os.path.join(REPO_ROOT, 'skills', 'refinery', 'scripts')
 INIT_SCRIPTS = os.path.join(REPO_ROOT, 'skills', 'refinery-init', 'scripts')
@@ -27,8 +29,8 @@ CHECK_PY = os.path.join(REF_SCRIPTS, 'check.py')
 FLOW_PY = os.path.join(REF_SCRIPTS, 'flow.py')
 RENDER_PY = os.path.join(INIT_SCRIPTS, 'render.py')
 
-WRITER = 'openai/gpt-pro'
-REVIEWER = 'claude-opus'
+WRITER = 'm51'
+REVIEWER = 'm01'
 APP = 'def add(a, b):\n    return a + b\n'
 APP_SUB = APP + '\n\ndef sub(a, b):\n    return a - b\n'
 TESTS = 'import unittest\nimport app\n\n\nclass T(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(app.add(1, 2), 3)\n'
@@ -119,10 +121,11 @@ class TestFlow(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix='refinery-flow-')
         self.addCleanup(lambda: _rmtree_force(self.tmp))
+        self.roster = use_roster(self, self.tmp)
         self.repo = make_repo(self.tmp)
         self.sdir = os.path.join(self.repo, '.refinery', 'state')
         self.ok(run_py(SLOTS_PY, '--repo', self.repo, 'init'))
-        self.ok(run_py(CP_PY, self.sdir, 'event', 'RUN_START', 'harness=t3-code', 'lead_model=gemini-pro', 'goal=flow'))
+        self.ok(run_py(CP_PY, self.sdir, 'event', 'RUN_START', 'harness=t3-code', 'lead_model=m21', 'goal=flow'))
         self.base = git(self.repo, 'rev-parse', 'HEAD')
         self.w1 = os.path.realpath(os.path.join(self.repo, '.refinery', 'worktrees', 'w1'))
         self.n = 0
@@ -423,6 +426,89 @@ class TestFlow(unittest.TestCase):
 
     # A2
 
+    def test_flow_records_roster_families(self):
+        self.roster.write_text(json.dumps({'schema_version': 2, 'families': {'azurel': ['m01']}}), encoding='utf-8')
+        self.ok(run_py(CP_PY, self.sdir, 'event', 'RUN_START', 'harness=t3-code', 'lead_model=m01'))
+        self.assertEqual(self.rows()[-1]['lead_family'], 'azurel')
+        self.plan()
+        self.ok(self.flow('start', 'C1', '--slot', 'w1', '--base', 'main', '--self'))
+        self.assertEqual(self.rows()[-1]['family'], 'azurel')
+        sha = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST})
+        self.ok(self.flow('submit', 'C1', '--sha', sha))
+        self.assertEqual(self.rows()[-1]['event'], 'RECEIPT')
+        self.assertNotIn('family', self.rows()[-1])
+
+        # The edited roster maps both models to brinel. Only the new review dispatch uses it.
+        self.roster.write_text(json.dumps({'schema_version': 2, 'families': {'brinel': ['m01', 'm02']}}), encoding='utf-8')
+        flow = _load('roster_review', 'flow.py')
+        write_brief = flow.write_brief
+
+        def edit_before_append(*args):
+            self.roster.write_text(json.dumps({'schema_version': 2, 'families': {'azurel': ['m02']}}), encoding='utf-8')
+            return write_brief(*args)
+
+        with mock.patch.object(flow, 'write_brief', side_effect=edit_before_append), redirect_stdout(io.StringIO()):
+            self.assertEqual(flow.cmd_review(argparse.Namespace(change='C1', model='m02', task_id=None), self.repo, self.sdir), 0)
+        self.assertEqual(self.rows()[-1]['family'], 'brinel')
+        self.ok(self.verdict('C1', sha, [('R1', 'pass', ''), ('R2', 'pass', ''), ('R3', 'pass', '')]))
+        receipt, review = self.rows()[-2:]
+        self.assertEqual(receipt['event'], 'RECEIPT')
+        self.assertNotIn('family', receipt)
+        self.assertEqual((review['author_family'], review['reviewer_family'], review['family_independent']),
+                         ('azurel', 'brinel', True))
+
+    def test_full_self_start_requires_recorded_lead_family(self):
+        start = ('start', 'C1', '--base', 'main', '--self')
+        model = r'm9"4\z'
+
+        def refused(needle, *extra, slot='w1'):
+            before = self.snap()
+            result = self.flow(*start, '--slot', slot, *extra)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn(needle, result.stderr)
+            self.assertEqual(self.snap(), before)
+            return result.stderr
+
+        refused('C1 is UNPLANNED')
+        self.plan()
+        self.ok(run_py(CP_PY, self.sdir, 'event', 'RUN_START', 'harness=t3-code', f'lead_model={model}'))
+        rows = self.rows()
+        self.assertEqual(rows[-1]['lead_family'], 'unknown')
+        self.roster.write_text(json.dumps({'schema_version': 2, 'families': {'azurel': [model]}}), encoding='utf-8')
+
+        contract = Path(self.sdir, 'contracts', 'C1.json')
+        raw = contract.read_bytes()
+        contract.write_text('{}', encoding='utf-8')
+        self.assertNotIn('families table', refused('differs from the contract recorded by plan'))
+        contract.write_bytes(raw)
+        self.assertNotIn('families table', refused('invalid task id', '--task-id', '?'))
+        self.assertNotIn('families table', refused('not in configured worker slots', slot='no-slot'))
+
+        ledger = Path(self.sdir, 'MERGE_LEDGER.jsonl')
+
+        def replace_run(*runs):
+            remaining = [row for row in rows if row['event'] != 'RUN_START']
+            ledger.write_text(''.join(json.dumps(row) + '\n' for row in [*remaining, *runs]), encoding='utf-8')
+
+        run = rows[-1]
+        replace_run()
+        self.assertNotIn('families table', refused('record RUN_START first'))
+        replace_run(dict(run, lead_model=' '))
+        self.assertNotIn('families table', refused('--model must be non-empty'))
+        legacy_run = dict(run)
+        legacy_run.pop('lead_family')
+        for row in (run, legacy_run, dict(run, lead_family=['azurel'])):
+            with self.subTest(row=row):
+                replace_run(row)
+                err = refused("Lead's recorded family must be known")
+                self.assertIn(str(self.roster), err)
+                self.assertIn('exactly one family label', err)
+                self.assertIn(json.dumps({'families': {'<family-label>': [model]}}), err)
+                self.assertIn('Record a new RUN_START', err)
+        self.ok(run_py(CP_PY, self.sdir, 'event', 'RUN_START', 'harness=t3-code', f'lead_model={model}'))
+        self.ok(self.flow(*start, '--slot', 'w1'))
+        self.assertEqual(self.rows()[-1]['family'], 'azurel')
+
     def test_start_reserves_dispatches_and_briefs(self):
         self.plan()
         stray = os.path.join(self.w1, 'stray.txt')
@@ -650,15 +736,37 @@ class TestFlow(unittest.TestCase):
     def test_review_asks_criteria_and_refuses_same_family(self):
         sha = self.submitted()
         before = self.snap()
-        for model in ('openai/gpt-mini', 'mystery-model'):
-            r = self.flow('review', 'C1', '--model', model)
-            self.assertNotEqual(r.returncode, 0, model)
-            self.assertIn("reviewer's family", r.stderr)
+        r = self.flow('review', 'C1', '--model', 'm52')
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.stderr, "refinery: refused: on a Full host the reviewer's family (fernal) must be known "
+                                   "and differ from every writer's (fernal)\n")
+        model = r'm9"4\z'
+        r = self.flow('review', 'C1', '--model', model, '--task-id', 'C1-w1')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('task id C1-w1 is already used', r.stderr)
+        self.assertNotIn('families table', r.stderr)
+        r = self.flow('review', 'C1', '--model', ' ')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("reviewer's family (unknown)", r.stderr)
+        self.assertNotIn('--model must be non-empty', r.stderr)
+
+        flow = _load('unknown_review', 'flow.py')
+        err = io.StringIO()
+        args = argparse.Namespace(change='C1', model=model, task_id=None)
+        with mock.patch.object(flow, 'writer_families', return_value={'unknown'}), redirect_stderr(err):
+            with self.assertRaises(SystemExit) as refused:
+                flow.cmd_review(args, self.repo, self.sdir)
+        self.assertEqual(refused.exception.code, 2)
+        self.assertIn("reviewer's family (unknown)", err.getvalue())
+        self.assertIn(str(self.roster), err.getvalue())
+        self.assertIn('exactly one family label', err.getvalue())
+        self.assertIn('Create or repair the families table', err.getvalue())
+        self.assertIn(json.dumps({'families': {'<family-label>': [model]}}), err.getvalue())
         self.assertEqual(self.snap(), before)
 
         # The family rule is for Full hosts: under a degraded host the same family may review.
-        self.ok(run_py(CP_PY, self.sdir, 'event', 'RUN_START', 'harness=claude-code', 'lead_model=claude-opus', 'goal=degraded'))
-        r = self.ok(self.flow('review', 'C1', '--model', 'openai/gpt-mini'))
+        self.ok(run_py(CP_PY, self.sdir, 'event', 'RUN_START', 'harness=claude-code', 'lead_model=m01', 'goal=degraded'))
+        r = self.ok(self.flow('review', 'C1', '--model', 'm52'))
         task, brief = r.stdout.splitlines()
         self.assertEqual(task, 'C1-r1')
         d = self.rows()[-1]
@@ -674,13 +782,13 @@ class TestFlow(unittest.TestCase):
 
         self.ok(self.verdict('C1', sha, [('R1', 'pass', ''), ('R2', 'fail', 'test_app.py:9 has no negative case'),
                                          ('R3', 'uncertain', 'cannot see callers')], rules=['R3=fail:show the callers']))
-        self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', 'mistral-large'))
+        self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', 'm41'))
         sha2 = self.commit({'test_app.py': TESTS + SUB_TEST + NEG_TEST})
         self.ok(self.flow('submit', 'C1', '--sha', sha2))
-        self.ok(run_py(CP_PY, self.sdir, 'event', 'RUN_START', 'harness=t3-code', 'lead_model=gemini-pro', 'goal=full again'))
+        self.ok(run_py(CP_PY, self.sdir, 'event', 'RUN_START', 'harness=t3-code', 'lead_model=m21', 'goal=full again'))
         # Every writer of the change counts, not only the latest.
         before = self.snap()
-        for model in ('openai/gpt-mini', 'devstral-small'):
+        for model in ('m52', 'm42'):
             r = self.flow('review', 'C1', '--model', model)
             self.assertNotEqual(r.returncode, 0, model)
             self.assertIn("reviewer's family", r.stderr)

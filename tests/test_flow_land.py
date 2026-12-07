@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_flow as tf  # noqa: E402
@@ -21,7 +22,7 @@ NOTES = {'notes.md': '# Notes\n'}
 
 class TestFlowLand(unittest.TestCase):
     # The fixture and helpers of test_flow.TestFlow (a team repo with slots w1 and w2, and a t3-code RUN_START whose
-    # Lead is gemini-pro), bound as functions so that TestFlow's own tests are not collected here a second time.
+    # Lead is m21), bound as functions so that TestFlow's own tests are not collected here a second time.
     setUp, ok, flow, json_file, contract_obj, plan, commit, verdict, snap, rows, queue, next_fields = (
         vars(tf.TestFlow)[n] for n in ('setUp', 'ok', 'flow', 'json_file', 'contract_obj', 'plan', 'commit', 'verdict', 'snap',
                                        'rows', 'queue', 'next_fields'))
@@ -41,7 +42,7 @@ class TestFlowLand(unittest.TestCase):
         self.ok(self.verdict(change, sha, PASS3))
         return sha
 
-    def run_start(self, lead='gemini-pro'):
+    def run_start(self, lead='m21'):
         self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'RUN_START', 'harness=t3-code', f'lead_model={lead}', 'goal=next session'))
 
     def head(self, branch='main'):
@@ -69,7 +70,7 @@ class TestFlowLand(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.sdir, 'briefs')))
         d = self.rows()[-1]
         self.assertEqual({k: d.get(k) for k in ('event', 'ticket', 'task_id', 'role', 'model', 'slot', 'flow', 'self')},
-                         {'event': 'DISPATCH', 'ticket': 'C1', 'task_id': 'C1-w1', 'role': 'implementation', 'model': 'gemini-pro',
+                         {'event': 'DISPATCH', 'ticket': 'C1', 'task_id': 'C1-w1', 'role': 'implementation', 'model': 'm21',
                           'slot': 'w1', 'flow': 'start', 'self': True})
         self.assertEqual(self.queue()['slots']['w1']['task_id'], 'C1-w1')
 
@@ -87,7 +88,7 @@ class TestFlowLand(unittest.TestCase):
         self.assertEqual(self.queue()['slots']['w2']['status'], 'IDLE')
 
         # A new run may start another change; --self is then refused, as this run already holds a start of another change.
-        self.run_start()
+        self.run_start('m90')
         self.ok(self.flow('start', 'C2', '--slot', 'w2', '--base', 'main', '--model', WRITER))
         refused(('start', 'C3', '--slot', 'w2', '--base', 'main', '--self'), f'it holds a writer round of C2; {fresh}')
 
@@ -98,7 +99,9 @@ class TestFlowLand(unittest.TestCase):
         self.ok(self.verdict('C1', sha, [('R1', 'fail', 'app.py:5 returns a + b'), ('R2', 'pass', ''), ('R3', 'pass', '')]))
         refused(('fix', 'C1', '--slot', 'w1', '--model', WRITER), "refused: fix uses the mode of C1's start; pass --self")
         refused(('fix', 'C1', '--slot', 'w1', '--self'), f'it holds a writer round of C2; {fresh}')
-        self.run_start()
+        with mock.patch.dict(os.environ, {'REFINERY_USER_CONFIG': os.path.join(self.tmp, 'missing-roster.json')}):
+            self.run_start()
+        self.assertEqual(self.rows()[-1]['lead_family'], 'unknown')
         lines = self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--self')).stdout.splitlines()
         self.assertEqual(lines[0], 'C1-w2')
         self.same_path(lines[1], os.path.join(self.sdir, 'contracts', 'C1.json'))
@@ -107,17 +110,24 @@ class TestFlowLand(unittest.TestCase):
         self.assertIn('- R1: sub(a, b) returns a - b. | evidence: app.py:5 returns a + b', lines)
         self.assertFalse(os.path.exists(os.path.join(self.sdir, 'briefs', 'C1-w2.md')))
         d = self.rows()[-1]
-        self.assertEqual((d['flow'], d['model'], d['self'], d['base_sha']), ('fix', 'gemini-pro', True, sha))
+        self.assertEqual((d['flow'], d['model'], d['self'], d['base_sha']), ('fix', 'm21', True, sha))
         self.assertEqual(self.states('C1', 'C2', 'C3'), ['FIXING', 'BUILDING', 'PLANNED'])
 
+    def test_degraded_self_start_accepts_unknown_lead_family(self):
+        self.plan()
+        self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'RUN_START', 'harness=claude-code', 'lead_model=m90'))
+        self.assertEqual(self.rows()[-1]['lead_family'], 'unknown')
+        self.ok(self.flow('start', 'C1', '--slot', 'w1', '--base', 'main', '--self'))
+        self.assertEqual((self.rows()[-1]['flow'], self.rows()[-1]['family']), ('start', 'unknown'))
+
     def test_self_built_change_refuses_lead_family_reviewer(self):
-        self.run_start('claude-opus')
+        self.run_start('m01')
         self.plan()
         self.ok(self.flow('start', 'C1', '--slot', 'w1', '--base', 'main', '--self'))
         sha = self.commit(SUB)
         self.ok(self.flow('submit', 'C1', '--sha', sha))
         before = self.snap()
-        for model in ('claude-sonnet', 'anthropic/claude-haiku', 'mystery-model'):
+        for model in ('m02', 'm03', 'm90'):
             r = self.flow('review', 'C1', '--model', model)
             self.assertNotEqual(r.returncode, 0, model)
             self.assertIn("reviewer's family", r.stderr, model)
@@ -130,14 +140,14 @@ class TestFlowLand(unittest.TestCase):
         self.assertEqual(self.snap(), before)
 
         # A later session led by another family does not change who wrote the change.
-        self.run_start('openai/gpt-pro')
-        r = self.flow('review', 'C1', '--model', 'claude-sonnet')
-        self.assertIn("reviewer's family (claude) must be known and differ from every writer's (claude)", r.stderr)
-        self.ok(self.flow('review', 'C1', '--model', 'gemini-pro'))
+        self.run_start('m51')
+        r = self.flow('review', 'C1', '--model', 'm02')
+        self.assertIn("reviewer's family (azurel) must be known and differ from every writer's (azurel)", r.stderr)
+        self.ok(self.flow('review', 'C1', '--model', 'm21'))
         self.ok(self.verdict('C1', sha, PASS3))
         rv = self.rows()[-1]
         self.assertEqual((rv['event'], rv['verdict'], rv['author_family'], rv['reviewer_family'], rv['family_independent']),
-                         ('REVIEW', 'APPROVED', 'claude', 'google', True))
+                         ('REVIEW', 'APPROVED', 'azurel', 'cirrel', True))
         self.assertEqual(self.states('C1'), ['READY'])
 
     # B2
@@ -623,25 +633,25 @@ class TestFlowLand(unittest.TestCase):
         self.assertEqual((self.states('C1', 'C2'), self.head()), (['STOPPED', 'PROMOTED'], sha2))
 
     def test_round_one_writer_family_cannot_approve_round_two_commit(self):
-        # On a Full host, round 1 (family A = openai) produces commit X -> REWORK,
-        # round 2 (family B = mistral) produces commit Y on top of X.
+        # On a Full host, round 1 (family A = fernal) produces commit X -> REWORK,
+        # round 2 (family B = emberel) produces commit Y on top of X.
         # Family A is refused for Y at all three points (flow.py review, cp.py event REVIEW,
-        # slots.py promote / flow.py land even with forged ledger rows); family C (claude) succeeds.
+        # slots.py promote / flow.py land even with forged ledger rows); family C (azurel) succeeds.
         self.plan('C1')
-        self.ok(self.flow('start', 'C1', '--slot', 'w1', '--base', 'main', '--model', 'openai/gpt-pro'))
+        self.ok(self.flow('start', 'C1', '--slot', 'w1', '--base', 'main', '--model', 'm51'))
         sha_x = self.commit(SUB)
         self.ok(self.flow('submit', 'C1', '--sha', sha_x))
-        self.ok(self.flow('review', 'C1', '--model', 'claude-opus'))
+        self.ok(self.flow('review', 'C1', '--model', 'm01'))
         self.ok(self.verdict('C1', sha_x, [('R1', 'pass', ''), ('R2', 'fail', 'test_app.py:9 missing negative case'),
                                            ('R3', 'pass', '')]))
 
-        self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', 'mistral-large'))
+        self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', 'm41'))
         sha_y = self.commit({'test_app.py': tf.TESTS + tf.SUB_TEST + tf.NEG_TEST})
         self.ok(self.flow('submit', 'C1', '--sha', sha_y))
 
         # 1) flow.py review refuses round-1 family A (and round-2 family B) for Y.
         before_review = self.snap()
-        for model in ('openai/gpt-mini', 'devstral-small'):
+        for model in ('m52', 'm42'):
             r = self.flow('review', 'C1', '--model', model)
             self.assertNotEqual(r.returncode, 0, model)
             self.assertIn("reviewer's family", r.stderr, model)
@@ -654,7 +664,7 @@ class TestFlowLand(unittest.TestCase):
             clean_ledger = f.read()
 
         self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'DISPATCH', 'ticket=C1', 'task_id=C1-r-hand',
-                          'role=review', 'model=openai/gpt-mini', 'slot=w1-readonly', f'review_sha={sha_y}'))
+                          'role=review', 'model=m52', 'slot=w1-readonly', f'review_sha={sha_y}'))
         self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'RECEIPT', 'ticket=C1', 'task_id=C1-r-hand', 'status=APPROVED'))
         snap_before_cp_rev = self.snap()
         for extra in ((), ('family_independent:=true',)):
@@ -683,8 +693,8 @@ class TestFlowLand(unittest.TestCase):
                 'task_id': 'C1-r-hand',
                 'candidate_sha': sha_y,
                 'verdict': 'APPROVED',
-                'author_family': 'mistral',
-                'reviewer_family': 'openai',
+                'author_family': 'emberel',
+                'reviewer_family': 'fernal',
                 'family_independent': claimed_indep,
             }
             with open(ledger_path, 'wb') as f:
@@ -697,13 +707,13 @@ class TestFlowLand(unittest.TestCase):
         # Also check flow.py land with forged flow rows that move C1 to READY on family A's review.
         forged_flow_rows = [
             {'ts': '2026-12-02T12:00:00+09:00', 'event': 'DISPATCH', 'ticket': 'C1', 'task_id': 'C1-r-forged',
-             'role': 'review', 'model': 'openai/gpt-mini', 'slot': 'w1-readonly', 'review_sha': sha_y,
+             'role': 'review', 'model': 'm52', 'family': 'fernal', 'slot': 'w1-readonly', 'review_sha': sha_y,
              'read_only': True, 'flow': 'review', 'asked': ['R2']},
             {'ts': '2026-12-02T12:00:01+09:00', 'event': 'RECEIPT', 'ticket': 'C1', 'task_id': 'C1-r-forged',
              'status': 'APPROVED', 'review_sha': sha_y, 'flow': 'verdict'},
             {'ts': '2026-12-02T12:00:02+09:00', 'event': 'REVIEW', 'ticket': 'C1', 'task_id': 'C1-r-forged',
              'candidate_sha': sha_y, 'verdict': 'APPROVED', 'flow': 'verdict', 'failed': [], 'findings': [],
-             'dismissed': [], 'author_family': 'mistral', 'reviewer_family': 'openai', 'family_independent': True},
+             'dismissed': [], 'author_family': 'emberel', 'reviewer_family': 'fernal', 'family_independent': True},
         ]
         with open(ledger_path, 'wb') as f:
             f.write(clean_ledger + ''.join(json.dumps(r) + '\n' for r in forged_flow_rows).encode('utf-8'))
@@ -711,38 +721,38 @@ class TestFlowLand(unittest.TestCase):
         self.assertNotEqual(r_land.returncode, 0, 'flow.py land must refuse forged round-1 family approval')
         self.assertEqual(self.head(), self.base)
 
-        # Restore clean SUBMITTED ledger: a third family C (claude) still approves and promotes Y.
+        # Restore clean SUBMITTED ledger: a third family C (azurel) still approves and promotes Y.
         with open(ledger_path, 'wb') as f:
             f.write(clean_ledger)
-        self.ok(self.flow('review', 'C1', '--model', 'claude-opus'))
+        self.ok(self.flow('review', 'C1', '--model', 'm01'))
         self.ok(self.verdict('C1', sha_y, [('R2', 'pass', '')]))
         rv = self.rows()[-1]
         self.assertEqual((rv['verdict'], rv['reviewer_family'], rv['family_independent'], rv['author_families']),
-                         ('APPROVED', 'claude', True, ['mistral', 'openai']))
+                         ('APPROVED', 'azurel', True, ['emberel', 'fernal']))
         r_ok = self.ok(self.flow('land', 'C1'))
         self.assertIn(f'[land] C1 PROMOTED target=main candidate={sha_y}', r_ok.stdout)
         self.assertEqual(self.head(), sha_y)
 
     def test_readonly_writer_role_dispatch_does_not_block_reviewer(self):
-        # On a Full host, family A (openai) submits the only writing round (commit X).
-        # A same-ticket role=implementation read_only:=true dispatch for family B (claude),
-        # plus a receipt paired with its task_id (carrying mistral), is not a writing round:
+        # On a Full host, family A (fernal) submits the only writing round (commit X).
+        # A same-ticket role=implementation read_only:=true dispatch for family B (azurel),
+        # plus a receipt paired with its task_id (carrying emberel), is not a writing round:
         # B can still review, approve and promote X.
         self.plan('C1')
-        self.ok(self.flow('start', 'C1', '--slot', 'w1', '--base', 'main', '--model', 'openai/gpt-pro'))
+        self.ok(self.flow('start', 'C1', '--slot', 'w1', '--base', 'main', '--model', 'm51'))
         sha_x = self.commit(SUB)
         self.ok(self.flow('submit', 'C1', '--sha', sha_x))
 
         self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'DISPATCH', 'ticket=C1', 'task_id=C1-ro1',
-                          'role=implementation', 'read_only:=true', 'model=claude-opus', 'slot=w1-readonly'))
+                          'role=implementation', 'read_only:=true', 'model=m01', 'slot=w1-readonly'))
         self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'RECEIPT', 'ticket=C1', 'task_id=C1-ro1',
-                          'status=OK', 'model=mistral-large'))
+                          'status=OK', 'model=m41'))
 
-        self.ok(self.flow('review', 'C1', '--model', 'claude-sonnet'))
+        self.ok(self.flow('review', 'C1', '--model', 'm02'))
         self.ok(self.verdict('C1', sha_x, PASS3))
         rv = self.rows()[-1]
         self.assertEqual((rv['verdict'], rv['author_family'], rv['reviewer_family'], rv['family_independent']),
-                         ('APPROVED', 'openai', 'claude', True))
+                         ('APPROVED', 'fernal', 'azurel', True))
         self.assertNotIn('author_families', rv)
         r_ok = self.ok(self.flow('land', 'C1'))
         self.assertIn(f'[land] C1 PROMOTED target=main candidate={sha_x}', r_ok.stdout)
@@ -1078,17 +1088,17 @@ class TestFlowLand(unittest.TestCase):
         self.assertIn('  ruling F1=pass: callers pass ints only', c1_details)
 
     def test_post_approval_writer_and_readonly_worker_sha_rounds(self):
-        # 1) On a Full host, C1 is built by openai (sha_x), reviewed and approved by claude (READY).
-        #    A post-approval writer DISPATCH in claude's family makes both slots.py promote and flow.py land refuse,
+        # 1) On a Full host, C1 is built by fernal (sha_x), reviewed and approved by azurel (READY).
+        #    A post-approval writer DISPATCH in azurel's family makes both slots.py promote and flow.py land refuse,
         #    naming C1 and leaving main unchanged.
-        sha_x = self.ready('C1', SUB, slot='w1', mode=('--model', 'openai/gpt-pro'))
+        sha_x = self.ready('C1', SUB, slot='w1', mode=('--model', 'm51'))
         ledger_path = os.path.join(self.sdir, 'MERGE_LEDGER.jsonl')
         with open(ledger_path, 'rb') as f:
             ready_ledger = f.read()
 
-        # Post-approval writer DISPATCH in reviewer's family (claude).
+        # Post-approval writer DISPATCH in reviewer's family (azurel).
         self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'DISPATCH', 'ticket=C1', 'task_id=C1-w-after',
-                          'role=implementation', 'model=claude-opus', 'slot=w1'))
+                          'role=implementation', 'model=m01', 'slot=w1'))
         r_prom = tf.run_py(tf.SLOTS_PY, '--repo', self.repo, 'promote', '--candidate', sha_x,
                            '--expected-head', self.base, '--ticket', 'C1')
         self.assertNotEqual(r_prom.returncode, 0)
@@ -1105,7 +1115,7 @@ class TestFlowLand(unittest.TestCase):
         with open(ledger_path, 'wb') as f:
             f.write(ready_ledger)
         self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'DISPATCH', 'ticket=C1', 'task_id=C1-ro-after',
-                          'role=implementation', 'read_only:=true', 'model=claude-opus', 'slot=w1-readonly'))
+                          'role=implementation', 'read_only:=true', 'model=m01', 'slot=w1-readonly'))
         self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'RECEIPT', 'ticket=C1', 'task_id=C1-ro-after', 'status=OK'))
         self.ok(self.flow('land', 'C1', '--dry-run'))
 
@@ -1120,35 +1130,35 @@ class TestFlowLand(unittest.TestCase):
         self.assertIn('C1', r_land2.stderr)
         self.assertEqual(self.head(), self.base)
 
-        # 2) Round 1 hand-recorded as read_only writer-role DISPATCH (claude) + RECEIPT naming worker_sha,
-        #    followed by round 2 built by openai: flow.py review and cp.py event REVIEW both refuse claude,
-        #    while a third family (google) approves and lands C2.
+        # 2) Round 1 hand-recorded as read_only writer-role DISPATCH (azurel) + RECEIPT naming worker_sha,
+        #    followed by round 2 built by fernal: flow.py review and cp.py event REVIEW both refuse azurel,
+        #    while a third family (cirrel) approves and lands C2.
         self.plan('C2', scope=['notes.md'], tests=[])
         self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'DISPATCH', 'ticket=C2', 'task_id=C2-ro-w1',
-                          'role=implementation', 'read_only:=true', 'model=claude-opus', 'slot=w2'))
+                          'role=implementation', 'read_only:=true', 'model=m01', 'slot=w2'))
         self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'RECEIPT', 'ticket=C2', 'task_id=C2-ro-w1',
                           'status=READY', f'worker_sha={"a" * 40}'))
-        self.ok(self.flow('start', 'C2', '--slot', 'w2', '--base', 'main', '--model', 'openai/gpt-pro'))
+        self.ok(self.flow('start', 'C2', '--slot', 'w2', '--base', 'main', '--model', 'm51'))
         sha2 = self.commit(NOTES, wt=self.wt('w2'))
         self.ok(self.flow('submit', 'C2', '--sha', sha2))
 
-        r_rev_flow = self.flow('review', 'C2', '--model', 'claude-sonnet')
+        r_rev_flow = self.flow('review', 'C2', '--model', 'm02')
         self.assertNotEqual(r_rev_flow.returncode, 0)
-        self.assertIn('claude', r_rev_flow.stderr)
+        self.assertIn('azurel', r_rev_flow.stderr)
 
         self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'DISPATCH', 'ticket=C2', 'task_id=C2-r-hand',
-                          'role=review', 'model=claude-sonnet', 'slot=w2-readonly', f'review_sha={sha2}'))
+                          'role=review', 'model=m02', 'slot=w2-readonly', f'review_sha={sha2}'))
         self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'RECEIPT', 'ticket=C2', 'task_id=C2-r-hand', 'status=APPROVED'))
         r_rev_cp = tf.run_py(tf.CP_PY, self.sdir, 'event', 'REVIEW', 'ticket=C2', 'task_id=C2-r-hand',
                              f'candidate_sha={sha2}', 'verdict=APPROVED')
         self.assertNotEqual(r_rev_cp.returncode, 0)
         self.assertIn('C2', r_rev_cp.stderr)
 
-        self.ok(self.flow('review', 'C2', '--model', 'gemini-pro'))
+        self.ok(self.flow('review', 'C2', '--model', 'm21'))
         self.ok(self.verdict('C2', sha2, PASS3))
         rv = self.rows()[-1]
         self.assertEqual((rv['verdict'], rv['reviewer_family'], rv['family_independent'], rv['author_families']),
-                         ('APPROVED', 'google', True, ['claude', 'openai']))
+                         ('APPROVED', 'cirrel', True, ['azurel', 'fernal']))
         r_land_ok = self.ok(self.flow('land', 'C2'))
         self.assertIn(f'[land] C2 PROMOTED target=main candidate={sha2}', r_land_ok.stdout)
         self.assertEqual(self.head(), sha2)

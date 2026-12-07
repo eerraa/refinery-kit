@@ -1,30 +1,34 @@
 {
   "schema_version": 2,
-  "comment": "Copy to ~/.config/refinery/roster.json (or set REFINERY_USER_CONFIG) and keep only the harness blocks you use. Arrays are priority order (put your most abundant quota first). Put in reviewers only models whose reviews have been checked, keep at least two families there, and ensure every worker leaves an eligible cross-family reviewer. Entries are passed verbatim; model family is inferred from each model ID.",
+  "comment": "Copy to ~/.config/refinery/roster.json (or set REFINERY_USER_CONFIG) and keep only the harness blocks you use. Arrays are priority order (put your most abundant quota first). Put in reviewers only models whose reviews have been checked, keep at least two families there, and ensure every worker leaves an eligible cross-family reviewer. Pass entries verbatim. List each T3 Code model or whole Paseo provider string under exactly one family label.",
+  "families": {
+    "azurel": ["m01", "m02", "m03", "p01/m01"],
+    "brinel": ["m04", "p02/m02"]
+  },
   "harnesses": {
     "t3-code": {
       "note": "Run orchestrator_capabilities to replace placeholder providerInstanceId, model, and options values with your enabled targets (use {} to clear inherited options).",
       "roles": {
         "workers": [
-          {"providerInstanceId": "provider-a", "model": "gemini-pro", "options": {"thought_level": "high"}},
-          {"providerInstanceId": "provider-b", "model": "openai/gpt-pro", "options": {"reasoningEffort": "high"}}
+          {"providerInstanceId": "i01", "model": "m01", "options": {"thought_level": "high"}},
+          {"providerInstanceId": "i02", "model": "m04", "options": {"reasoningEffort": "high"}}
         ],
         "reviewers": [
-          {"providerInstanceId": "provider-c", "model": "anthropic/claude-opus", "options": {"effort": "max"}},
-          {"providerInstanceId": "provider-b", "model": "openai/gpt-pro", "options": {"reasoningEffort": "max"}},
-          {"providerInstanceId": "provider-a", "model": "gemini-pro", "options": {"thought_level": "xhigh"}}
+          {"providerInstanceId": "i03", "model": "m03", "options": {"effort": "max"}},
+          {"providerInstanceId": "i02", "model": "m04", "options": {"reasoningEffort": "max"}},
+          {"providerInstanceId": "i01", "model": "m01", "options": {"thought_level": "xhigh"}}
         ],
-        "research": {"providerInstanceId": "provider-a", "model": "gemini-flash", "options": {"thought_level": "medium"}}
+        "research": {"providerInstanceId": "i01", "model": "m02", "options": {"thought_level": "medium"}}
       }
     },
     "paseo": {
       "roles": {
         "workers": [
-          {"provider": "codex/gpt-pro", "settings": {"thinkingOptionId": "high"}}
+          {"provider": "p02/m02", "settings": {"thinkingOptionId": "high"}}
         ],
         "reviewers": [
-          {"provider": "claude/opus", "settings": {"thinkingOptionId": "max"}},
-          {"provider": "codex/gpt-pro", "settings": {"thinkingOptionId": "high"}}
+          {"provider": "p01/m01", "settings": {"thinkingOptionId": "max"}},
+          {"provider": "p02/m02", "settings": {"thinkingOptionId": "high"}}
         ]
       }
     }

@@ -8,7 +8,7 @@ Follow [SKILL.md §2 (`task_cancel`, `t3_thread_read` and other T3 rules)](../..
 - Pin `harness="t3-code"` and `lead_model="<model-id>"` in `RUN_START`.
 
 ## 2. Roster drafting and options
-- When drafting missing role lists, include multi-family wrappers such as `pi` and `antigravity` if they can run child tasks. Group strictly by model-ID family. Pi's `default` is an example of an ineligible unknown family.
+- When drafting missing role lists, include multi-family wrappers such as `pi` and `antigravity` if they can run child tasks. Group by the roster’s `families` table. Every unmapped ID is ineligible.
 - The owner can name any catalog model directly or request targeted `orchestrator_capabilities(search="<term>")` calls if host policy permits. When merging searches, deduplicate by `(providerInstanceId, model.id)` and ignore empty `models` on non-matching providers.
 - Use the capabilities response to confirm `providerInstanceId` and option keys such as `effort`, `reasoningEffort`, `thought_level` and `thinking`. Option entries have shape `{"<key>": "<val>"}`.
 

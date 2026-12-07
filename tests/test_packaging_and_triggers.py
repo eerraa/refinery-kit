@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Packaging, agentskills.io compliance, 0-hop T3 inline, standalone isolation, leak, and trigger evals."""
 import datetime
-import importlib.util
 import json
 import os
 import re
@@ -13,6 +12,8 @@ import tempfile
 import unittest
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
+
+from _roster_fixture import load_roster_module, use_roster
 
 
 def _rmtree_force(path):
@@ -80,6 +81,12 @@ def parse_frontmatter(path):
 
 
 class TestPackagingAndTriggers(unittest.TestCase):
+    def sample_family_lookup(self, roster):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        use_roster(self, tmp.name, roster)
+        return load_roster_module().model_family
+
     def test_agentskills_frontmatter_core_vs_extensions_and_caps(self):
         with open(os.path.join(REPO_ROOT, 'LICENSE'), 'rb') as f:
             root_license = f.read()
@@ -149,14 +156,9 @@ class TestPackagingAndTriggers(unittest.TestCase):
             roster = json.load(f)
         self.assertEqual(roster.get('schema_version'), 2)
         self.assertNotIn('quota_priority', roster)
+        self.assertEqual(len(roster['families']), 2)
 
-        rev_spec = importlib.util.spec_from_file_location(
-            '_refinery_review_check',
-            os.path.join(SKILLS_DIR, 'refinery', 'scripts', '_review.py'),
-        )
-        rev_mod = importlib.util.module_from_spec(rev_spec)
-        rev_spec.loader.exec_module(rev_mod)
-        infer_family = rev_mod.infer_family
+        model_family = self.sample_family_lookup(roster)
 
         shapes = {
             't3-code': ({'providerInstanceId', 'model', 'options'}, 'model', 'options'),
@@ -172,10 +174,10 @@ class TestPackagingAndTriggers(unittest.TestCase):
             for entry in all_entries:
                 self.assertEqual(set(entry.keys()), keys, f'{host}: unexpected entry keys {entry}')
                 self.assertIsInstance(entry[opt_key], dict, f'{host}: {opt_key} must be a dict in {entry}')
-                self.assertNotEqual(infer_family(entry[id_key]), 'unknown', f'{host}: unrecognized model family in {entry}')
-            w_fam = infer_family(workers[0][id_key])
+                self.assertNotEqual(model_family(entry[id_key]), 'unknown', f'{host}: unrecognized model family in {entry}')
+            w_fam = model_family(workers[0][id_key])
             self.assertTrue(
-                any(infer_family(r[id_key]) not in (w_fam, 'unknown') for r in reviewers),
+                any(model_family(r[id_key]) not in (w_fam, 'unknown') for r in reviewers),
                 f'{host}: no cross-family reviewer for primary worker {workers[0]}',
             )
 
@@ -196,6 +198,8 @@ class TestPackagingAndTriggers(unittest.TestCase):
             'Child role guard',
             'Not inside `/refinery`',
             'same-family',
+            'family unverified',
+            '`families` table',
             'orchestrator_capabilities',
             'roles.reviewers',
             'providerInstanceId',
@@ -617,22 +621,16 @@ class TestPackagingAndTriggers(unittest.TestCase):
         roster_path = os.path.join(SKILLS_DIR, 'refinery', 'assets', 'sample-roster.json')
         with open(roster_path, encoding='utf-8') as f:
             roster = json.load(f)
-        rev_spec = importlib.util.spec_from_file_location(
-            '_refinery_review_alloc',
-            os.path.join(SKILLS_DIR, 'refinery', 'scripts', '_review.py'),
-        )
-        rev_mod = importlib.util.module_from_spec(rev_spec)
-        rev_spec.loader.exec_module(rev_mod)
-        infer_family = rev_mod.infer_family
+        model_family = self.sample_family_lookup(roster)
 
         id_keys = {'t3-code': 'model', 'paseo': 'provider'}
         for host, id_key in id_keys.items():
             roles = roster['harnesses'][host]['roles']
-            rev_fams = {infer_family(r[id_key]) for r in roles['reviewers']}
+            rev_fams = {model_family(r[id_key]) for r in roles['reviewers']}
             self.assertNotIn('unknown', rev_fams, f'{host}: unknown reviewer family')
             self.assertGreaterEqual(len(rev_fams), 2, f'{host}: reviewers must hold at least two families')
             for worker in roles['workers']:
-                wfam = infer_family(worker[id_key])
+                wfam = model_family(worker[id_key])
                 self.assertNotEqual(wfam, 'unknown', f'{host}: unknown worker family in {worker}')
                 self.assertTrue(
                     any(rf != wfam for rf in rev_fams),

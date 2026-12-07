@@ -4,7 +4,7 @@
 
 ## 1. Detection (Priority 3)
 - Match when Claude Code's native `Agent` tool is present and neither T3 Code (`orchestrator_capabilities`) nor Paseo (`create_agent`) is present.
-- Pin `harness="claude-code"` and `lead_model="<claude-model-id>"` in `RUN_START`.
+- Pin `harness="claude-code"` and `lead_model="<model-id>"` in `RUN_START`.
 
 ## 2. Worktree & Extra-Directory Discipline
 - Never pass `isolation: "worktree"` to `Agent` — unmanaged `.claude/worktrees/` bypass `slots.py` and `QUEUE.json` leases.

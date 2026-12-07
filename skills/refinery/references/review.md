@@ -18,7 +18,7 @@ Follow the review brief's blocking standard.
 - Both briefs list [test changes](flow.md#test-changes-in-review-briefs). Use a fresh read-only reviewer each time.
 
 ## 4. Independence
-- Full (`t3-code`, `paseo`): `flow.py review` requires a known family differing from every writer family. `cp.py` and `slots.py promote` require `family_independent=true`, counting writers through promotion, including rounds after the approving `REVIEW` and the Lead after `--self`.
+- Full (`t3-code`, `paseo`): `flow.py review` requires a known roster family (`families`) differing from every writer family. `cp.py` and `slots.py promote` require `family_independent=true`, counting recorded writer families through promotion, including rounds after the approving `REVIEW` and the Lead after `--self`.
 - A `read_only` writer-role `DISPATCH` counts in both `writer_families` and writer pairs only with a paired `RECEIPT` naming a full 40-hex `worker_sha` (see `SECURITY.md` at the repository root).
 - Degraded (`claude-code`, `codex-cli`, `antigravity`): `family_independent=false`. Use a fresh read-only subagent, never the Lead or a writer of the change.
 

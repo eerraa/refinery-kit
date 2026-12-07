@@ -4,7 +4,7 @@
 
 ## 1. Detection & Preflight (Priority 4)
 - Match when Codex native `spawn_agent` tool is present and neither T3 Code (`orchestrator_capabilities`) nor Paseo (`create_agent`) is present.
-- Pin `harness="codex-cli"` and `lead_model="<codex-model-id>"` in `RUN_START`.
+- Pin `harness="codex-cli"` and `lead_model="<model-id>"` in `RUN_START`.
 - **Mandatory `.git` Write Probe**: Codex's `workspace-write` sandbox can mount `.git` read-only, causing writer commits to fail.
   1. During preflight, verify `<repo>`'s Git directory is writable with a short shell probe that creates a fresh file in the directory printed by `git rev-parse --git-dir` and removes it — e.g. `cd "<repo>" && d=$(git rev-parse --git-dir) && p=$(mktemp "$d/.refinery-write-probe-XXXXXX") && rm -- "$p"`. If the probe fails, stop the run and instruct the user to adjust Codex sandbox write permissions (and `--add-dir <worktrees_dir>` if using sibling worktrees).
   2. Every writer also executes the Step 1 git-write probe in `.refinery/worker-envelope.md` inside its own sandbox before making edits. If blocked, stop and instruct the user to adjust Codex sandbox write permissions (and `--add-dir <worktrees_dir>` if using sibling worktrees).

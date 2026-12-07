@@ -10,12 +10,12 @@ from _review import (
     VALID_HARNESSES,
     _json_id_eq,
     find_malformed_field,
-    infer_family,
     is_full_sha,
     resolve_review,
     role_kind,
     sha_eq,
 )
+from _roster import model_family
 
 CONTROL_PLANE_ID = 'refinery'
 SCHEMA_VERSION = 1
@@ -239,7 +239,7 @@ def append_event_locked(state_dir, event, fields):
         return append_event_unlocked(state_dir, event, fields, _internal=False)
 
 
-def append_event_unlocked(state_dir, event, fields, _internal=False):
+def append_event_unlocked(state_dir, event, fields, _internal=False, *, dispatch_family=None):
     ev = str(event or '').strip().upper()
     if ev not in EVENTS:
         fail(f"unknown event {event!r}; valid events: {', '.join(sorted(EVENTS))}")
@@ -275,7 +275,7 @@ def append_event_unlocked(state_dir, event, fields, _internal=False):
             fail(f"RUN_START harness must be one of {sorted(VALID_HARNESSES)} (got {harness!r})")
         rec['harness'] = harness
         rec['lead_model'] = lead_model
-        rec['lead_family'] = infer_family(lead_model)
+        rec['lead_family'] = model_family(lead_model)
 
     elif ev == 'DISPATCH':
         eff_role = rec['role']
@@ -361,6 +361,17 @@ def append_event_unlocked(state_dir, event, fields, _internal=False):
             rec.pop('author_families', None)
         rec['reviewer_family'] = info['reviewer_family']
         rec['family_independent'] = info['family_independent']
+
+    if ev in ('DISPATCH', 'RECEIPT'):
+        model = rec.get('model')
+        if isinstance(model, str) and model.strip():
+            # Full-host review already read the roster for its admission check.
+            if ev == 'DISPATCH' and dispatch_family is not None:
+                rec['family'] = dispatch_family
+            else:
+                rec['family'] = model_family(model)
+        else:
+            rec.pop('family', None)
 
     if q_dirty and ev == 'DISPATCH':
         write_json(q_path, q)
