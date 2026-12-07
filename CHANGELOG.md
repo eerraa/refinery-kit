@@ -4,6 +4,8 @@ All notable changes to `refinery-kit` are documented in this file.
 
 ## [Unreleased]
 
+- **Original task files and writer completion**. Contracts can name original task files via `sources`. Writer and review briefs show their paths, and self builds print them. Review briefs also name the checklist when present and explain the test-change lists. Writers return the added criteria and full tests list with the change id for `flow.py plan`.
+
 - **Roster model families**. Schema 2 rosters accept a top-level `families` table. Refinery records families on `RUN_START` and on model-bearing `DISPATCH` and `RECEIPT` rows, then uses those recorded families for review checks and reporting.
   **Upgrade**. Finish or stop changes in flight before upgrading. Earlier versions did not assign families to `DISPATCH` or `RECEIPT` rows. A pending approval or promotion that depends on rows with unrecorded families cannot be independent on a Full host. Existing promotions stay recorded, and the report's Lead-family mark may disappear for older changes. Add `families` to your roster and record a new `RUN_START` before the next run.
 - **Refinery instructions**. Consolidated T3 Code and workflow rules, restored contract, allocation and resume guidance, and clarified when a two-family roster waits during a fix round. Refinery rosters need the schema 2 `workers` and `reviewers` arrays. Removed v1 role keys from refinery and council guidance and the fallback for older T3 schemas that expected an options array. Restored the rules to re-plan under a new id after any stop and to stop when the host has no eligible reviewer, clarified when an unavailable recorded model stops a change, and corrected the review reference to `SECURITY.md` at the repository root.

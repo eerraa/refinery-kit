@@ -32,4 +32,4 @@
   - Inside an active Paseo Lead session, rely on `notifyOnFinish: true` completion wakeups — do **not** spin in tight polling loops.
   - Use `get_agent_status` only on completion wakeup, for external MCP client inspection, or on resume as [escalation.md §4](../escalation.md#4-restart) directs (once per awaited handle).
 - **Cancellation**: Cancel obsolete runs with `cancel_agent`.
-- **Fresh Reviews**: Always launch a new read-only `create_agent` with the read-only guardrail (`Do not edit, create, or delete files...`), the review brief path, `.refinery/review-checklist.md` and the writer's concerns for each review and re-review; `flow.py review` records the dispatch with its `review_sha`.
+- **Fresh Reviews**: Always launch a new read-only `create_agent` with the read-only guardrail (`Do not edit, create, or delete files...`), the review brief path and the writer's concerns for each review and re-review; `flow.py review` records the dispatch with its `review_sha`.
