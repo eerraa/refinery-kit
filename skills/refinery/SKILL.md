@@ -19,7 +19,7 @@ Run `<skill-dir>/scripts/*.py` with `python3` (`py -3` on Windows). `<state>` is
 - Never invoke `refinery-council` during a run or create harness-managed worktrees.
 
 ## 1. Harness detection (fail-closed)
-The first matching row wins; never fall back. Read only the matched row's adapter.
+The first matching row wins; never fall back. Read only the matched adapter.
 
 |Priority|Target (`harness`)|Mode|Signal|Adapter|
 |:-:|:--|:--|:--|:--|
@@ -50,20 +50,20 @@ The first matching row wins; never fall back. Read only the matched row's adapte
 Run `next` for each change's allowed verb and `next --direction` at session start, after compaction and at handover.
 - `plan FILE`: store a [contract](references/contract.md) (Mode B default; Mode A exception).
 - `start C --slot S --base REF (--model M | --self)`: reserve slot, write brief unless `--self`, dispatch ([contract.md](references/contract.md#6-start-and-self-builds)).
-- `submit C --sha SHA`: check slot, scope, tests and gate (`checks.fast_cmd` if `checks.gate_at_submit` is `false`). Submit READY commits; stop on a BLOCKED answer. Plan writer completion before the first `submit`. A failed submit leaves the ledger and lease as they were.
-- `review C --model M`: write brief; dispatch fresh read-only reviewer (brief and writer concerns). See [review.md](references/review.md).
+- `submit C --sha SHA`: check slot, scope, tests and gate (`checks.fast_cmd` if `checks.gate_at_submit` is `false`). Submit READY commits; stop on a BLOCKED answer. Plan any returned criteria or test changes before the first `submit`. A failed submit leaves the ledger and lease unchanged.
+- `review C --model M` ([review.md](references/review.md)): write brief; dispatch fresh read-only reviewer (brief and writer concerns).
 - `verdict C --file F [--rule ID=pass|fail:REASON]... [--dismiss Fn:REASON]... [--dry-run]`: record reviewer JSON, rulings and dismissals ([review.md](references/review.md#2-answers-findings-and-rulings)).
-- `fix C --slot S (--model M | --self)`: one fix round in start's slot and mode. See [review.md](references/review.md#3-one-review-one-fix-round).
-- `land C... [--target B] [--dry-run] [--allow-governance-change]`: promote READY changes in merge order to an allowed target. Merge as needed. Reuse a matching tree receipt or gate the candidate tree. `--dry-run` gates if needed without promoting.
+- `fix C --slot S (--model M | --self)`: one fix round in start's slot and mode ([review.md](references/review.md#3-one-review-one-fix-round)).
+- `land C... [--target B] [--dry-run] [--allow-governance-change]`: promote READY changes in merge order to an allowed target. Merge as needed. Reuse matching tree receipts or gate the candidate tree. `--dry-run` gates if needed without promoting.
 - `stop C --reason TEXT`: stop a live or READY change and free its slot.
 - `charter FILE`: record the run's direction.
 - `rule TEXT [--change C]`: record a ruling (`mode=A:`, `repairs`).
-- `next [C] [--all] [--direction]`: print states. Without C, list PROMOTED and STOPPED only with `--all`.
+- `next [C] [--all] [--direction]`: print states. Without C, PROMOTED and STOPPED require `--all`.
 - `report`: print times, builds, reviews, rulings and dismissals.
 
 If a gate can outlast the shell timeout, run `submit` or `land` in the background and wait for completion. Read [escalation.md](references/escalation.md) when a step does not pass.
 
-PLANNED, BUILDING, SUBMITTED, REVIEWING, READY or REWORK. Fix: FIXING, SUBMITTED, REVIEWING, READY or STOPPED. `stop` gives STOPPED; `land` makes READY PROMOTED. READY means the review chain is complete and the gate still decides promotion. Only rows these verbs write (marked `flow`) move a state. After any stop, re-plan under a new id.
+PLANNED, BUILDING, SUBMITTED, REVIEWING, then READY or REWORK. A fix continues through FIXING, SUBMITTED and REVIEWING to READY or STOPPED. `stop` gives STOPPED; `land` makes READY PROMOTED. READY means the review chain is complete and the gate still decides promotion. Only rows these verbs write (marked `flow`) move a state. After any stop, re-plan under a new id.
 
 Record only the owner's decisions as `USER_DECISION`.
 

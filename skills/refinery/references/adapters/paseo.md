@@ -3,7 +3,8 @@
 ## 1. Detection and prerequisites
 - Match when Paseo MCP tools (`create_agent` with `get_agent_status` / `cancel_agent` / `list_workspaces`) are available and T3 `orchestrator_capabilities` is absent.
 - Enable `daemon.mcp.injectIntoAgents` in the daemon config for the Lead's MCP tools.
-- Include `create_agent` in `paseoTools.disabledTools` on writer/reviewer profiles to enforce the Child Role Guard.
+- Configure `paseoTools.disabledTools` (including `create_agent`) on writer/reviewer profiles so delegated children obey the Child Role Guard.
+- Pin `harness="paseo"` and `lead_model="<provider/model>"` in `RUN_START`.
 
 ## 2. Roster
 - Read `$REFINERY_USER_CONFIG` or, if unset or empty, `~/.config/refinery/roster.json` (see the [sample roster](../../assets/sample-roster.json), `schema_version: 2`) for `harnesses.paseo.roles` (`workers`/`reviewers`). To draft a missing roster or role list, follow [SKILL.md §2 rule 4](../../SKILL.md#2-t3-code-rules).

@@ -44,11 +44,11 @@ READING_PATHS = (
      'Every refinery run on Antigravity'),
     ('T3 Code adapter', ('refinery/references/adapters/t3-code.md',), 130,
      'Roster or role arrays missing, or MCP tools absent'),
-    ('Contract', ('refinery/references/contract.md',), 1030, 'Planning or starting a change'),
-    ('Review', ('refinery/references/review.md',), 890, 'Dispatching review, recording a verdict or starting a fix'),
-    ('Escalation', ('refinery/references/escalation.md',), 1150, 'Handling an incident'),
+    ('Contract', ('refinery/references/contract.md',), 1050, 'Planning or starting a change'),
+    ('Review', ('refinery/references/review.md',), 930, 'Dispatching review, recording a verdict or starting a fix'),
+    ('Escalation', ('refinery/references/escalation.md',), 1200, 'Handling an incident'),
     ('Setup', ('refinery-init/SKILL.md',), 850, 'Invoking refinery-init'),
-    ('Setup interview', ('refinery-init/references/interview-guide.md',), 940,
+    ('Setup interview', ('refinery-init/references/interview-guide.md',), 950,
      'Clarifying interview answers and configuring gate evidence'),
     ('Scanner collisions', ('refinery-init/references/scanner-collisions.md',), 410,
      'Discovery flags scanner collisions or primary node_modules'),
@@ -619,6 +619,7 @@ class TestPackagingAndTriggers(unittest.TestCase):
         }
         phrases = {
             'stop': (
+                'a non-approving second review stops the change',
                 'on any host, run `flow.py stop c --reason text`',
                 'or no eligible reviewer',
                 'known-family roster reviewer',

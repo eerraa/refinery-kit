@@ -41,10 +41,12 @@ Record rulings with `flow.py rule TEXT [--change CHANGE]` (non-empty, one line, 
 
 ## 6. Start and self builds
 
+Before preparing or reusing a slot or dispatching, read the [slot checks and handle-recording command](escalation.md#4-restart).
+
 `start` accepts `--task-id T` (default `<change>-w1`). Submit runs the `slots.py receipt` checks, checks changed paths against contract scope since the start base, and requires each `tests` text in a file of the submitted commit.
 
-With `--self`, the Lead writes and the latest `RUN_START` model counts as a writer. There is no writer brief. Read the printed contract and absolute source paths in full. Read the worker envelope if present and the applicable `AGENTS.md`, `CLAUDE.md` and `GEMINI.md` rule files in the slot for the scope. A nearer file applies to its directory.
+With `--self`, the Lead writes and the latest `RUN_START` model counts as a writer. There is no writer brief. Read the printed contract and absolute source paths in full. Read the primary checkout's `.refinery/worker-envelope.md` if present and the applicable `AGENTS.md`, `CLAUDE.md` and `GEMINI.md` rule files in the slot for the scope. A nearer file applies to its directory.
 
-Before building, read the whole contract against the base commit. Report ambiguous, already broken or conflicting decisions, requirements, invariants and criteria. Stop before building if the issue blocks work. Compare the change against the start base on the same inputs for invariants preserving base behaviour. For the first round, check coverage and plan any writer completion before submitting. Commit on the named branch on top of the base, change only paths matching scope, include each `tests` text in a committed file and leave the slot clean. Report every failing check, unmet criterion and mismatch, including those judged acceptable.
+Before building, read the whole contract against the base commit. Report ambiguous, already broken or conflicting decisions, requirements, invariants and criteria. Stop before building if the issue blocks work. For an invariant that keeps base behaviour, run the start's base commit and the change on the same inputs and compare. For the first round, check coverage and plan any writer completion before submitting. Commit on the named branch on top of the base, change only paths matching scope, include each `tests` text in a committed file and leave the slot clean. Report every failing check, unmet criterion and mismatch, including those judged acceptable.
 
 A self start or fix binds the run to that change. Other changes' writer rounds are refused, as is a self round after another change's writer round in the same run. Record a new `RUN_START` in a fresh session to build another change.

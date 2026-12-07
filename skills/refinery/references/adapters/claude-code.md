@@ -13,5 +13,4 @@
 - **Independent Reviewer**:
   - Call `Agent` with **`subagent_type: "Plan"`** (read-only, non-forked fresh context, retains parent model reasoning capability — do not use search-oriented `Explore`).
   - Provide only the review brief path that `flow.py review` printed and the writer's concerns (zero author reasoning history).
-  - `flow.py review` records `review_sha`; the review chain records `family_independent=false` and accepts one verdict per review task.
 - **Re-reviews**: Launch a brand-new `Agent(subagent_type="Plan")` with the second review brief.

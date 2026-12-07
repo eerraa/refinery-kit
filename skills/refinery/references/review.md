@@ -20,13 +20,15 @@ A verdict records APPROVED and gives READY when every asked id passes after ruli
 
 ## 3. One review, one fix round
 
-`review` and `fix` accept `--task-id T`. The default for `fix` is `<change>-w2`. Review 1 asks all review criteria. REWORK allows one fix in start's slot and mode, on its branch at the submitted commit. The fix lines identify failed criteria with evidence and rulings, and blocking findings. For `fix --self`, read the printed contract, slot path, fix lines and any absolute source paths. The Lead receives no brief.
+Before preparing or reusing a slot or dispatching, read the [slot checks and handle-recording command](escalation.md#4-restart).
+
+`review` and `fix` accept `--task-id T`. The default for `fix` is `<change>-w2`. Review 1 asks all review criteria. REWORK allows one fix in start's slot and mode, on its branch at the submitted commit. The fix lines identify failed criteria with evidence and rulings, and blocking findings. For `fix --self`, read the printed contract, slot path, fix lines and any absolute source paths. The Lead receives no brief. Before editing, follow the [self-build checks](contract.md#6-start-and-self-builds).
 
 Review 2 reads the diff from the first reviewed commit and revisits failed criteria and blocking findings by id. Answer for the whole carried criterion in the contract in force, citing removal as evidence for pass if its id is absent. Pass a carried F id only when its defect is closed, wherever it was fixed. Lead rulings never defer open carried defects.
 
 Second-review findings may block anywhere in the change. Preview `verdict` marks with `--dry-run`. A new finding is marked `outside fix diff: Fn <path>` when its location points to a path absent from the diff between reviewed commits. `fix diff unavailable` means the diff could not be obtained. Check where the defect actually lies.
 
-Both preview and recording refuse a dismissal of a marked finding, or any dismissal when the fix diff is unavailable, before writing anything unless the ledger links it to a follow-up. The refusal names each finding with its mark. Run `flow.py plan FILE`, then `flow.py rule "repairs <change>: Fn <what it repairs>" --change <follow-up id>` before giving `--dismiss Fn:REASON`. The ruling must start with `repairs <change>: Fn`, followed by the end of the ruling or a character other than a digit. The follow-up must be a different change in PLANNED, BUILDING, SUBMITTED, REVIEWING, REWORK, FIXING, READY or PROMOTED. Without the link the finding blocks.
+Both preview and recording refuse a dismissal of a marked finding, or any dismissal when the fix diff is unavailable, before writing anything unless the ledger links it to a follow-up. The refusal names each finding with its mark. See the [ruling text and state constraints](contract.md#5-changes-and-records). Run `flow.py plan FILE`, then `flow.py rule "repairs <change>: Fn <what it repairs>" --change <follow-up id>` before giving `--dismiss Fn:REASON`. The ruling must start with `repairs <change>: Fn`, followed by the end of the ruling or a character other than a digit. The follow-up must be a different change in PLANNED, BUILDING, SUBMITTED, REVIEWING, REWORK, FIXING, READY or PROMOTED. Without the link the finding blocks.
 
 ## 4. Independence
 
@@ -46,4 +48,4 @@ Both review briefs show test counts for the reviewed tree and original base tree
 
 - **Removed test files** are deleted paths in a `test/` or `tests/` directory, with a basename starting with `test`, or with a stem ending in `_test`, `.test` or `.spec` before the extension.
 - **Changed test and build definitions** are added, modified or deleted paths matching `gate_definition_globs`, using the same pattern rules as contract scope.
-- **New skip or disable markers** are added lines in test files or changed definitions matching `checks.skip_regex`. With the key absent, null or blank, the defaults apply. If an invalid pattern reaches the brief, it reports the fallback to the defaults.
+- **New skip or disable markers** are added lines in test files or changed definitions matching `checks.skip_regex`. With the key absent, null or blank, the defaults match `skip`, `xfail`, `expectedfailure`, `#if 0`, the `DISABLED_` prefix and the CTest properties `DISABLED` and `WILL_FAIL`, case-insensitively. If an invalid pattern reaches the brief, it reports the fallback to the defaults.
