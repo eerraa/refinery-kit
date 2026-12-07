@@ -374,15 +374,39 @@ class TestPackagingAndTriggers(unittest.TestCase):
     def test_changelog_headings_are_dated(self):
         with open(os.path.join(REPO_ROOT, 'CHANGELOG.md'), encoding='utf-8') as f:
             headings = [line for line in f.read().splitlines() if line.startswith('## [')]
-        self.assertGreaterEqual(len(headings), 2, 'CHANGELOG.md needs an unreleased section and a release heading')
-        self.assertEqual(headings[:2], ['## [Unreleased]', '## [3.0.0] - 2026-12-06'])
-        for heading in headings[1:]:
+        if headings[:1] == ['## [Unreleased]']:
+            headings = headings[1:]
+        self.assertGreaterEqual(len(headings), 2, 'CHANGELOG.md needs at least two release headings')
+        self.assertEqual(headings[:2], ['## [4.0.0] - 2026-12-07', '## [3.0.0] - 2026-12-06'])
+        for heading in headings:
             m = re.fullmatch(r'## \[\d+\.\d+\.\d+\] - (\d{4}-\d{2}-\d{2})', heading)
             self.assertIsNotNone(m, f'release heading without a date in the form "## [x.y.z] - YYYY-MM-DD": {heading!r}')
             try:
                 datetime.date.fromisoformat(m.group(1))
             except ValueError:
                 self.fail(f'release heading with an impossible date: {heading!r}')
+
+    def test_changelog_has_4_0_0_upgrade_notes(self):
+        heading = '## [4.0.0] - 2026-12-07'
+        title = '### Upgrading from 3.0.x'
+        lines = Path(REPO_ROOT, 'CHANGELOG.md').read_text(encoding='utf-8').splitlines()
+        self.assertIn(heading, lines, f'CHANGELOG.md has no heading "{heading}"')
+        start = lines.index(heading) + 1
+        end = next(
+            (i for i in range(start, len(lines)) if lines[i].startswith(('- ', '## '))),
+            len(lines),
+        )
+        self.assertTrue(end < len(lines) and lines[end].startswith('- '), '4.0.0 needs a changelog entry')
+        notes = lines[start:end]
+        first = next((line for line in notes if line.strip()), '')
+        self.assertEqual(first, title, f'the 4.0.0 section must start with {title}')
+        words = len(' '.join(notes).split())
+        self.assertLessEqual(words, 220, f'{title} has {words} words (at most 220)')
+
+        link = 'CHANGELOG.md#upgrading-from-30x'
+        readme = Path(REPO_ROOT, 'README.md').read_text(encoding='utf-8')
+        pointers = [line for line in readme.splitlines() if f'({link})' in line]
+        self.assertEqual(len(pointers), 1, f'README.md needs exactly one line that links {link}')
 
     def test_changelog_has_upgrade_notes(self):
         title = 'Upgrading from 2.0.x'
