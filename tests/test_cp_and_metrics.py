@@ -704,11 +704,12 @@ class TestRosterFamily(unittest.TestCase):
         cwd = os.getcwd()
         os.chdir(root)
         self.addCleanup(os.chdir, cwd)
+        working_dir = Path(os.getcwd())
         for setting, target in (
             ('', default),
-            ('roster.json', self.path),
+            ('roster.json', working_dir / 'roster.json'),
             ('~/roster.json', self.path),
-            ('missing.json', root / 'missing.json'),
+            ('missing.json', working_dir / 'missing.json'),
         ):
             with self.subTest(setting=setting), unittest.mock.patch.dict(os.environ, {
                 'REFINERY_USER_CONFIG': setting, 'HOME': str(root), 'USERPROFILE': str(root),
