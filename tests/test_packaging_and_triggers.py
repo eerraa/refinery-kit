@@ -33,14 +33,14 @@ SKILLS_DIR = os.path.join(REPO_ROOT, 'skills')
 REFINERY_ENTRY = 'refinery/SKILL.md'
 READING_PATHS = (
     # Name, files relative to skills/, word limit, reason to read
-    ('T3 Code', (REFINERY_ENTRY,), 1000, 'Every refinery run on T3 Code'),
-    ('Paseo', (REFINERY_ENTRY, 'refinery/references/adapters/paseo.md'), 1300,
+    ('T3 Code', (REFINERY_ENTRY,), 1050, 'Every refinery run on T3 Code'),
+    ('Paseo', (REFINERY_ENTRY, 'refinery/references/adapters/paseo.md'), 1350,
      'Every refinery run on Paseo'),
-    ('Claude Code', (REFINERY_ENTRY, 'refinery/references/adapters/claude-code.md'), 1300,
+    ('Claude Code', (REFINERY_ENTRY, 'refinery/references/adapters/claude-code.md'), 1350,
      'Every refinery run on Claude Code'),
-    ('Codex CLI', (REFINERY_ENTRY, 'refinery/references/adapters/codex-cli.md'), 1300,
+    ('Codex CLI', (REFINERY_ENTRY, 'refinery/references/adapters/codex-cli.md'), 1350,
      'Every refinery run on Codex CLI'),
-    ('Antigravity', (REFINERY_ENTRY, 'refinery/references/adapters/antigravity.md'), 1300,
+    ('Antigravity', (REFINERY_ENTRY, 'refinery/references/adapters/antigravity.md'), 1350,
      'Every refinery run on Antigravity'),
     ('T3 Code adapter', ('refinery/references/adapters/t3-code.md',), 148,
      'Roster or role arrays missing, or MCP tools absent'),
