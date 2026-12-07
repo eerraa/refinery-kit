@@ -397,6 +397,12 @@ class TestFlow(unittest.TestCase):
         self.assertEqual(self.snap(), before)
         self.assertEqual(stored.read_bytes(), path.read_bytes())
 
+        dotdot = os.path.join('.refinery', '..', 'app.py')
+        args = argparse.Namespace(file=self.json_file(dict(good, sources=[dotdot])))
+        with mock.patch.object(os.path, 'isfile', wraps=os.path.isfile) as is_file, redirect_stdout(io.StringIO()):
+            flow.cmd_plan(args, self.repo, self.sdir)
+        is_file.assert_any_call(os.path.join(self.repo, dotdot))
+
     def test_requirements_are_validated_on_plan_and_load(self):
         import contextlib
         import io
@@ -2723,8 +2729,8 @@ class TestFlow(unittest.TestCase):
         self.ok(self.flow('land', 'C1'))
         refuse(empty, 'C1 is PROMOTED; allowed: next')
 
-    def test_writer_completion_keeps_latest_planned_requirements_and_sources(self):
-        legacy = self.contract_obj(sources=['app.py', 'test_app.py'])
+    def test_writer_completion_keeps_latest_planned_requirements(self):
+        legacy = self.contract_obj()
         criteria = [dict(legacy['criteria'][0], text='Check Q1 with def test_sub.'),
                     dict(legacy['criteria'][1], text='Review Q2.'), *legacy['criteria'][2:]]
         legacy['criteria'] = criteria
@@ -2755,10 +2761,26 @@ class TestFlow(unittest.TestCase):
         refuse(legacy)
         refuse(dict(enriched, requirements=requirements[::-1]))
         refuse(dict(enriched, requirements=[dict(requirements[0], text='Change subtraction.'), requirements[1]]))
-        refuse({k: v for k, v in enriched.items() if k != 'sources'})
-        refuse(dict(enriched, sources=enriched['sources'][::-1]))
-        refuse(dict(enriched, sources=['app.py']))
-        self.assertEqual(json.loads(self.read(Path(self.sdir, 'contracts', 'C1.json')))['sources'], legacy['sources'])
+
+    def test_writer_completion_keeps_latest_planned_sources(self):
+        sources = ['app.py', 'test_app.py']
+        contract = self.contract_obj(sources=sources)
+        self.ok(self.flow('plan', self.json_file(contract)))
+        self.start()
+        completion = dict(contract, tests=['def test_sub', 'def test_sub_negative'])
+        self.ok(self.flow('plan', self.json_file(completion)))
+
+        before = self.snap()
+        for obj in (
+            {k: v for k, v in completion.items() if k != 'sources'},
+            dict(completion, sources=sources[::-1]),
+            dict(completion, sources=['app.py']),
+        ):
+            result = self.flow('plan', self.json_file(obj))
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn('contract change after start needs the owner', result.stderr)
+            self.assertEqual(self.snap(), before)
+        self.assertEqual(json.loads(self.read(Path(self.sdir, 'contracts', 'C1.json')))['sources'], sources)
 
     def test_briefs_offer_writer_criteria_and_base_defects_as_notes(self):
         invariants = ['app.py imports nothing.']

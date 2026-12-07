@@ -27,6 +27,6 @@ Merge commits matching `git merge-tree --write-tree` need no review. See [land c
 
 ## 6. Contracts and records
 - **Mode B (default)**. Lead writes the [contract](flow.md#contract), noting where the base already breaks an invariant. Add a `review` criterion that criteria and tests cover the goal and invariants.
-- **Writer completion** in `BUILDING` keeps the latest plan's `change`, `goal`, `scope`, `invariants`, `requirements`, `sources` and each `start` criterion (same `id`, `by`, `text`). Writers return JSON `{change, criteria, tests}` (added criteria, full tests). Lead runs `flow.py plan` before first `submit` without owner decision.
+- **Writer completion** in `BUILDING` keeps the latest plan's `change`, `goal`, `scope`, `invariants`, `requirements`, `sources` and each `start` criterion (`id`/`by`/`text`). To add criteria or change `tests`, return JSON `{change,criteria,tests}` (added criteria, full tests). Lead runs `flow.py plan` before first `submit` without owner decision.
 - **Mode A (exception)**. Lead writes every criterion only when parallel changes must fit one interface, format or state. State each item's command boundary (e.g., commands the new state refuses).
 - **Records**. `flow.py rule "mode=A: <reason>" --change <C>` and `flow.py rule "repairs <change>: <item clause>" --change <C>`. At close report Lead/writer decision lines (choices without the owner) as risks, never as owner time.

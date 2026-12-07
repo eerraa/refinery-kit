@@ -200,7 +200,7 @@ def check_contract(c, label, primary=None):
             bad('sources must be a non-empty list')
         for source in sources:
             check_one_line(source, 'each source', bad)
-            if primary is not None and not os.path.isfile(source_path(primary, source)):
+            if primary is not None and not os.path.isfile(os.path.join(primary, source)):
                 bad(f'source {source!r} is not an existing file')
     return c
 

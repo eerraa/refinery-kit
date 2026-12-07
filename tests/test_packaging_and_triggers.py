@@ -475,9 +475,9 @@ class TestPackagingAndTriggers(unittest.TestCase):
             'mode=a: <reason>',
             'repairs <change>: <item clause>',
             "latest plan's `change`, `goal`, `scope`, `invariants`, `requirements`, `sources`",
-            'each `start` criterion',
-            'same `id`, `by`, `text`',
-            'writers return json `{change, criteria, tests}` (added criteria, full tests)',
+            'each `start` criterion (`id`/`by`/`text`)',
+            'to add criteria or change `tests`,',
+            'return json `{change,criteria,tests}` (added criteria, full tests)',
             'in `building`',
         ):
             self.assertIn(phrase, combined, f'Missing structure/records rule in SKILL.md + review.md: {phrase!r}')
