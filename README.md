@@ -2,6 +2,14 @@
 
 A shareable, harness-agnostic [`agentskills.io`](https://agentskills.io) multi-skill platform for bootstrapping (`refinery-init`) and operating (`refinery`) repository-local multi-agent workflows that carry each change from a fixed contract through independent review and an isolated gate to the target branch — plus a lightweight, zero-ceremony `refinery-council` skill for ad-hoc committee debates and post-edit advisor verification where the Lead edits directly.
 
+## When to Use
+
+- A `/refinery` change takes at least one writer session, one reviewer session in a fresh context, and one full run of the configured gate command. The Lead session coordinates the work. A fix round adds a second review.
+- Use it when a change must be right on a branch others depend on and warrants independent review and a full gate before reaching the target branch. The repository's gate command should run tests that prove the change.
+- Skip it for edits you can verify directly, goals still in flux, or repositories whose gate command runs no tests. `start` fixes the contract's goal, scope, and invariants. Changing them requires the owner's approval. The gate requires a positive test count.
+- Use `refinery-council` when the Lead edits directly with a committee debate or an advisor's check after the edit.
+- This repository has no measured comparison of `/refinery` with a single session on the same task. Weigh the added sessions per task.
+
 ## Prerequisites
 
 - **Python** ≥ 3.10 (standard library only; zero pip dependencies)

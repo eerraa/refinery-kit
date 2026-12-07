@@ -371,6 +371,19 @@ class TestPackagingAndTriggers(unittest.TestCase):
             for name in removed:
                 self.assertFalse(name in text, f'{os.path.relpath(path, REPO_ROOT)} names the removed {name!r}')
 
+    def test_readme_when_to_use_section(self):
+        lines = Path(REPO_ROOT, 'README.md').read_text(encoding='utf-8').splitlines()
+        heading = '## When to Use'
+        self.assertEqual(lines.count(heading), 1)
+        start = lines.index(heading)
+        intro = '\n'.join(lines[:start]).strip()
+        self.assertEqual(len(intro.split('\n\n')), 2, 'expected the title and one opening paragraph')
+        end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith('## ')), len(lines))
+        self.assertEqual(lines[end:end + 1], ['## Prerequisites'])
+        section = '\n'.join(lines[start:end])
+        self.assertLessEqual(len(section.split()), 170)
+        self.assertNotRegex(section, '[\u2018\u2019\u201c\u201d]')
+
     def test_changelog_headings_are_dated(self):
         with open(os.path.join(REPO_ROOT, 'CHANGELOG.md'), encoding='utf-8') as f:
             headings = [line for line in f.read().splitlines() if line.startswith('## [')]

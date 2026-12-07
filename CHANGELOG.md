@@ -2,6 +2,10 @@
 
 All notable changes to `refinery-kit` are documented in this file.
 
+## [Unreleased]
+
+- Added a README section on when to use `/refinery` and what a run costs.
+
 ## [4.0.0] - 2026-12-07
 
 ### Upgrading from 3.0.x
