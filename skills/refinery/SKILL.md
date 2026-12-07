@@ -51,7 +51,7 @@ Read [flow.md](references/flow.md). Run `next` for each change's allowed verb an
 - `plan FILE`: store a contract (mode B default; mode A exception: [references/review.md](references/review.md)).
 - `start C --slot S --base REF (--model M | --self)`: reserve slot, write brief (none for `--self`), dispatch.
 - `submit C --sha SHA`: check slot, scope, tests and gate (`checks.fast_cmd` if `checks.gate_at_submit` is `false`).
-- `review C --model M`: write brief; dispatch fresh read-only reviewer (brief, checklist, writer concerns).
+- `review C --model M`: write brief; dispatch fresh read-only reviewer (brief and writer concerns).
 - `verdict C --file F [--rule ID=pass|fail:REASON]... [--dismiss Fn:REASON]... [--dry-run]`: record reviewer JSON, rulings and dismissals.
 - `fix C --slot S (--model M | --self)`: one fix round in start's slot and mode.
 - `land C...`: promote READY changes (reuses matching tree receipt; merges and gates a new tree).

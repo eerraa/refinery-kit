@@ -113,6 +113,19 @@ def write_brief(sdir, task, lines):
     return path
 
 
+def check_one_line(statement, label, bad):
+    if not text(statement) or statement.splitlines() != [statement]:
+        bad(f'{label} must have non-empty one-line text')
+    try:
+        statement.encode('utf-8')
+    except UnicodeEncodeError:
+        bad(f'{label} text must encode as UTF-8')
+
+
+def source_path(primary, source):
+    return os.path.abspath(os.path.join(primary, source))
+
+
 def check_requirements(requirements, criteria, tests, bad):
     if not isinstance(requirements, list) or not requirements:
         bad('requirements must be a non-empty list')
@@ -133,12 +146,7 @@ def check_requirements(requirements, criteria, tests, bad):
         if rid in criterion_ids:
             bad(f'requirement id {rid} is also a criterion id')
         ids.add(rid)
-        if not text(statement) or statement.splitlines() != [statement]:
-            bad(f'requirement {rid} must have non-empty one-line text')
-        try:
-            statement.encode('utf-8')
-        except UnicodeEncodeError:
-            bad(f'requirement {rid} text must encode as UTF-8')
+        check_one_line(statement, f'requirement {rid}', bad)
         citation = rf'(?<![A-Za-z0-9_.-]){re.escape(rid)}(?![A-Za-z0-9_-]|\.[A-Za-z0-9])'
         if not re.search(citation, criterion_texts):
             uncited.append(rid)
@@ -152,12 +160,13 @@ def check_requirements(requirements, criteria, tests, bad):
         bad('. '.join(problems))
 
 
-def check_contract(c, label):
+def check_contract(c, label, primary=None):
+    """Validate the contract. Only plan supplies primary to check whether source files exist."""
     def bad(msg):
         fail(f'invalid contract {label}: {msg}')
     keys = {'change', 'criteria', 'goal', 'scope', 'tests'}
-    if not isinstance(c, dict) or not keys <= set(c) <= keys | {'invariants', 'requirements'}:
-        bad('keys must be exactly change, goal, scope, criteria, tests and optionally invariants and requirements')
+    if not isinstance(c, dict) or not keys <= set(c) <= keys | {'invariants', 'requirements', 'sources'}:
+        bad('keys must be exactly change, goal, scope, criteria, tests and optionally invariants, requirements and sources')
     if not isinstance(c['change'], str) or not ID_RE.match(c['change']):
         bad('change must be an id of at most 64 letters, digits, ".", "_" or "-"')
     if not text(c['goal']):
@@ -185,6 +194,14 @@ def check_contract(c, label):
         bad('at least one criterion must be by review')
     if 'requirements' in c:
         check_requirements(c['requirements'], crit, c['tests'], bad)
+    if 'sources' in c:
+        sources = c['sources']
+        if not isinstance(sources, list) or not sources:
+            bad('sources must be a non-empty list')
+        for source in sources:
+            check_one_line(source, 'each source', bad)
+            if primary is not None and not os.path.isfile(source_path(primary, source)):
+                bad(f'source {source!r} is not an existing file')
     return c
 
 
@@ -193,7 +210,7 @@ def contract_path(sdir, change):
 
 
 def revision_path(sdir, digest):
-    """Name a revision by the SHA-256 of the exact plan input bytes."""
+    """Name a revision by the SHA-256 of the exact planned contract bytes."""
     if isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest):
         return os.path.join(sdir, 'contract_revisions', f'{digest}.json')
     return None
@@ -318,15 +335,44 @@ def slot_path(primary, cfg, slot):
     return os.path.realpath(os.path.join(resolve_worktrees_dir(primary, cfg), slot))
 
 
+def check_plan_case(rows, change, path):
+    cdir = os.path.dirname(path)
+    files = os.listdir(cdir) if os.path.isdir(cdir) else []
+    if (any(n.lower() == f'{change}.json'.lower() and n != f'{change}.json' for n in files)
+            or any(n.lower() == change.lower() and n != change for n in recorded_changes(rows))):
+        fail(f'refused: a planned change id differs from {change} only in case')
+
+
+def complete_contract(sdir, change, s, additions):
+    if s['plan'] is None:
+        fail(f'refused: {change} has no planned contract; run plan with a whole contract first')
+    task = (s['first'] or {}).get('task_id')
+    sp = stored(sdir, 'start_contract', task) if task else None
+    if sp is None or not os.path.isfile(sp):
+        fail(f'refused: {change} has no start contract')
+    start_ids = {k['id'] for k in read_json(sp, None)[1]['criteria']}
+    latest = load_contract(sdir, change, s)[1]
+    originals = [k for k in latest['criteria'] if k['id'] in start_ids]
+    return dict(latest, criteria=originals + additions['criteria'], tests=additions['tests'])
+
+
 def cmd_plan(a, primary, sdir):
-    """Save exact input bytes in contract_revisions before recording their digest.
+    """Save the contract bytes in contract_revisions before recording their digest.
 
     Backfill the preceding revision when the active contract matches its digest.
     Update contracts/<change>.json only after the DECISION append succeeds.
     """
     raw, c = read_json(a.file)
-    c = check_contract(c, a.file)
-    change, digest = c['change'], sha256_bytes(raw)
+    added_parts = isinstance(c, dict) and c.keys() == {'change', 'criteria', 'tests'}
+    if added_parts:
+        if not isinstance(c['change'], str) or not ID_RE.fullmatch(c['change']):
+            fail(f'invalid contract {a.file}: change must be an id of at most 64 letters, digits, ".", "_" or "-"')
+        for key in ('criteria', 'tests'):
+            if not isinstance(c[key], list):
+                fail(f'invalid contract {a.file}: {key} must be a list')
+    else:
+        check_contract(c, a.file, primary)
+    change = c['change']
     path = contract_path(sdir, change)
     with locked(sdir):
         rows = iter_ledger_unlocked(sdir)
@@ -334,14 +380,19 @@ def cmd_plan(a, primary, sdir):
         state = s['state']
         if state in ('READY', 'STOPPED', 'PROMOTED'):
             expect(rows, change, LIVE)
+        if added_parts:
+            check_plan_case(rows, change, path)
+            c = complete_contract(sdir, change, s, c)
+            raw = json.dumps(c, separators=(',', ':')).encode('utf-8')
+            if len(raw) > MAX_BYTES:
+                fail(f'contract built from {a.file} is larger than 64 KB')
+            check_contract(c, a.file, primary)
+        digest = sha256_bytes(raw)
         if state not in (None, 'PLANNED') and not consented(rows, digest) and not writer_completion(sdir, change, s, c):
             fail(f"refused: {change} is {state}; a contract change after start needs the owner's decision: cp.py \"{sdir}\" event "
                  f"USER_DECISION decision=APPROVE action=contract-change contract_sha256={digest} what=\"<the owner's words>\"")
-        cdir = os.path.dirname(path)
-        files = os.listdir(cdir) if os.path.isdir(cdir) else []
-        if (any(n.lower() == f'{change}.json'.lower() and n != f'{change}.json' for n in files)
-                or any(n.lower() == change.lower() and n != change for n in recorded_changes(rows))):
-            fail(f'refused: a planned change id differs from {change} only in case')
+        if not added_parts:
+            check_plan_case(rows, change, path)
         load_queue_unlocked(sdir)
         prior_digest = (s['plan'] or {}).get('contract_sha256')
         prior_revision = revision_path(sdir, prior_digest)
@@ -365,8 +416,8 @@ def writer_completion(sdir, change, s, c):
     if not os.path.isfile(sp):
         return False
     old = load_contract(sdir, change, s)[1]
-    if (c['change'], c['goal'], c['scope'], c.get('invariants', []), c.get('requirements')) != (
-            old['change'], old['goal'], old['scope'], old.get('invariants', []), old.get('requirements')):
+    if (c['change'], c['goal'], c['scope'], c.get('invariants', []), c.get('requirements'), c.get('sources')) != (
+            old['change'], old['goal'], old['scope'], old.get('invariants', []), old.get('requirements'), old.get('sources')):
         return False
     by_id = {k['id']: k for k in c['criteria']}
     return all(by_id.get(k['id']) == k for k in read_json(sp, None)[1]['criteria'])
@@ -410,12 +461,20 @@ def writer_rule_lines(spath, scope):
             yield f'- {os.path.join(spath, rel)}'
 
 
+def source_lines(primary, sources, instruction):
+    if sources:
+        yield f'Read these files for the original statement of the task. The contract in force decides. {instruction}'
+        yield from (source_path(primary, source) for source in sources)
+
+
 def writer_brief(primary, cpath, change, task, spath, lease, extra, scope, gate_at_submit=True,
-                 add_criteria=False, start_base=None):
+                 add_criteria=False, start_base=None, sources=()):
     env = os.path.join(primary, '.refinery', 'worker-envelope.md')
     check = 'the isolated gate' if gate_at_submit else 'checks.fast_cmd'
     return [f'# Writer brief: change {change}, task {task}',
             f'Contract (read it in full for the complete statement of the change): {cpath}',
+            *source_lines(primary, sources,
+                          'Report anything the contract leaves out under concerns or answer BLOCKED if it blocks the work.'),
             f'Slot (edit and commit only here): {spath}',
             f"Branch: {lease['branch']}",
             f"Base commit: {lease['base_sha']}",
@@ -439,8 +498,9 @@ def writer_brief(primary, cpath, change, task, spath, lease, extra, scope, gate_
             *([
                 'Match each goal decision, requirement and invariant to a test or criterion that would show it.',
                 'Add criteria (by check or review) and tests where one is missing. Keep change, goal, scope,',
-                'invariants, requirements and the existing criteria exactly. When you added any, return the whole',
-                'contract JSON after the four answer lines so the Lead can plan it before submit.',
+                'invariants, requirements, sources and the existing criteria exactly. If you add criteria or change tests,',
+                'return one JSON object after the four answer lines so the Lead can plan it before submit:',
+                f'{{"change": {json.dumps(change)}, "criteria": [every criterion you added], "tests": [the full tests list]}}',
             ] if add_criteria else [])]
 
 
@@ -555,14 +615,18 @@ def writer_round(a, primary, sdir, verb):
             sdir, task,
             writer_brief(primary, cpath, a.change, task, spath, lease, extra, c['scope'],
                          gate_at_submit=gate_at_submit, add_criteria=(verb == 'start'),
-                         start_base=s['first']['base_sha'] if verb == 'fix' else None),
+                         start_base=s['first']['base_sha'] if verb == 'fix' else None, sources=c.get('sources', ())),
         )
         append_event_unlocked(sdir, 'DISPATCH', [('ticket', a.change), ('task_id', task), ('role', 'implementation'),
                                                  ('model', model.strip()), ('slot', a.slot), ('flow', verb),
                                                  ('base_sha', lease['base_sha']), ('branch', lease['branch']),
                                                  *([('self', True)] if a.self else [])])
     # --self writes no brief: the Lead reads the contract itself (and, in a fix, the lines a fix brief would hold).
-    print(task, *((cpath, spath, *extra) if a.self else (brief, spath)), sep='\n')
+    if a.self:
+        paths = (source_path(primary, source) for source in c.get('sources', ()))
+        print(task, cpath, spath, *extra, *paths, sep='\n')
+    else:
+        print(task, brief, spath, sep='\n')
     return 0
 
 
@@ -717,6 +781,9 @@ def review_test_change_lines(primary, base, sha, cfg):
             yield f'{heading}: none'
     if incomplete:
         yield 'Test change lists may be incomplete (git diff failed).'
+    yield 'These lists compare the original base with the reviewed commit.'
+    yield 'The diff treats a renamed file as a removal and an addition.'
+    yield 'Weigh this evidence when answering, and never change an answer on this evidence alone.'
 
 
 def review_gate_evidence(primary, sdir, base, sha):
@@ -733,9 +800,12 @@ def review_gate_evidence(primary, sdir, base, sha):
     yield from review_test_change_lines(primary, base, sha, cfg)
 
 
-def review_brief(primary, sdir, cpath, change, task, sha, base, prev, asked, fpath, invariants, requirements=()):
+def review_brief(primary, sdir, cpath, change, task, sha, base, prev, asked, fpath, invariants, requirements=(), sources=()):
+    checklist = os.path.join(primary, '.refinery', 'review-checklist.md')
     return [f'# Review brief: change {change}, task {task}',
             f'Contract (goal, scope, criteria): {cpath}',
+            *source_lines(primary, sources, 'Answer only the listed ids and put anything the contract leaves out in notes.'),
+            *([f'Review checklist: {checklist}'] if os.path.isfile(checklist) else []),
             f'Repository: {primary}',
             f'Commit to review: {sha}',
             f'Base: {base}',
@@ -796,7 +866,7 @@ def cmd_review(a, primary, sdir):
         prev = s['review']['review_sha'] if s['reviews'] else None
         fpath = stored(sdir, 'findings', s['review']['task_id']) if s['findings'] else None
         brief = write_brief(sdir, task, review_brief(primary, sdir, cpath, a.change, task, s['sha'], s['first']['base_sha'], prev, asked,
-                                                     fpath, c.get('invariants', []), c.get('requirements', [])))
+                                                     fpath, c.get('invariants', []), c.get('requirements', []), c.get('sources', ())))
         append_event_unlocked(sdir, 'DISPATCH', [('ticket', a.change), ('task_id', task), ('role', 'review'), ('model', a.model.strip()),
                                                  ('slot', f"{s['first']['slot']}-readonly"), ('review_sha', s['sha']),
                                                  ('read_only', True), ('flow', 'review'), ('asked', asked)],

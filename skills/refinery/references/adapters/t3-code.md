@@ -14,7 +14,7 @@ Follow [SKILL.md §2 (`task_cancel`, `t3_thread_read` and other T3 rules)](../..
 
 ## 3. Dispatch call shapes
 - **Writer** `delegate_task(mode="async", isolation="shared", role="implementation", target={providerInstanceId, model, options}, task=<writer brief path>)`.
-- **Reviewer** `delegate_task(mode="async", isolation="shared", role="review", target={providerInstanceId, model, options}, task=<review brief path + .refinery/review-checklist.md + writer concerns>)`.
+- **Reviewer** `delegate_task(mode="async", isolation="shared", role="review", target={providerInstanceId, model, options}, task=<review brief path + writer concerns>)`.
 - `delegate_task` accepts no `cwd`. The writer brief gives the slot's absolute path, branch, base commit and `.refinery/worker-envelope.md` if present.
 
 ## 4. ACP fallback (when MCP tools are absent but `T3_ACP_MCP_*` is set)

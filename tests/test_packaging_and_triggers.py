@@ -474,10 +474,10 @@ class TestPackagingAndTriggers(unittest.TestCase):
             'command boundary',
             'mode=a: <reason>',
             'repairs <change>: <item clause>',
-            "latest plan's `change`, `goal`, `scope`, `invariants` and `requirements`",
-            'each criterion at `start`',
-            'same `id`, `by` and `text`',
-            'may add criteria and change `tests`',
+            "latest plan's `change`, `goal`, `scope`, `invariants`, `requirements`, `sources`",
+            'each `start` criterion',
+            'same `id`, `by`, `text`',
+            'writers return json `{change, criteria, tests}` (added criteria, full tests)',
             'in `building`',
         ):
             self.assertIn(phrase, combined, f'Missing structure/records rule in SKILL.md + review.md: {phrase!r}')
@@ -519,6 +519,8 @@ class TestPackagingAndTriggers(unittest.TestCase):
         self.assertIn('rulings', close_section)
         self.assertIn('dismissals', close_section)
 
+        self.assertNotIn('.refinery/review-checklist.md', rev_low)
+        self.assertNotIn('brief, checklist', skill_low)
         chk_low = checklist.lower()
         for phrase in (
             'review brief',
@@ -616,6 +618,7 @@ class TestPackagingAndTriggers(unittest.TestCase):
             with open(os.path.join(adapters_dir, fn), encoding='utf-8') as f:
                 txt = f.read()
             self.assertIn('../escalation.md', txt, f'adapter {fn} must point to ../escalation.md')
+            self.assertNotIn('.refinery/review-checklist.md', txt)
             self.assertNotIn('author_family != reviewer_family', txt, f'adapter {fn} should point to escalation.md instead of restating family rule')
 
         roster_path = os.path.join(SKILLS_DIR, 'refinery', 'assets', 'sample-roster.json')
@@ -657,7 +660,7 @@ class TestPackagingAndTriggers(unittest.TestCase):
             'every review round requires a known reviewer family differing from every writer family',
             'unasked ids are refused',
             'both `next --direction` and `report` show `second review did not approve`',
-            '`fix --self` prints the task id, contract path and slot path, then the fix lines, and writes no brief',
+            '`fix --self` prints the task id, contract path and slot path, then the fix lines, then any absolute source paths, one per line, and writes no brief',
             'failed criteria with evidence and rulings, and blocking findings',
             'before preparing a slot, run `next`, submit finished writer commits',
         ):
