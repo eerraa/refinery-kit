@@ -30,6 +30,31 @@ def _rmtree_force(path):
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SKILLS_DIR = os.path.join(REPO_ROOT, 'skills')
+REFINERY_ENTRY = 'refinery/SKILL.md'
+READING_PATHS = (
+    # Name, files relative to skills/, word limit, reason to read
+    ('T3 Code', (REFINERY_ENTRY,), 1000, 'Every refinery run on T3 Code'),
+    ('Paseo', (REFINERY_ENTRY, 'refinery/references/adapters/paseo.md'), 1300,
+     'Every refinery run on Paseo'),
+    ('Claude Code', (REFINERY_ENTRY, 'refinery/references/adapters/claude-code.md'), 1300,
+     'Every refinery run on Claude Code'),
+    ('Codex CLI', (REFINERY_ENTRY, 'refinery/references/adapters/codex-cli.md'), 1300,
+     'Every refinery run on Codex CLI'),
+    ('Antigravity', (REFINERY_ENTRY, 'refinery/references/adapters/antigravity.md'), 1300,
+     'Every refinery run on Antigravity'),
+    ('T3 Code adapter', ('refinery/references/adapters/t3-code.md',), 130,
+     'Roster or role arrays missing, or MCP tools absent'),
+    ('Contract', ('refinery/references/contract.md',), 1050, 'Planning or starting a change'),
+    ('Review', ('refinery/references/review.md',), 930, 'Dispatching review, recording a verdict or starting a fix'),
+    ('Escalation', ('refinery/references/escalation.md',), 1200, 'Handling an incident'),
+    ('Setup', ('refinery-init/SKILL.md',), 850, 'Invoking refinery-init'),
+    ('Setup interview', ('refinery-init/references/interview-guide.md',), 950,
+     'Clarifying interview answers and configuring gate evidence'),
+    ('Scanner collisions', ('refinery-init/references/scanner-collisions.md',), 410,
+     'Discovery flags scanner collisions or primary node_modules'),
+    ('Council', ('refinery-council/SKILL.md',), 940, 'Convening a committee or verifying an edit with an advisor'),
+)
+
 CORE_FRONTMATTER_KEYS = frozenset(('name', 'description', 'license', 'compatibility', 'metadata', 'allowed-tools'))
 ALLOWLISTED_EXTENSION_KEYS = frozenset(('disable-model-invocation', 'argument-hint'))
 
@@ -78,6 +103,36 @@ def parse_frontmatter(path):
         k, v = line.split(':', 1)
         fm[k.strip()] = v.strip().strip('"').strip("'")
     return fm, body, text
+
+
+MARKDOWN_INLINE_LINK = re.compile(
+    r'(?<!\\)\[([^\]\n]*)\]\([ \t]*(<[^>\n]*>|(?:[^\s()]|\([^()\n]*\))*)'
+    r'''(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*\)'''
+)
+MARKDOWN_REFERENCE_LINK = re.compile(r'^[ \t]{0,3}\[[^\]]+\]:[ \t]*(<[^>\n]+>|\S+)')
+
+
+def markdown_lines(path):
+    text = path.read_text(encoding='utf-8')
+    if text.startswith('---\n'):
+        _, _, text = text.split('---\n', 2)
+    fence = ''
+    for line in text.splitlines():
+        marker = re.match(r'^[ ]{0,3}(`{3,}|~{3,})(.*)$', line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ''
+        elif marker:
+            fence = marker[1]
+        else:
+            yield line
+
+
+def skill_markdown():
+    skills = Path(SKILLS_DIR)
+    for entry in sorted(skills.glob('*/SKILL.md')):
+        yield entry
+        yield from sorted((entry.parent / 'references').rglob('*.md'))
 
 
 class TestPackagingAndTriggers(unittest.TestCase):
@@ -237,6 +292,7 @@ class TestPackagingAndTriggers(unittest.TestCase):
             '`workers`',
             '`reviewers`',
             'target.options',
+            '`delegate_task` takes no `cwd`',
             'mode: "async"',
             'isolation: "shared"',
             'task_cancel(taskId)',
@@ -251,18 +307,31 @@ class TestPackagingAndTriggers(unittest.TestCase):
         for snip in required_snippets:
             self.assertIn(snip, text, f'Missing 0-hop T3 invariant in refinery/SKILL.md: {snip}')
 
-    def test_skill_entry_is_short(self):
-        # Word budgets, counted as whitespace-separated words over the whole file.
-        budgets = (
-            (os.path.join(SKILLS_DIR, 'refinery', 'SKILL.md'), 860),
-            (os.path.join(SKILLS_DIR, 'refinery', 'references', 'review.md'), 450),
-            (os.path.join(SKILLS_DIR, 'refinery', 'references', 'escalation.md'), 400),
-        )
-        for path, limit in budgets:
-            with open(path, encoding='utf-8') as f:
-                words = len(f.read().split())
-            self.assertLessEqual(words, limit, f'{os.path.relpath(path, REPO_ROOT)} has {words} words (at most {limit})')
+    def test_reading_path_word_limits(self):
+        skills = Path(SKILLS_DIR)
+        for name, files, limit, reason in READING_PATHS:
+            with self.subTest(path=name, reason=reason):
+                words = sum(len((skills / file).read_text(encoding='utf-8').split()) for file in files)
+                self.assertLessEqual(words, limit, f'{name} has {words} words (at most {limit})')
 
+    def test_reading_paths_cover_all_skill_docs_and_link_references(self):
+        skills = Path(SKILLS_DIR)
+        listed = {skills / file for _, files, _, _ in READING_PATHS for file in files}
+        self.assertEqual(listed, set(skill_markdown()))
+
+        for entry in sorted(skills.glob('*/SKILL.md')):
+            targets = set()
+            for line in markdown_lines(entry):
+                line = re.sub(r'(`+).*?\1', '', line)
+                for match in MARKDOWN_INLINE_LINK.finditer(line):
+                    url = urlsplit(match[2].removeprefix('<').removesuffix('>'))
+                    if not (url.scheme or url.netloc or url.path.startswith('/')):
+                        targets.add((entry.parent / unquote(url.path)).resolve())
+            for reference in (entry.parent / 'references').rglob('*.md'):
+                with self.subTest(skill=entry.parent.name, reference=reference.relative_to(entry.parent)):
+                    self.assertIn(reference.resolve(), targets)
+
+    def test_refinery_entry_frontmatter_description(self):
         # The frontmatter keeps its name, and the description keeps what it triggers on without the retired Lead label.
         fm, _, _ = parse_frontmatter(os.path.join(SKILLS_DIR, 'refinery', 'SKILL.md'))
         self.assertEqual(fm.get('name'), 'refinery')
@@ -439,11 +508,11 @@ class TestPackagingAndTriggers(unittest.TestCase):
         # Verify all 5 adapter files exist and contain verified host signatures
         adapters_dir = os.path.join(SKILLS_DIR, 'refinery', 'references', 'adapters')
         expected_adapter_terms = {
-            't3-code.md': ('orchestrator_capabilities', 'delegate_task', 'task_cancel', 't3_thread_read'),
+            't3-code.md': ('orchestrator_capabilities',),
             'paseo.md': ('create_agent', 'get_agent_status', 'cancel_agent', 'daemon.mcp.injectIntoAgents', 'notifyOnFinish'),
-            'claude-code.md': ('subagent_type: "Plan"', 'isolation: "worktree"', 'family_independent=false'),
-            'codex-cli.md': ('spawn_agent', 'fork_turns: "none"', 'git rev-parse --git-dir', 'family_independent=false'),
-            'antigravity.md': ('invoke_subagent', 'Workspace: "inherit"', 'manage_subagents', 'family_independent=false'),
+            'claude-code.md': ('subagent_type: "Plan"', 'isolation: "worktree"'),
+            'codex-cli.md': ('spawn_agent', 'fork_turns: "none"', 'git rev-parse --git-dir'),
+            'antigravity.md': ('invoke_subagent', 'Workspace: "inherit"', 'manage_subagents'),
         }
         for fn, terms in expected_adapter_terms.items():
             ap = os.path.join(adapters_dir, fn)
@@ -456,16 +525,14 @@ class TestPackagingAndTriggers(unittest.TestCase):
     def test_documents_state_structure_and_records(self):
         with open(os.path.join(SKILLS_DIR, 'refinery', 'SKILL.md'), encoding='utf-8') as f:
             skill_md = f.read()
-        with open(os.path.join(SKILLS_DIR, 'refinery', 'references', 'review.md'), encoding='utf-8') as f:
-            review_md = f.read()
+        with open(os.path.join(SKILLS_DIR, 'refinery', 'references', 'contract.md'), encoding='utf-8') as f:
+            contract_md = f.read().lower()
 
         self.assertNotIn('sha-pinned', skill_md.lower())
-
-        combined = (skill_md + '\n' + review_md).lower()
+        self.assertIn('first `submit`', skill_md.lower())
         for phrase in (
             'mode b',
             'mode a',
-            'first `submit`',
             'flow.py plan',
             'without owner decision',
             'cover the goal and invariants',
@@ -480,7 +547,7 @@ class TestPackagingAndTriggers(unittest.TestCase):
             'return json `{change,criteria,tests}` (added criteria, full tests)',
             'in `building`',
         ):
-            self.assertIn(phrase, combined, f'Missing structure/records rule in SKILL.md + review.md: {phrase!r}')
+            self.assertIn(phrase, contract_md, f'Missing structure/records rule in contract.md: {phrase!r}')
 
         close_section = skill_md.split('## 5. Close', 1)[1].lower()
         self.assertIn('decision lines', close_section)
@@ -504,18 +571,18 @@ class TestPackagingAndTriggers(unittest.TestCase):
             'coverage gap',
             '--rule',
             '--dismiss',
-            'flow.py report',
             'fresh read-only',
             'every writer family',
         ):
             self.assertIn(phrase, rev_low, f'review.md missing {phrase!r}')
 
         skill_low = skill_md.lower()
-        self.assertIn('wrong outcome', skill_low)
-        self.assertIn('base commit does not already give', skill_low)
-        self.assertIn('defect the base already has is a note', skill_low)
+        self.assertIn('wrong outcome', sec1)
+        self.assertIn('base commit does not already give', sec1)
+        self.assertIn('defect the base already has is a note', sec1)
 
         close_section = skill_md.split('## 5. Close', 1)[1].lower()
+        self.assertIn('flow.py report', close_section)
         self.assertIn('rulings', close_section)
         self.assertIn('dismissals', close_section)
 
@@ -541,29 +608,31 @@ class TestPackagingAndTriggers(unittest.TestCase):
     def test_documents_state_allocation_and_limits(self):
         references = Path(SKILLS_DIR) / 'refinery' / 'references'
         esc = (references / 'escalation.md').read_text(encoding='utf-8').lower()
-        flow = (references / 'flow.md').read_text(encoding='utf-8').lower()
-        review = (references / 'review.md').read_text(encoding='utf-8').lower()
-        independence = review.split('## 4. independence', 1)[1].split('## 5.', 1)[0]
+        skill = (references.parent / 'SKILL.md').read_text(encoding='utf-8').lower()
+        invariants = skill.split('## hard invariants (never)', 1)[1].split('## 1.', 1)[0]
         sections = {
             'stop': esc.split('## 1.', 1)[1].split('## 2.', 1)[0],
             'allocation': esc.split('## 3.', 1)[1].split('## 4.', 1)[0],
-            'restart': esc.split('## 4.', 1)[1],
-            'states': flow.split('## states', 1)[1],
-            'degraded independence': independence.split('- degraded (', 1)[1],
+            'restart': esc.split('## 4.', 1)[1].split('## 5.', 1)[0],
+            'states': skill.split('## 4. the loop', 1)[1].split('## 5.', 1)[0],
+            'degraded independence': invariants,
         }
         phrases = {
             'stop': (
+                'a non-approving second review stops the change',
                 'on any host, run `flow.py stop c --reason text`',
                 'or no eligible reviewer',
                 'known-family roster reviewer',
                 'independent of every writer family',
-                '[degraded eligibility](review.md#4-independence)',
+                '[degraded eligibility](../skill.md#hard-invariants-never)',
                 'await temporarily unavailable eligible reviewers',
                 'recorded `start`, `fix` or `review`',
                 'cannot run and cannot be awaited',
                 'after confirmed end or cancellation',
                 'never dispatch another model',
-                '[re-plan after any stop](flow.md#states)',
+                '[re-plan after any stop](../skill.md#4-the-loop)',
+                '`plan` refuses the stopped id',
+                'without creating a successor',
                 "target's new head after land conflicts",
             ),
             'allocation': (
@@ -600,10 +669,9 @@ class TestPackagingAndTriggers(unittest.TestCase):
             ),
             'states': (
                 'after any stop, re-plan under a new id',
-                '`plan` refuses the stopped id',
-                'without creating a successor',
             ),
             'degraded independence': (
+                'family_independent=false',
                 'fresh read-only subagent',
                 'never the lead or a writer of the change',
             ),
@@ -617,9 +685,8 @@ class TestPackagingAndTriggers(unittest.TestCase):
         for fn in ('t3-code.md', 'paseo.md', 'claude-code.md', 'codex-cli.md', 'antigravity.md'):
             with open(os.path.join(adapters_dir, fn), encoding='utf-8') as f:
                 txt = f.read()
-            self.assertIn('../escalation.md', txt, f'adapter {fn} must point to ../escalation.md')
             self.assertNotIn('.refinery/review-checklist.md', txt)
-            self.assertNotIn('author_family != reviewer_family', txt, f'adapter {fn} should point to escalation.md instead of restating family rule')
+            self.assertNotIn('author_family != reviewer_family', txt, f'adapter {fn} must not restate the family rule')
 
         roster_path = os.path.join(SKILLS_DIR, 'refinery', 'assets', 'sample-roster.json')
         with open(roster_path, encoding='utf-8') as f:
@@ -650,21 +717,30 @@ class TestPackagingAndTriggers(unittest.TestCase):
         self.assertNotIn('inherits `workers` if omitted', roster_sec)
 
 
-    def test_flow_and_paseo_state_contract_and_resume_rules(self):
+    def test_references_state_contract_review_and_resume_rules(self):
         refinery = Path(SKILLS_DIR) / 'refinery'
-        flow = (refinery / 'references' / 'flow.md').read_text(encoding='utf-8').lower()
-        for phrase in (
-            "the goal states the change's decisions",
-            'other top-level key is refused',
-            'may be an empty list',
-            'every review round requires a known reviewer family differing from every writer family',
-            'unasked ids are refused',
-            'both `next --direction` and `report` show `second review did not approve`',
-            '`fix --self` prints the task id, contract path and slot path, then the fix lines, then any absolute source paths, one per line, and writes no brief',
-            'failed criteria with evidence and rulings, and blocking findings',
-            'before preparing a slot, run `next`, submit finished writer commits',
-        ):
-            self.assertIn(phrase, flow, f'flow.md missing {phrase!r}')
+        references = refinery / 'references'
+        phrases = {
+            'contract.md': (
+                "the goal states the change's decisions",
+                'other top-level key is refused',
+                'may be an empty list',
+            ),
+            'review.md': (
+                'every review round requires a known reviewer family differing from every writer family',
+                'unasked ids are refused',
+                'for `fix --self`, read the printed contract, slot path, fix lines and any absolute source paths',
+                'the lead receives no brief',
+                'failed criteria with evidence and rulings, and blocking findings',
+            ),
+            'escalation.md': (
+                'before preparing a slot, run `next`, submit finished writer commits',
+            ),
+        }
+        for filename, rules in phrases.items():
+            content = (references / filename).read_text(encoding='utf-8').lower()
+            for phrase in rules:
+                self.assertIn(phrase, content, f'{filename} missing {phrase!r}')
 
         paseo = (refinery / 'references' / 'adapters' / 'paseo.md').read_text(encoding='utf-8')
         self.assertIn(
@@ -673,29 +749,7 @@ class TestPackagingAndTriggers(unittest.TestCase):
         )
 
     def test_refinery_relative_links_resolve(self):
-        refinery = Path(SKILLS_DIR) / 'refinery'
-        references = refinery / 'references'
-        docs = [refinery / 'SKILL.md', *references.glob('*.md'), *(references / 'adapters').glob('*.md')]
-        inline_link = re.compile(
-            r'(?<!\\)\[([^\]\n]*)\]\([ \t]*(<[^>\n]*>|(?:[^\s()]|\([^()\n]*\))*)'
-            r'''(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*\)'''
-        )
-        reference_link = re.compile(r'^[ \t]{0,3}\[[^\]]+\]:[ \t]*(<[^>\n]+>|\S+)')
-
-        def markdown_lines(path):
-            text = path.read_text(encoding='utf-8')
-            if text.startswith('---\n'):
-                _, _, text = text.split('---\n', 2)
-            fence = ''
-            for line in text.splitlines():
-                marker = re.match(r'^[ ]{0,3}(`{3,}|~{3,})(.*)$', line)
-                if fence:
-                    if marker and marker[1].startswith(fence) and not marker[2].strip():
-                        fence = ''
-                elif marker:
-                    fence = marker[1]
-                else:
-                    yield line
+        skills = Path(SKILLS_DIR)
 
         def heading_anchors(path):
             anchors = set()
@@ -704,7 +758,7 @@ class TestPackagingAndTriggers(unittest.TestCase):
                 heading = re.match(r'^ {0,3}#{1,6}[ \t]+(.+?)\s*#*\s*$', line)
                 if heading or (previous and re.fullmatch(r' {0,3}(?:=+|-+)\s*', line)):
                     title = heading[1] if heading else previous
-                    title = inline_link.sub(r'\1', title)
+                    title = MARKDOWN_INLINE_LINK.sub(r'\1', title)
                     slug = ''.join(c for c in title.strip().lower() if c.isalnum() or c in '- ').replace(' ', '-')
                     anchor, suffix = slug, 1
                     while anchor in anchors:
@@ -716,11 +770,12 @@ class TestPackagingAndTriggers(unittest.TestCase):
                     previous = line.strip()
             return anchors
 
-        for doc in docs:
+        for doc in skill_markdown():
+            skill = skills / doc.relative_to(skills).parts[0]
             for line in markdown_lines(doc):
                 line = re.sub(r'(`+).*?\1', '', line)
-                links = [match[2] for match in inline_link.finditer(line)]
-                reference = reference_link.match(line)
+                links = [match[2] for match in MARKDOWN_INLINE_LINK.finditer(line)]
+                reference = MARKDOWN_REFERENCE_LINK.match(line)
                 if reference:
                     links.append(reference[1])
                 for link in links:
@@ -728,7 +783,8 @@ class TestPackagingAndTriggers(unittest.TestCase):
                     if url.scheme or url.netloc or url.path.startswith('/'):
                         continue
                     target = doc.parent / unquote(url.path) if url.path else doc
-                    with self.subTest(doc=doc.relative_to(refinery), link=link):
+                    with self.subTest(doc=doc.relative_to(skills), link=link):
+                        self.assertTrue(target.resolve().is_relative_to(skill), f'cross-skill link to {target}')
                         self.assertTrue(target.is_file(), f'missing file {target}')
                         if url.fragment:
                             self.assertIn(unquote(url.fragment), heading_anchors(target), f'missing heading in {target}')

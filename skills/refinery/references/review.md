@@ -3,30 +3,49 @@
 Give reviewers the brief and writer `concerns`.
 
 ## 1. Blocking standard
-Follow the review brief's blocking standard.
+
+Follow the review brief's blocking standard. A finding blocks only when, on the default configuration of Git and the tools, with the Lead's input and the repository's trusted config and hooks behaving, the reviewed commits bring in a wrong outcome that the base commit does not already give and that breaks a contract criterion or invariant. Each finding blocks unless the Lead dismisses it. A defect the base already has is a note, which the Lead may plan as a new change. Unusual local configuration, misbehaving trusted parts, more tests, wording and style are also notes. Notes never change the verdict.
 
 ## 2. Answers, findings and rulings
-- Judge each asked id independently. Answer once. Unasked ids are refused.
+
+The verdict file for the submitted commit is `{"review_sha", "answers": [{"id", "answer", "evidence"}], "findings": [{"location", "trigger", "consequence"}], "notes": [text]}`. The `findings` key is optional.
+
+- Judge each asked id independently. Give one answer (`pass`, `fail` or `uncertain`) per asked id. Unasked ids are refused.
 - Fail needs a demonstrated violation of that id, including a broken carried criterion or open carried finding. Name the clause kind and id, trigger, expected and observed outcomes, and base outcome for regressions. Give file:line if available.
 - For uncertain, stated cases must hold. Name the undecided coverage gap. Otherwise pass.
-- Use `--rule ID=pass|fail:REASON` only on uncertain answers. `flow.py report` lists rulings and dismissals.
+- Give evidence for fail and uncertain answers. A fail stands. Give exactly one `--rule ID=pass|fail:REASON` per uncertain answer. Rulings on other answers are refused.
+- Findings get successive ids F1, F2, ... in file order across both reviews. `--dismiss Fn:REASON` names a finding in this verdict file. Reasons for rulings and dismissals need a non-space character.
+
+A verdict records APPROVED and gives READY when every asked id passes after rulings and all findings are dismissed. Otherwise it records REWORK, giving first-review REWORK or second-review STOPPED. `verdict --dry-run` validates the verdict, queue and review provenance and shows the resulting state and the same marks without writing.
 
 ## 3. One review, one fix round
-- Review 1 asks all review criteria. REWORK allows one fix in start's slot/mode. Review 2 reads the fix diff and revisits failures and blocking findings. Approval gives READY, otherwise STOPPED.
-- Second-review findings may block anywhere in the change. Preview `verdict` marks with `--dry-run`. For a marked dismissal, give `--dismiss Fn:REASON` and record the follow-up link described in [flow.md](flow.md). Otherwise it blocks.
-- Pass a carried F id only when closed. Lead rulings never defer open carried defects.
-- Both briefs list [test changes](flow.md#test-changes-in-review-briefs). Use a fresh read-only reviewer each time.
+
+Before preparing or reusing a slot or dispatching, read the [slot checks and handle-recording command](escalation.md#4-restart).
+
+`review` and `fix` accept `--task-id T`. The default for `fix` is `<change>-w2`. Review 1 asks all review criteria. REWORK allows one fix in start's slot and mode, on its branch at the submitted commit. The fix lines identify failed criteria with evidence and rulings, and blocking findings. For `fix --self`, read the printed contract, slot path, fix lines and any absolute source paths. The Lead receives no brief. Before editing, follow the [self-build checks](contract.md#6-start-and-self-builds).
+
+Review 2 reads the diff from the first reviewed commit and revisits failed criteria and blocking findings by id. Answer for the whole carried criterion in the contract in force, citing removal as evidence for pass if its id is absent. Pass a carried F id only when its defect is closed, wherever it was fixed. Lead rulings never defer open carried defects.
+
+Second-review findings may block anywhere in the change. Preview `verdict` marks with `--dry-run`. A new finding is marked `outside fix diff: Fn <path>` when its location points to a path absent from the diff between reviewed commits. `fix diff unavailable` means the diff could not be obtained. Check where the defect actually lies.
+
+Both preview and recording refuse a dismissal of a marked finding, or any dismissal when the fix diff is unavailable, before writing anything unless the ledger links it to a follow-up. The refusal names each finding with its mark. See the [ruling text and state constraints](contract.md#5-changes-and-records). Run `flow.py plan FILE`, then `flow.py rule "repairs <change>: Fn <what it repairs>" --change <follow-up id>` before giving `--dismiss Fn:REASON`. The ruling must start with `repairs <change>: Fn`, followed by the end of the ruling or a character other than a digit. The follow-up must be a different change in PLANNED, BUILDING, SUBMITTED, REVIEWING, REWORK, FIXING, READY or PROMOTED. Without the link the finding blocks.
 
 ## 4. Independence
-- Full (`t3-code`, `paseo`): `flow.py review` requires a known roster family (`families`) differing from every writer family. `cp.py` and `slots.py promote` require `family_independent=true`, counting recorded writer families through promotion, including rounds after the approving `REVIEW` and the Lead after `--self`.
+
+Use a fresh read-only reviewer each time.
+
+- Full (`t3-code`, `paseo`): Every review round requires a known reviewer family differing from every writer family of the change. Use the roster's `families` table. Full-host approval and promotion require `family_independent=true`. Promotion counts recorded writer families through promotion, including rounds after the approving `REVIEW` and the Lead after `--self`.
 - A `read_only` writer-role `DISPATCH` counts in both `writer_families` and writer pairs only with a paired `RECEIPT` naming a full 40-hex `worker_sha` (see `SECURITY.md` at the repository root).
-- Degraded (`claude-code`, `codex-cli`, `antigravity`): `family_independent=false`. Use a fresh read-only subagent, never the Lead or a writer of the change.
+- Degraded (`claude-code`, `codex-cli`, `antigravity`): `family_independent=false`. Follow the [degraded reviewer rule](../SKILL.md#hard-invariants-never).
 
 ## 5. Wave commits
+
 Merge commits matching `git merge-tree --write-tree` need no review. See [land conflicts](escalation.md#1-what-stops-a-change).
 
-## 6. Contracts and records
-- **Mode B (default)**. Lead writes the [contract](flow.md#contract), noting where the base already breaks an invariant. Add a `review` criterion that criteria and tests cover the goal and invariants.
-- **Writer completion** in `BUILDING` keeps the latest plan's `change`, `goal`, `scope`, `invariants`, `requirements`, `sources` and each `start` criterion (`id`/`by`/`text`). To add criteria or change `tests`, return JSON `{change,criteria,tests}` (added criteria, full tests). Lead runs `flow.py plan` before first `submit` without owner decision.
-- **Mode A (exception)**. Lead writes every criterion only when parallel changes must fit one interface, format or state. State each item's command boundary (e.g., commands the new state refuses).
-- **Records**. `flow.py rule "mode=A: <reason>" --change <C>` and `flow.py rule "repairs <change>: <item clause>" --change <C>`. At close report Lead/writer decision lines (choices without the owner) as risks, never as owner time.
+## 6. Test evidence
+
+Both review briefs show test counts for the reviewed tree and original base tree from passing receipts under the current trusted config and gate command. A tree without a matching passing receipt with a positive integer count displays as `unknown`. Each test-change list shows up to 50 entries, and Git failures can leave it incomplete.
+
+- **Removed test files** are deleted paths in a `test/` or `tests/` directory, with a basename starting with `test`, or with a stem ending in `_test`, `.test` or `.spec` before the extension.
+- **Changed test and build definitions** are added, modified or deleted paths matching `gate_definition_globs`, using the same pattern rules as contract scope.
+- **New skip or disable markers** are added lines in test files or changed definitions matching `checks.skip_regex`. With the key absent, null or blank, the defaults match `skip`, `xfail`, `expectedfailure`, `#if 0`, the `DISABLED_` prefix and the CTest properties `DISABLED` and `WILL_FAIL`, case-insensitively. If an invalid pattern reaches the brief, it reports the fallback to the defaults.
