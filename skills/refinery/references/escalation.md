@@ -5,7 +5,8 @@
 - A non-approving second review stops the change. On any host, run `flow.py stop C --reason TEXT` for writer `BLOCKED`, wrong contracts, land conflicts or no eligible reviewer. The command records BLOCKED and releases the change's IN_PROGRESS slot leases.
 - Cross-family runs need a known-family roster reviewer (`families`) independent of every writer family. Follow [allocation](#3-allocation-and-limits) for both modes. Await temporarily unavailable eligible reviewers.
 - Never dispatch another model under a recorded `start`, `fix` or `review`. If its model cannot run and cannot be awaited, run `stop` after confirmed end or cancellation (§4).
-- [Re-plan after any stop](../SKILL.md#4-the-loop), using the target's new head after land conflicts. `plan` refuses the stopped id without creating a successor.
+- Retry a failed `submit` or `land` once after recording the reason and what addresses it (`flow.py rule`). If a retry is unjustified or fails, stop the change and ask the owner before continuing.
+- [Re-plan after any stop](../SKILL.md#4-the-loop) only if a recorded change addresses the stop reason. Use the target's new head after land conflicts. `plan` refuses the stopped id without creating a successor. If the successor stops or no re-plan is justified, ask the owner before continuing. Count attempts across IDs and Lead sessions. The [one-fix, two-review limit](review.md#3-one-review-one-fix-round) still applies.
 
 ## 2. What goes to the owner
 
@@ -37,17 +38,17 @@ After each `delegate_task` or host equivalent, record its handle with `cp.py "<s
 
 Before preparing a slot, run `next`, submit finished writer commits, check leases with `cp.py "<state>" show` and run `check.py --strict`. A successful submit records a READY receipt and releases the lease. Use `check.py --reconcile` for crash leftovers and `slots.py release SLOT --reason TEXT` for unowned leases. `start` keeps a slot HEAD or slot branch tip that matches a stopped change's latest submitted commit or recorded stop head on a `stopped/...` branch, which the owner may delete.
 
-An interrupted plan leaves the previous plan in force until the ledger decision is recorded. After that decision, use `check.py --reconcile` to restore an interrupted plan. If you plan a writer completion during `submit`, retry the refused submission.
+The previous plan governs until the ledger records the new plan. Then restore interruptions with `check.py --reconcile`. A writer completion planned during `submit` justifies retrying the refused submission.
 
-Without a change id, `next` lists changes with a contract file or recorded plan. `next --direction` shows the charter path and its first 12 lines and global rulings since the latest charter decision (all if there is no decision). When `charter.md` is missing or differs from the latest charter record, it reports the difference and shows the matching revision path and up to its first 12 lines, or reports that the recorded charter was not found. Use the change's first writer slot, submitted commit, stop reason, rulings and verdict files, including files awaiting a review record, to resume work. `RUN_START` preserves earlier reviews.
+Without a change id, `next` lists contracts and recorded plans. `next --direction` shows the charter path, its first 12 lines and global rulings since the latest charter decision (all without one). If `charter.md` is missing or differs from the record, it flags the mismatch and shows the saved revision path and first 12 lines if available. Resume from the first writer slot, submitted commit, stop reason, rulings and verdict files (including unrecorded verdicts). `RUN_START` preserves earlier reviews.
 
 `report` marks rulings and dismissals when the Lead shares a writer family. Its whole-ledger model runs exclude `--self` builds. Each change's last one-family verdict lists the writer models through that verdict and the dispatched reviewer model. The totals identify a one-family latest run even before a review.
 
 ## 5. Land and promotion refusals
 
-One approved commit descending from the target head is the candidate. Otherwise land merges in the order given. A conflict refusal reports the change and paths and lands nothing. Stop the conflicting change and re-plan against the target's new head.
+One approved commit descending from the target head is the candidate. Otherwise land merges in the order given. A conflict refusal reports the change and paths and lands nothing. Stop the conflicting change and follow [the re-plan guidance](#1-what-stops-a-change).
 
-Gate or promotion refusals leave changes READY. Retry land or stop as directed by the failure. Promotion checks the target allowlist and the exact candidate specified by any required [owner decision](#2-what-goes-to-the-owner). If all changes are already on the target with matching `PROMOTE` rows, retrying land records the land decision without gating or promoting again.
+Gate or promotion refusals leave changes READY. Follow [the retry limits](#1-what-stops-a-change). Promotion checks the target allowlist and the exact candidate specified by any required [owner decision](#2-what-goes-to-the-owner). If all changes are already on the target with matching `PROMOTE` rows, retrying land records the land decision without gating or promoting again.
 
 ## 6. Gate trouble
 
@@ -55,9 +56,9 @@ The gate, promotion and reconciliation wait up to 10800 seconds for the gate loc
 
 The isolated gate stores receipts in `<state>/gates/`. Land reuses a passing receipt for the final candidate tree under the current trusted config and gate command. It runs `slots.py gate` once on that tree if no matching receipt exists, including after a fast-only submit or a change of config, command or tree without a matching receipt. A failing rerun invalidates the previous pass for that key.
 
-Receipts expose `test_count` as an integer or `null` (unknown or provisional). Reuse requires a matching passing receipt with a positive integer count, including receipts that recorded a positive count from the former built-in summary. Receipts with a count error or `unittest_zero_tests: true` are rejected. Adding a pattern changes the config digest. A gate command run with the count regex absent, null or blank fails with `test count unknown: set checks.gate_count_regex`. A zero count fails with `no tests ran`, even when the exit code and success regex pass.
+Receipt `test_count` is an integer or `null` (unknown or provisional). Reuse requires a positive integer count, including one from the former built-in summary. A count error or `unittest_zero_tests: true` prevents reuse. Adding a pattern changes the config digest. An absent, null or blank count regex fails with `test count unknown: set checks.gate_count_regex`. Zero fails with `no tests ran`, even when exit code and success regex pass.
 
-After the gate command runs, its combined output replaces `<state>/logs/gate-<receipt key>.log`. The receipt keeps the last 20 output lines. A failure before launch leaves any previous log for that key in place. An older log of the same name is not evidence of the current failure. On failure with a new log, `slots.py gate` and `flow.py land` print `log: <path>` on stderr before the gate failure. On isolated gate failure, `flow.py submit` prints `gate: <receipt>` on stdout, preceded by `log: <path>` if a new log was written.
+The gate command's combined output replaces `<state>/logs/gate-<receipt key>.log`. The receipt keeps the last 20 lines. Pre-launch failures leave older logs in place. Ignore older logs for the current failure. On failure with a new log, `slots.py gate` and `flow.py land` print `log: <path>` on stderr before the failure. `flow.py submit` prints `gate: <receipt>` on stdout after isolated gate failure, preceded by `log: <path>` if it wrote a new log.
 
 A log-write `OSError` fails the gate and appears among the failure reasons. There is no `log:` line and any previous log for that key stays in place. The receipt's `setup_error` records the log-write error, or the subsequent setup error if both occur.
 

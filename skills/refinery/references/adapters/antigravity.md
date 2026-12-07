@@ -2,7 +2,7 @@
 
 ## 1. Detection & Discovery (Priority 5)
 - Match when `invoke_subagent` is present and `orchestrator_capabilities` (including deferred lookup / ACP env) is absent and Paseo `create_agent` is absent.
-- Antigravity discovers skills natively from `.agents/skills/*/SKILL.md` (or global `~/.gemini/config/`). Because Antigravity does not enforce `disable-model-invocation: true` in frontmatter, rely on the explicit-invocation `description` guard.
+- Antigravity discovers `*/SKILL.md` under workspace `.agents/skills/` and global `~/.gemini/config/skills/`. Use the explicit-invocation `description` guard because Antigravity ignores `disable-model-invocation: true`.
 
 ## 2. Workspace Isolation Discipline
 - Always pass `Workspace: "inherit"` to `invoke_subagent` so subagents access the prepared manual Git worktree slots on disk without creating unmanaged `"branch"` or `"share"` workspaces that bypass `slots.py` and `QUEUE.json` leases.

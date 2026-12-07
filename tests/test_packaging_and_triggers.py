@@ -389,8 +389,12 @@ class TestPackagingAndTriggers(unittest.TestCase):
             headings = [line for line in f.read().splitlines() if line.startswith('## [')]
         if headings[:1] == ['## [Unreleased]']:
             headings = headings[1:]
-        self.assertGreaterEqual(len(headings), 2, 'CHANGELOG.md needs at least two release headings')
-        self.assertEqual(headings[:2], ['## [4.0.0] - 2026-12-07', '## [3.0.0] - 2026-12-06'])
+        self.assertGreaterEqual(len(headings), 3, 'CHANGELOG.md needs at least three release headings')
+        self.assertEqual(headings[:3], [
+            '## [4.0.1] - 2026-12-07',
+            '## [4.0.0] - 2026-12-07',
+            '## [3.0.0] - 2026-12-06',
+        ])
         for heading in headings:
             m = re.fullmatch(r'## \[\d+\.\d+\.\d+\] - (\d{4}-\d{2}-\d{2})', heading)
             self.assertIsNotNone(m, f'release heading without a date in the form "## [x.y.z] - YYYY-MM-DD": {heading!r}')

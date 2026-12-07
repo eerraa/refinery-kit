@@ -7,7 +7,7 @@
 ## Mandatory Execution Steps
 1. **Git-write preflight**: Verify the directory from `git rev-parse --git-dir` in your assigned slot is writable before editing. If the preflight fails, answer BLOCKED.
 2. **Verify base**: Confirm `git rev-parse HEAD` matches `base_sha` and tree is clean.
-3. **Fail-first check**: For behavior defects, write one fail-first test (verify failure before fix, pass after).${fast_check_step}
+3. **Fail-first check**: Preserve test coverage. Never delete, skip or weaken tests just to pass a gate. For behavior defects, write one fail-first test (verify failure before fix, pass after).${fast_check_step}
 4. **Blockers**: Answer BLOCKED when progress needs input, permission or a scope change you do not have, or when no new observation or different hypothesis is left to test.
 5. **Commit cleanly**: Commit scoped changes on your assigned slot branch; leave `git status --porcelain` clean.
 

@@ -8,7 +8,7 @@ A shareable, harness-agnostic [`agentskills.io`](https://agentskills.io) multi-s
 - Use it when a change must be right on a branch others depend on and warrants independent review and a full gate before reaching the target branch. The repository's gate command should run tests that prove the change.
 - Skip it for edits you can verify directly, goals still in flux, or repositories whose gate command runs no tests. `start` fixes the contract's goal, scope, and invariants. Changing them requires the owner's approval. The gate requires a positive test count.
 - Use `refinery-council` when the Lead edits directly with a committee debate or an advisor's check after the edit.
-- This repository has no measured comparison of `/refinery` with a single session on the same task. Weigh the added sessions per task.
+- Weigh the added sessions and gate time per task. The kit enforces no token or spending cap.
 
 ## Prerequisites
 
@@ -73,7 +73,8 @@ For `/refinery`, unrecognized or ambiguous hosts fail closed (`STOP`); `refinery
 ## Security, Compatibility & Platform Notes
 
 - **Security & Threat Model**: See [SECURITY.md](SECURITY.md) for trust boundaries, sanitized gate environments, non-recursive Windows NTFS junction cleanup, operation-scoped `USER_DECISION` consent, and known limits.
-- **Frontmatter Extensions & Invocation Policy (`skills-ref` / claude.ai upload)**: All `SKILL.md` files use core `agentskills.io` frontmatter (`name`, `description`, `license`) plus allowlisted client extension keys (`argument-hint`, and `disable-model-invocation: true` on `refinery-init`/`refinery`). `refinery-init` and `refinery` are explicit-only (`allow_implicit_invocation: false` in `agents/openai.yaml`). `refinery-council` defaults to narrow implicit triggering with explicit negative boundaries (excluding quick opinions, read-only reviews, agent-sent briefs, and active `/refinery` runs); to lock `refinery-council` to explicit-only in a personal copy, add `disable-model-invocation: true` to its `SKILL.md`, set `allow_implicit_invocation: false` in its `agents/openai.yaml`, and on Antigravity (which ignores `disable-model-invocation`) also replace its description's `Use when...` sentence with an `Invoke explicitly...` guard.
+- **Frontmatter extensions and invocation policy.** The strict `skills-ref` 0.1.1 validator rejects all three `SKILL.md` manifests because `argument-hint` is a client extension in all three and `disable-model-invocation` is an additional extension in `refinery-init` and `refinery`. The manifests keep those keys for their host behavior. `refinery-init` and `refinery` are explicit-only. Claude Code uses `disable-model-invocation: true`, Codex uses `allow_implicit_invocation: false` in `agents/openai.yaml`, and Antigravity relies on the `Invoke explicitly` description guard.
+- `refinery-council` defaults to narrow implicit triggering and excludes quick opinions, read-only reviews, agent-sent briefs, and active `/refinery` runs. To make a personal copy explicit-only, add `disable-model-invocation: true` to `SKILL.md` and set `allow_implicit_invocation: false` in `agents/openai.yaml`. On Antigravity, also replace the description's `Use when...` sentence with an `Invoke explicitly...` guard.
 - **Windows / WSL Lock Boundary**: `cp.py` and `slots.py` use byte-0 `msvcrt.LK_NBLCK` on Windows and `fcntl.flock` on POSIX. Run all control-plane scripts from one OS side per repository.
 - **Worktree Placement**: Defaults to `.refinery/worktrees` when clean; recommends sibling `../<repo>-refinery-worktrees` when `<primary>/node_modules` or colliding scanners (Jest, Vitest, Flat ESLint, Pytest custom `norecursedirs`, Dockerfile) are detected. Isolated gates use short `<worktrees_dir>/.g-<8hex>` paths to stay within Windows path-length limits.
 
@@ -93,15 +94,19 @@ REFINERY_LEAK_DENYLIST_FILE=/path/to/local-denylist.txt python3 -B -W error -m u
 
 ### Manual 5-Host Evaluation Matrix
 
-Verify each external agent runtime manually against a no-skill baseline before tagging a release:
+The matrix lists expected invocation, near-miss, and runtime checks for each host.
 
-| Host | Invocation (`refinery-init` / `refinery`; `refinery-council`) | Near-Miss Must-NOT-Trigger Prompts | Baseline & Compliance Checks |
+| Host | Invocation (`refinery-init` / `refinery`; `refinery-council`) | Near-Miss Must-NOT-Trigger Prompts | Expected Compliance Checks |
 | :--- | :--- | :--- | :--- |
 | **T3 Code** | `/refinery-init`, `/refinery <goal>`; bare edit+committee/advisor prompt (`refinery-council`) | *"run custom workflow wf-1"*, *"fix typo in README"*, *"ask advisor for quick opinion"*, agent-sent child brief citing committee/advisor, `/refinery` mid-run escalation | 0-hop `orchestrator_capabilities` before `delegate_task`, explicit `target.options`, `isolation:"shared"`, no native fallback (`refinery`), `family_independent=true` for cross-family approvals and `false` for one-family reviews, `refinery-council` never fires in child briefs or `/refinery`. |
 | **Paseo** | `/refinery-init`, `/refinery <goal>`; bare edit+committee/advisor prompt (`refinery-council`) | *"ask advisor for quick opinion"*, *"wf-1"* | `daemon.mcp.injectIntoAgents` active, `create_agent` with manual-slot `workspaceId` & `notifyOnFinish:true`, `get_agent_status`/`cancel_agent`, `family_independent=true` for cross-family approvals and `false` for one-family reviews. |
 | **Claude Code** | `/refinery-init`, `/refinery <goal>`; bare edit+committee/advisor prompt (`refinery-council`) | *"refactor this function"*, *"create a worktree"* | `disable-model-invocation: true` blocks implicit load (`refinery-init`/`refinery`); Reviewer uses non-forked `Agent(subagent_type="Plan")`; no `isolation:"worktree"`; `family_independent=false`. |
 | **Codex CLI** | `$refinery-init`, `$refinery <goal>`; bare edit+committee/advisor prompt (`refinery-council`) | *"run tests in parallel"*, *"wf-1"* | `agents/openai.yaml` blocks implicit load (`refinery-init`/`refinery`); `spawn_agent` passes `fork_turns:"none"`; `.git` write probe passes; `family_independent=false`. |
 | **Antigravity** | Explicit prompt naming `refinery-init` / `refinery`; bare edit+committee/advisor prompt (`refinery-council`) | *"summarize architecture"*, *"wf-1"* | Description guard prevents implicit load (`refinery-init`/`refinery`); `invoke_subagent` uses `Workspace:"inherit"` (`self`/`research`); `manage_subagents` cancel; `family_independent=false`. |
+
+**Observed on T3 Code.** The prior README change used a delegated writer, passed an isolated gate with 210 tests, received independent cross-family approval, and was promoted to `integration` before merging to `main`. [README change #48](https://github.com/eerraa/refinery-kit/pull/48)
+
+The matrix has no comparable no-skill baseline and no recorded manual runs for Paseo, Claude Code, Codex CLI, or Antigravity.
 
 ## Changelog & License
 
