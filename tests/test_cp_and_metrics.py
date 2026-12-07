@@ -656,15 +656,18 @@ class TestRosterFamily(unittest.TestCase):
             *({'schema_version': 2, 'families': t} for t in (
                 None, [], {}, dict(good, unknown=['m02']), dict(good, **{' ': ['m02']}),
                 dict(good, brinel='m02'), dict(good, brinel=['']), dict(good, brinel=[' ']),
-                dict(good, brinel=[None]), dict(good, brinel=[['m02']]),
+                dict(good, brinel=[None]), dict(good, brinel=[['m02']]), dict(good, **{'\ud800': ['m02']}),
             )),
         ):
             with self.subTest(roster=invalid):
                 self.set_roster(invalid)
                 self.assertEqual(self.reader.model_family('m01'), 'unknown')
-        for invalid in (b'{', bytes([255])):
-            self.path.write_bytes(invalid)
-            self.assertEqual(self.reader.model_family('m01'), 'unknown')
+        prefix = b'{"schema_version": 2, "families": {"azurel": ["m01"]}, "ignored": '
+        invalid_constants = [prefix + token + b'}' for token in (b'NaN', b'Infinity', b'-Infinity')]
+        for invalid in (b'{', bytes([255]), *invalid_constants):
+            with self.subTest(data=invalid):
+                self.path.write_bytes(invalid)
+                self.assertEqual(self.reader.model_family('m01'), 'unknown')
         with unittest.mock.patch('builtins.open', side_effect=PermissionError):
             self.assertEqual(self.reader.model_family('m01'), 'unknown')
 
@@ -1475,7 +1478,7 @@ class TestReviewRecordIntegrity(unittest.TestCase):
             {'event': 'DISPATCH', 'ticket': 'TRO', 'task_id': 'w1', 'role': 'implementation', 'model': 'm51', 'family': 'fernal', 'slot': 'w1'},
             {'event': 'RECEIPT', 'ticket': 'TRO', 'task_id': 'w1', 'status': 'READY', 'worker_sha': sha_x},
             {'event': 'DISPATCH', 'ticket': 'TRO', 'task_id': 'ro1', 'role': 'implementation', 'read_only': True, 'model': 'm01', 'family': 'azurel', 'slot': 'w1-readonly'},
-            {'event': 'RECEIPT', 'ticket': 'TRO', 'task_id': 'ro1', 'status': 'OK', 'model': 'm41'},
+            {'event': 'RECEIPT', 'ticket': 'TRO', 'task_id': 'ro1', 'status': 'OK', 'model': 'm41', 'family': 'emberel'},
             {'event': 'DISPATCH', 'ticket': 'TRO', 'task_id': 'r1', 'role': 'review', 'model': 'm02', 'family': 'azurel', 'slot': 'w1-readonly', 'review_sha': sha_x},
             {'event': 'RECEIPT', 'ticket': 'TRO', 'task_id': 'r1', 'status': 'APPROVED'},
         ]

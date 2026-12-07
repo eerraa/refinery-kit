@@ -749,6 +749,8 @@ class TestFlow(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("reviewer's family (unknown)", r.stderr)
         self.assertNotIn('--model must be non-empty', r.stderr)
+        self.assertIn('Use a non-blank model ID', r.stderr)
+        self.assertIn(json.dumps({'families': {'<family-label>': ['<model-id>']}}), r.stderr)
 
         flow = _load('unknown_review', 'flow.py')
         err = io.StringIO()

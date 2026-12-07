@@ -499,7 +499,7 @@ def keep_stopped_tips(primary, spath, slot, rows):
 
 
 def unknown_family_hint(model, path):
-    example = json.dumps({'families': {'<family-label>': [model.strip()]}})
+    example = json.dumps({'families': {'<family-label>': [model.strip() or '<model-id>']}})
     return (f'Use a non-blank model ID and list it under exactly one family label. '
             f'Create or repair the families table in {path}.\n{example}')
 
