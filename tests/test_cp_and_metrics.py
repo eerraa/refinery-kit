@@ -48,7 +48,7 @@ class TestEnforcedControlPlane(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix='refinery-cp-')
         self.addCleanup(lambda: _rmtree_force(self.tmp))
-        use_roster(self, self.tmp)
+        self.roster = use_roster(self, self.tmp)
         self.q_path = os.path.join(self.tmp, 'QUEUE.json')
         self.l_path = os.path.join(self.tmp, 'MERGE_LEDGER.jsonl')
         self.assertEqual(run_tool(CP_PY, self.tmp, 'init').returncode, 0)
@@ -408,6 +408,50 @@ class TestEnforcedControlPlane(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual([line for line in r.stdout.splitlines() if line.startswith('  ')], details)
 
+    def test_report_selects_last_one_family_verdict_and_writer_models_at_that_point(self):
+        repo = Path(self.tmp, 'report')
+        subprocess.run(['git', 'init', '-b', 'main', str(repo)], check=True, capture_output=True)
+        sdir = repo / '.refinery' / 'state'
+        sdir.mkdir(parents=True)
+        ledger = sdir / 'MERGE_LEDGER.jsonl'
+        sha = '1' * 40
+        cross = dict(event='RUN_START', harness='t3-code', review_mode='cross-family')
+        one = dict(cross, harness='test-host')
+        rows = [
+            cross,
+            dict(event='DECISION', flow='plan', ticket='C1'),
+            dict(event='DISPATCH', ticket='C1', task_id='w1', model=' m01 ', role='implementation', read_only=True),
+            dict(event='DISPATCH', ticket='C1', task_id='w2', model='m02', role='implementation'),
+            dict(event='DISPATCH', ticket='C1', task_id='e1', model='m03', role='evidence'),
+            dict(event='DISPATCH', ticket='C1', task_id='x1', model='m04', role='implementation', read_only=True),
+            dict(event='RECEIPT', ticket='C1', task_id='w1', model='m03'),
+            dict(event='RECEIPT', ticket='C1', task_id='e1', model='m04', worker_sha=sha),
+            dict(event='RECEIPT', ticket='C1', task_id='w1', model='m02', worker_sha=sha),
+            dict(event='RECEIPT', ticket='C1', task_id='w2', model='m01'),
+            dict(event='RECEIPT', ticket='C2', task_id='w2', model='m05'),
+            dict(event='DISPATCH', ticket='C1', task_id='r1', role='review', model='m51', review_sha=sha),
+            one,
+            dict(event='REVIEW', ticket='C1', task_id='r1', verdict='REWORK', candidate_sha=sha),
+            cross,
+            dict(event='DISPATCH', ticket='C1', task_id='w3', model='m05', role='implementation'),
+            dict(event='DISPATCH', ticket='C1', task_id='r2', role='review', model='m52', review_sha=sha),
+            dict(event='REVIEW', ticket='C1', task_id='r2', verdict='APPROVED', candidate_sha=sha),
+        ]
+
+        def report(events):
+            ledger.write_text(''.join(json.dumps(row) + '\n' for row in events), encoding='utf-8')
+            result = run_tool(FLOW_PY, '--repo', str(repo), 'report')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.splitlines()
+
+        self.assertEqual(report([]), ['total (whole ledger) changes=0 model_runs=0 median_to_ready=- approved_at_first_review=0'])
+        both = report(rows)
+        self.assertEqual(len(both), 3)
+        self.assertTrue(both[0].startswith('C1 to_ready='))
+        self.assertEqual(both[1], '  one-family review: writer_models=["m01", "m02", "m03"] reviewer_model="m51"')
+        self.assertEqual(both[2], 'total (whole ledger) changes=1 model_runs=0 median_to_ready=- approved_at_first_review=0')
+        self.assertEqual(report([*rows, one]), [*both[:2], both[2] + ' latest_review_mode=one-family'])
+
     def test_cp_records_roster_families(self):
         def event(name, *fields):
             result = run_tool(CP_PY, self.tmp, 'event', name, *fields)
@@ -416,6 +460,7 @@ class TestEnforcedControlPlane(unittest.TestCase):
 
         run = event('RUN_START', 'harness=t3-code', 'lead_model=  m21  ', 'lead_family:={"a":1}')
         self.assertEqual((run['lead_model'], run['lead_family']), ('m21', 'cirrel'))
+        self.assertEqual(run.get('review_mode'), 'cross-family')
         dispatch = ('ticket=T', 'role=implementation', 'slot=w1-readonly')
         for i, supplied in enumerate(('family=spoofed', 'family:={"a":1}')):
             t = f'task_id=t{i}'
@@ -445,6 +490,45 @@ class TestEnforcedControlPlane(unittest.TestCase):
                 self.assertEqual(refused.returncode, 2)
                 self.assertIn(message, refused.stderr)
                 self.assertEqual(Path(self.l_path).read_bytes(), ledger)
+
+    def test_run_start_records_review_mode_from_host_and_roster(self):
+        one_label = {'azurel': ['m01', 'm01']}
+        shapes = (
+            (None, False),
+            (b'{', False),
+            ({'schema_version': 1, 'families': one_label}, False),
+            ({'schema_version': 2}, False),
+            *(({'schema_version': 2, 'families': table}, single) for table, single in (
+                ([], False), ({}, False), ({'azurel': []}, True), (one_label, True),
+                ({'unknown': []}, False), ({'azurel': [None]}, False),
+                ({'azurel': '', 'brinel': []}, False), ({'azurel': [], 'brinel': []}, False),
+            )),
+        )
+        for roster, single in shapes:
+            if roster is None:
+                self.roster.unlink()
+            else:
+                self.roster.write_bytes(roster if isinstance(roster, bytes) else json.dumps(roster).encode('utf-8'))
+            for host in ('t3-code', 'paseo', 'claude-code', 'codex-cli', 'antigravity'):
+                expected = 'cross-family' if host in ('t3-code', 'paseo') and not single else 'one-family'
+                with self.subTest(roster=roster, host=host):
+                    r = run_tool(CP_PY, self.tmp, 'event', 'RUN_START', f'harness={host}', 'lead_model=m01')
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(json.loads(r.stdout)['review_mode'], expected)
+        for supplied in ('review_mode=one-family', 'review_mode:=null', 'review_mode:=false', 'review_mode:=7',
+                         'review_mode:=[]', 'review_mode:={}', 'review_mode.nested=spoofed'):
+            with self.subTest(supplied=supplied):
+                r = run_tool(CP_PY, self.tmp, 'event', 'RUN_START', 'harness=t3-code', 'lead_model=m01', supplied)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(json.loads(r.stdout)['review_mode'], 'cross-family')
+
+        with unittest.mock.patch.object(sys, 'path', [REF_SCRIPTS, *sys.path]):
+            from _state import append_event_locked
+        fields = [('harness', 'claude-code'), ('lead_model', ' ')]
+        with unittest.mock.patch('builtins.open', wraps=open) as opened:
+            run, _ = append_event_locked(self.tmp, 'RUN_START', fields)
+        self.assertNotIn(str(self.roster), [args[0] for args, _ in opened.call_args_list])
+        self.assertEqual((run['lead_family'], run['review_mode']), ('unknown', 'one-family'))
 
     def test_8_review_chain_roster_cross_ticket_and_degraded(self):
         sha1 = '1' * 40
@@ -671,6 +755,34 @@ class TestRosterFamily(unittest.TestCase):
         with unittest.mock.patch('builtins.open', side_effect=PermissionError):
             self.assertEqual(self.reader.model_family('m01'), 'unknown')
 
+    def test_reviewer_models_skip_missing_lists_and_unusable_entries(self):
+        entry = {'model': 'm01'}
+        for version, harnesses in (
+            (1, {'t3-code': {'roles': {'reviewers': [entry]}}}),
+            (2, None), (2, {'paseo': {'roles': {'reviewers': [entry]}}}),
+            (2, {'t3-code': []}), (2, {'t3-code': {'roles': []}}),
+            (2, {'t3-code': {'roles': {'workers': [entry]}}}),
+            (2, {'t3-code': {'roles': {'reviewers': entry}}}),
+            (2, {'t3-code': {'roles': {'reviewers': [None, {}, {'model': 7}, {'model': ' '}, {'provider': 'p01/m01'}]}}}),
+        ):
+            with self.subTest(version=version, harnesses=harnesses):
+                self.set_roster({'schema_version': version, 'harnesses': harnesses})
+                self.assertEqual(self.reader.reviewer_models('t3-code', self.path), [])
+        self.path.write_bytes(b'{')
+        self.assertEqual(self.reader.reviewer_models('t3-code', self.path), [])
+        self.path.unlink()
+        self.assertEqual(self.reader.reviewer_models('t3-code', self.path), [])
+
+    def test_reviewer_models_use_host_field_trim_case_and_first_occurrence(self):
+        entries = [dict(model=' m01 ', provider=' p01/m01 '), dict(model='m02', provider='p02/m01'),
+                   dict(model='m01', provider='p01/m01'), dict(model='M01', provider='P01/m01')]
+        hosts = ('t3-code', 'paseo', 'claude-code', 'codex-cli', 'antigravity')
+        self.set_roster({'schema_version': 2, 'harnesses': {h: {'roles': {'reviewers': entries}} for h in hosts}})
+        for host in hosts:
+            with self.subTest(host=host):
+                expected = ['p01/m01', 'p02/m01', 'P01/m01'] if host == 'paseo' else ['m01', 'm02', 'M01']
+                self.assertEqual(self.reader.reviewer_models(host, self.path), expected)
+
 
 class TestReviewRecordIntegrity(unittest.TestCase):
     def setUp(self):
@@ -841,6 +953,15 @@ class TestReviewRecordIntegrity(unittest.TestCase):
             with self.subTest(row=row):
                 self.assertEqual(self.review._model_field(row), expected)
 
+    def test_review_mode_read_from_stored_run(self):
+        fields = ({}, {'review_mode': 'one-family'}, {'review_mode': 'cross-family'},
+                  *({'review_mode': v} for v in (' one-family ', 'ONE-FAMILY', '', None, False, 7, [], {})))
+        for host in ('t3-code', 'paseo', 'claude-code', 'codex-cli', 'antigravity'):
+            for supplied in fields:
+                with self.subTest(host=host, supplied=supplied):
+                    expected = host in ('t3-code', 'paseo') and supplied.get('review_mode') != 'one-family'
+                    self.assertIs(self.review.run_is_cross_family(dict(harness=host, **supplied)), expected)
+
     def test_a7_degraded_run_anywhere_in_chain_disables_independence(self):
         sha = '8' * 40
         rs_full = {'event': 'RUN_START', 'harness': 't3-code', 'lead_model': 'm01'}
@@ -857,15 +978,37 @@ class TestReviewRecordIntegrity(unittest.TestCase):
             'reviewer_dispatch_degraded': [rs_full, w_disp, w_rcpt, rs_deg, r_disp, rs_full, r_rcpt],
             'reviewer_receipt_degraded': [rs_full, w_disp, w_rcpt, r_disp, rs_deg, r_rcpt, rs_full],
         }
-        for name, prefix in cases.items():
-            with self.subTest(case=name):
-                # Append path under Full latest RUN_START must refuse (and never yield family_independent=true)
-                info_req, err_req = self.review.resolve_review(prefix, 'T1', sha, pending_review=dict(rev), require_full_independence=True)
-                self.assertIsNone(info_req)
-                self.assertIn('family_independent=true', err_req)
-                info_noreq, err_noreq = self.review.resolve_review(prefix, 'T1', sha, pending_review=dict(rev), require_full_independence=False)
-                self.assertIsNone(err_noreq)
-                self.assertFalse(info_noreq['family_independent'])
+        one_family_full_host = dict(rs_full, review_mode='one-family')
+        for name, base_prefix in cases.items():
+            for one_family in (rs_deg, one_family_full_host):
+                prefix = [one_family if row is rs_deg else row for row in base_prefix]
+                with self.subTest(case=name, harness=one_family['harness']):
+                    # A cross-family latest run must refuse an approval from a mixed chain.
+                    info_req, err_req = self.review.resolve_review(prefix, 'T1', sha, pending_review=dict(rev), require_full_independence=True)
+                    self.assertIsNone(info_req)
+                    self.assertIn('family_independent=true', err_req)
+                    info_noreq, err_noreq = self.review.resolve_review(prefix, 'T1', sha, pending_review=dict(rev), require_full_independence=False)
+                    self.assertIsNone(err_noreq)
+                    self.assertFalse(info_noreq['family_independent'])
+                    claimed = dict(rev, family_independent=True)
+                    info, err = self.review.resolve_review(prefix, 'T1', sha, pending_review=claimed, require_full_independence=False)
+                    self.assertIsNone(info)
+                    self.assertIn('refused forged family_independent=true', err)
+
+    def test_cross_family_approval_survives_later_one_family_run_on_full_host(self):
+        sha = '8' * 40
+        rows = [
+            dict(event='RUN_START', harness='paseo', lead_model='p01/m01', review_mode='cross-family'),
+            dict(event='DISPATCH', ticket='T1', task_id='w1', role='implementation', model='p01/m01', family='azurel'),
+            dict(event='RECEIPT', ticket='T1', task_id='w1', worker_sha=sha),
+            dict(event='DISPATCH', ticket='T1', task_id='r1', role='review', model='p02/m01', family='brinel', review_sha=sha),
+            dict(event='RECEIPT', ticket='T1', task_id='r1', status='APPROVED'),
+            dict(event='REVIEW', ticket='T1', task_id='r1', candidate_sha=sha, verdict='APPROVED', family_independent=True),
+            dict(event='RUN_START', harness='paseo', lead_model='p01/m01', review_mode='one-family'),
+        ]
+        info, err = self.review.resolve_review(rows, 'T1', sha)
+        self.assertIsNone(err)
+        self.assertTrue(info['family_independent'])
 
     def test_rb_b1_b2_b3_b4_author_union_and_evidence_role(self):
         sha1 = '9' * 40

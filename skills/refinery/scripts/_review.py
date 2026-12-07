@@ -80,8 +80,9 @@ def active_run_slice(rows):
     return None, []
 
 
-def _run_is_full(rs):
-    return (rs.get('harness') or '').strip() in FULL_HARNESSES
+def run_is_cross_family(rs):
+    harness = ((rs or {}).get('harness') or '').strip()
+    return harness in FULL_HARNESSES and rs.get('review_mode') != 'one-family'
 
 
 def _safe_repr(val):
@@ -96,18 +97,18 @@ def _json_id_eq(a, b):
     return a is not None and b is not None and a == b
 
 
-def writer_families(rows, ticket):
-    """Return the set of model families from every writing round of ticket.
+def _writer_values(rows, ticket, value):
+    """Return values by ledger index and whether a writing round supplied no value.
 
     Includes every non-read-only writer-role DISPATCH (and paired RECEIPTs), plus any
     read_only writer-role DISPATCH once a paired RECEIPT names a full 40-hex worker_sha.
     """
     if not isinstance(ticket, str) or not ticket.strip():
-        return set()
-    fams = set()
+        return {}, False
+    values = {}
     latest_disp = {}
     disps = []
-    for r in rows:
+    for i, r in enumerate(rows):
         if not isinstance(r, dict) or not _json_id_eq(r.get('ticket'), ticket):
             continue
         ev = r.get('event')
@@ -115,15 +116,16 @@ def writer_families(rows, ticket):
             is_writer_role = role_kind(r.get('role')) not in NON_AUTHOR_ROLES
             tid = r.get('task_id')
             if is_writer_role and not r.get('read_only'):
-                fam = _model_field(r)
+                model_value = value(r)
                 idx = len(disps)
-                disps.append(fam is not None)
-                if fam is not None:
-                    fams.add(fam)
+                disps.append(model_value is not None)
+                if model_value is not None:
+                    values[i] = model_value
                 if isinstance(tid, str):
                     latest_disp[tid] = ('writer', idx)
             elif is_writer_role and isinstance(tid, str):
-                latest_disp[tid] = ('ro_writer', _model_field(r), [])
+                model_value = value(r)
+                latest_disp[tid] = ('ro_writer', {} if model_value is None else {i: model_value})
             elif isinstance(tid, str):
                 latest_disp[tid] = ('non_writer', None)
         elif ev == 'RECEIPT':
@@ -132,31 +134,42 @@ def writer_families(rows, ticket):
                 entry = latest_disp[tid]
                 if entry[0] == 'writer':
                     idx = entry[1]
-                    fam = _model_field(r)
-                    if fam is not None:
-                        fams.add(fam)
+                    model_value = value(r)
+                    if model_value is not None:
+                        values[i] = model_value
                         disps[idx] = True
                 elif entry[0] == 'ro_writer':
-                    disp_fam, prior_fams = entry[1], entry[2]
-                    fam = _model_field(r)
+                    prior = entry[1]
+                    model_value = value(r)
+                    if model_value is not None:
+                        prior[i] = model_value
                     if is_full_sha(r.get('worker_sha')):
                         idx = len(disps)
-                        has_model = disp_fam is not None
-                        if disp_fam is not None:
-                            fams.add(disp_fam)
-                        for pf in prior_fams:
-                            fams.add(pf)
-                            has_model = True
-                        if fam is not None:
-                            fams.add(fam)
-                            has_model = True
-                        disps.append(has_model)
+                        values.update(prior)
+                        disps.append(bool(prior))
                         latest_disp[tid] = ('writer', idx)
-                    elif fam is not None:
-                        prior_fams.append(fam)
-    if any(not has_model for has_model in disps):
+    return values, not all(disps)
+
+
+def writer_families(rows, ticket):
+    """Return the set of model families from every writing round of ticket."""
+    values, missing = _writer_values(rows, ticket, _model_field)
+    fams = set(values.values())
+    if missing:
         fams.add('unknown')
     return fams
+
+
+def writer_models(rows, ticket):
+    """Return distinct non-blank writer model strings in ledger order."""
+    def model_text(row):
+        model = row.get('model')
+        if not isinstance(model, str):
+            return None
+        return model.strip() or None
+
+    values, _ = _writer_values(rows, ticket, model_text)
+    return list(dict.fromkeys(values[i] for i in sorted(values)))
 
 
 def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, require_full_independence=True):
@@ -330,7 +343,7 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
         return None, f'REVIEW APPROVED requires reviewer RECEIPT status=APPROVED (got {raw_status!r})'
     chain_runs.append(gov_run[rev_disp_idx])
     chain_runs.append(gov_run[rev_rcpt_idx])
-    chain_all_full = all(_run_is_full(rs) for rs in chain_runs)
+    chain_all_full = all(run_is_cross_family(rs) for rs in chain_runs)
     rd_fam = _model_field(rev_disp)
     rr_fam = _model_field(rev_rcpt)
     reviewer_family = rr_fam if rr_fam is not None else (rd_fam if rd_fam is not None else 'unknown')
@@ -366,13 +379,14 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
             f'({author_part}, reviewer_family={reviewer_family!r})'
         )
 
+    latest_cross_family = run_is_cross_family(latest_rs)
     if (
         require_full_independence
         and verdict == 'APPROVED'
-        and (harness in FULL_HARNESSES or latest_harness in FULL_HARNESSES)
+        and (run_is_cross_family(review_rs) or latest_cross_family)
         and not computed_indep
     ):
-        req_harness = latest_harness if latest_harness in FULL_HARNESSES else harness
+        req_harness = latest_harness if latest_cross_family else harness
         author_part = (
             f'author={author_family!r}'
             if len(author_families) == 1

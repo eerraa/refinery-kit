@@ -8,3 +8,7 @@
 ## 2. ACP fallback (when MCP tools are absent but `T3_ACP_MCP_*` is set)
 - Windows (PowerShell): `'{}' | & $env:T3_ACP_MCP_CALL orchestrator_capabilities -` (escape non-ASCII as `\uXXXX`).
 - POSIX: `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call orchestrator_capabilities '{}'`.
+
+## 3. One-family review
+
+Use the [one-family reviewer selection](../escalation.md#3-allocation-and-limits) and dispatch with [SKILL.md §2 rules 5 and 6](../../SKILL.md#2-t3-code-rules).

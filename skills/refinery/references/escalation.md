@@ -3,7 +3,7 @@
 ## 1. What stops a change
 
 - A non-approving second review stops the change. On any host, run `flow.py stop C --reason TEXT` for writer `BLOCKED`, wrong contracts, land conflicts or no eligible reviewer. The command records BLOCKED and releases the change's IN_PROGRESS slot leases.
-- Full hosts need a known-family roster reviewer (`families`) independent of every writer family. See [degraded eligibility](../SKILL.md#hard-invariants-never). Await temporarily unavailable eligible reviewers.
+- Cross-family runs need a known-family roster reviewer (`families`) independent of every writer family. Follow [allocation](#3-allocation-and-limits) for both modes. Await temporarily unavailable eligible reviewers.
 - Never dispatch another model under a recorded `start`, `fix` or `review`. If its model cannot run and cannot be awaited, run `stop` after confirmed end or cancellation (§4).
 - [Re-plan after any stop](../SKILL.md#4-the-loop), using the target's new head after land conflicts. `plan` refuses the stopped id without creating a successor.
 
@@ -17,10 +17,14 @@ Use `cp.py "<state>" event USER_DECISION decision=APPROVE action=<action> <field
 
 ## 3. Allocation and limits
 
-- **Roster (Full hosts)**: Follow roster priority, leaving an eligible reviewer. Use only `reviewers` with checked reviews, spanning at least two families.
-- **Review (Full hosts)**: In `SUBMITTED`, take the first available [eligible reviewer](#1-what-stops-a-change). In `REVIEWING`, recover, await or retry the recorded review and model (§4).
+- **Mode**: [`RUN_START`](../SKILL.md#3-start-of-a-run) fixes the mode for the run. A Full host uses one-family mode if the schema 2 roster has a usable `families` table with exactly one label, even with an empty member list. An absent roster, an unusable table, zero labels or multiple labels means cross-family. On a Full host, the exact recorded `one-family` or `cross-family` value governs. An absent or other value means cross-family. Degraded hosts always run one-family.
+- **Roster**: Use checked reviewers in both modes.
+- **Cross-family allocation**: Stop if the host has only one configured family and report the lack of a cross-family reviewer. Keep at least two reviewer families, exclude unmapped models and follow roster priority. Take the first available known-family `workers` entry leaving an eligible reviewer. A `--self` start needs a known recorded Lead family.
+- **Cross-family review**: In `SUBMITTED`, take the first available [eligible reviewer](#1-what-stops-a-change) from `reviewers`. Check every writer family. When the first reviewer cannot run, route changes whose writer families all differ from the next reviewer's there. Other changes wait in `SUBMITTED`.
+- **One-family review**: In `SUBMITTED`, use the first roster reviewer for this host whose model differs from every writer model of the change. Compare trimmed, case-sensitive strings across rounds, including `--self` builds. Await that reviewer if temporarily unavailable. If no listed reviewer qualifies, a writer's model may review in a fresh context. Apply the same rule to the second review.
+- **Recorded review**: In `REVIEWING`, recover, await or retry the recorded review and model (§4).
 - **Writer unavailable**: Follow §4 before stopping. Draft from the stopped contract without partial code. [Re-plan](#1-what-stops-a-change) for the next writer in roster order.
-- **Fix**: Keep start's slot and mode. Before recording `fix`, optionally use the next available same-family writer in roster order. On Full hosts another family requires a reviewer independent of both writer families. Wait if neither is available (e.g., the other of two families reviews). Keep the recorded `fix` model. A `--self` writer never switches.
+- **Fix**: Keep start's slot and mode. Before recording `fix`, optionally use the next available same-family writer in roster order. In a cross-family run another family requires a reviewer independent of both writer families. Wait if neither is available (e.g., the other of two families reviews). Keep the recorded `fix` model. A `--self` writer never switches.
 - **Handover**: The Lead hands over to a new session (`RUN_START`) when unable to continue. Resume via §4 after usage limits or provider errors. Retry once available.
 
 ## 4. Restart
@@ -37,7 +41,7 @@ An interrupted plan leaves the previous plan in force until the ledger decision 
 
 Without a change id, `next` lists changes with a contract file or recorded plan. `next --direction` shows the charter path and its first 12 lines and global rulings since the latest charter decision (all if there is no decision). When `charter.md` is missing or differs from the latest charter record, it reports the difference and shows the matching revision path and up to its first 12 lines, or reports that the recorded charter was not found. Use the change's first writer slot, submitted commit, stop reason, rulings and verdict files, including files awaiting a review record, to resume work. `RUN_START` preserves earlier reviews.
 
-`report` marks rulings and dismissals when the Lead shares a writer family. Its whole-ledger model runs exclude `--self` builds.
+`report` marks rulings and dismissals when the Lead shares a writer family. Its whole-ledger model runs exclude `--self` builds. Each change's last one-family verdict lists the writer models through that verdict and the dispatched reviewer model. The totals identify a one-family latest run even before a review.
 
 ## 5. Land and promotion refusals
 

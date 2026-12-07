@@ -43,9 +43,10 @@ from _git import (  # noqa: E402
 )
 from _proc import build_command_argv, run_managed_process, sanitize_gate_env  # noqa: E402
 from _review import (  # noqa: E402
-    FULL_HARNESSES, POS_DECISIONS, active_run_slice, is_full_sha, resolve_review, role_kind, sha_eq, writer_families,
+    POS_DECISIONS, active_run_slice, is_full_sha, resolve_review, role_kind, run_is_cross_family, sha_eq,
+    writer_families, writer_models,
 )
-from _roster import model_family, roster_path  # noqa: E402
+from _roster import model_family, reviewer_models, roster_path  # noqa: E402
 from _state import (  # noqa: E402
     append_event_unlocked,
     iter_ledger_unlocked,
@@ -583,8 +584,7 @@ def writer_round(a, primary, sdir, verb):
         slot_names = configured_slots(cfg)
         if a.slot not in slot_names:
             fail(f'refused: slot {a.slot!r} is not in configured worker slots {slot_names}')
-        harness = run.get('harness')
-        if verb == 'start' and a.self and isinstance(harness, str) and harness.strip() in FULL_HARNESSES:
+        if verb == 'start' and a.self and isinstance(run.get('harness'), str) and run_is_cross_family(run):
             lead_family = run.get('lead_family')
             if not isinstance(lead_family, str) or lead_family == 'unknown':
                 fail("refused: on a Full host the Lead's recorded family must be known. "
@@ -848,9 +848,10 @@ def cmd_review(a, primary, sdir):
         s = expect(rows, a.change, ('SUBMITTED',))
         cpath, c = load_contract(sdir, a.change, s)
         task = new_task(rows, a.task_id or f"{a.change}-r{s['reviews'] + 1}")
-        full = ((active_run_slice(rows)[0] or {}).get('harness') or '').strip() in FULL_HARNESSES
+        run, _ = active_run_slice(rows)
+        cross_family = run_is_cross_family(run)
         fam = None
-        if full:
+        if cross_family:
             path = roster_path()
             fam = model_family(a.model, path)
             writers = writer_families(rows, a.change)
@@ -863,6 +864,15 @@ def cmd_review(a, primary, sdir):
         asked = s['failed'] + s['findings'] if s['reviews'] else [k['id'] for k in c['criteria'] if k['by'] == 'review']
         if not text(a.model) or not asked:
             fail('refused: --model must be non-empty and the review must have criteria to ask')
+        harness = ((run or {}).get('harness') or '').strip()
+        if not cross_family and harness:
+            path = roster_path()
+            reviewers = reviewer_models(harness, path)
+            writers = set(writer_models(rows, a.change))
+            if a.model.strip() in writers:
+                alternate = next((model for model in reviewers if model not in writers), None)
+                if alternate is not None:
+                    fail(f"refused: --model matches a writer's model; use reviewer {alternate!r} from the roster at {path}")
         prev = s['review']['review_sha'] if s['reviews'] else None
         fpath = stored(sdir, 'findings', s['review']['task_id']) if s['findings'] else None
         brief = write_brief(sdir, task, review_brief(primary, sdir, cpath, a.change, task, s['sha'], s['first']['base_sha'], prev, asked,
@@ -1306,6 +1316,23 @@ def cmd_report(a, primary, sdir):
     rows = iter_ledger_unlocked(sdir)
     names, ready, first, runs = planned(sdir, rows), [], 0, 0
     global_lines, change_lines = lead_rulings(rows)
+    one_family = False
+    dispatches, one_family_verdicts = {}, {}
+    for i, row in enumerate(rows):
+        event = row.get('event')
+        task = row.get('task_id')
+        ticket = row.get('ticket')
+        if event == 'RUN_START':
+            harness = row.get('harness')
+            one_family = isinstance(harness, str) and bool(harness.strip()) and not run_is_cross_family(row)
+        elif event == 'DISPATCH' and isinstance(task, str):
+            dispatches[task] = row
+        elif event == 'REVIEW' and one_family and isinstance(ticket, str):
+            dispatch = dispatches.get(task) if isinstance(task, str) else None
+            model = None
+            if dispatch and dispatch.get('ticket') == ticket and role_kind(dispatch.get('role')) == 'review':
+                model = dispatch.get('model')
+            one_family_verdicts[ticket] = i, model
     for n in names:
         s = derive(rows, n)
         t0 = (s['first'] or {}).get('ts')
@@ -1316,6 +1343,10 @@ def cmd_report(a, primary, sdir):
         to = {k: '-' if v is None else f'{v}m' for k, v in m.items()}
         print(f"{n} to_ready={to['READY']} to_promoted={to['PROMOTED']} builds={s['builds']} reviews={s['reviews']} "
               f"fix_round={'yes' if s['builds'] > 1 else 'no'} state={s['state'] or 'UNPLANNED'}")
+        if n in one_family_verdicts:
+            i, reviewer = one_family_verdicts[n]
+            print(f'  one-family review: writer_models={json.dumps(writer_models(rows[:i], n))} '
+                  f'reviewer_model={json.dumps(reviewer)}')
         for i in s['verdicts']:
             task = rows[i].get('task_id')
             if not task:
@@ -1343,7 +1374,9 @@ def cmd_report(a, primary, sdir):
     for line in global_lines:
         print(line)
     median = f'{statistics.median(ready):g}m' if ready else '-'
-    print(f'total (whole ledger) changes={len(names)} model_runs={runs} median_to_ready={median} approved_at_first_review={first}')
+    mode_suffix = ' latest_review_mode=one-family' if one_family else ''
+    print(f'total (whole ledger) changes={len(names)} model_runs={runs} median_to_ready={median} '
+          f'approved_at_first_review={first}{mode_suffix}')
     return 0
 
 

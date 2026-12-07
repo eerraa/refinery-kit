@@ -15,13 +15,13 @@ Run `<skill-dir>/scripts/*.py` with `python3` (`py -3` on Windows). `<state>` is
 - **Lead context**: A Lead session spanning several changes holds no per-change detail: never edit tracked files, author commits, or read multi-KB logs or diffs; read the charter, `flow.py next` and short receipts.
 - **Lead builds**: Self-build only with `flow.py start --self`, ending the session when promoted or stopped.
 - **Promotion**: Promote only with `flow.py land` or `slots.py promote`, which load trusted governance (committed in team mode, primary disk in private mode). A protected target needs the owner's `USER_DECISION decision=APPROVE action=promote-protected candidate_sha=<sha>`; a `.refinery/` change needs `action=governance-change` and `--allow-governance-change`.
-- **Degraded-mode honesty**: On single-family (Degraded) hosts reviews record `family_independent=false`: state this at `RUN_START` and close. Use a fresh read-only subagent, never the Lead or a writer of the change.
+- **Review**: One-family runs are supported (`family_independent=false`). State the mode at `RUN_START` and close. Both modes use a checked, fresh read-only subagent, never the Lead or a writer of the change. Follow [reviewer allocation](references/escalation.md#3-allocation-and-limits).
 - Never invoke `refinery-council` during a run or create harness-managed worktrees.
 
 ## 1. Harness detection (fail-closed)
-The first matching row wins; never fall back. Read only the matched adapter.
+The first matching row wins; never fall back. Read only the matched adapter. `RUN_START` fixes review mode (§3).
 
-|Priority|Target (`harness`)|Mode|Signal|Adapter|
+|Priority|Target (`harness`)|Host kind|Signal|Adapter|
 |:-:|:--|:--|:--|:--|
 |1|T3 Code (`t3-code`)|Full|`orchestrator_capabilities` (try one deferred tool lookup first) or `T3_ACP_MCP_CALL` / `T3_ACP_MCP_NODE` set; NEVER match `delegate_task` alone|§2; [t3-code.md](references/adapters/t3-code.md) only if the roster or required role arrays are missing or the host's MCP tools are absent|
 |2|Paseo (`paseo`)|Full|`create_agent` with `get_agent_status` / `cancel_agent`|[paseo.md](references/adapters/paseo.md)|
@@ -32,9 +32,9 @@ The first matching row wins; never fall back. Read only the matched adapter.
 
 ## 2. T3 Code rules
 1. Call `orchestrator_capabilities` once per thread before the first `delegate_task`; its `models` lists are short (`omittedModels`), so only a `delegate_task` error makes a roster model unavailable.
-2. Roster: `$REFINERY_USER_CONFIG`, else `~/.config/refinery/roster.json` ([sample roster](assets/sample-roster.json)); schema 2 `harnesses.<harness>.roles` has priority-ordered `workers` and `reviewers` (`reviewers` holds checked models from ≥2 families). Pass `model` verbatim as `--model`. The `families` table gives model families. `unknown` never qualifies.
-3. Writer: first available known-family `workers` entry leaving an eligible reviewer; reviewer in `SUBMITTED`: first available `reviewers` entry whose family differs from every writer's. Allocation, waiting and limits: [references/escalation.md](references/escalation.md).
-4. Missing roster or role arrays: never pick roles yourself. List every `canRunChildTask: true` provider's models and option keys. Report `omittedModels` counts. Ask for each model's family and `workers`/`reviewers` order. Mark unmapped ids ineligible. Show path and draft JSON with both. Write only after approval.
+2. Roster: `$REFINERY_USER_CONFIG`, else `~/.config/refinery/roster.json` ([sample roster](assets/sample-roster.json)); schema 2 `harnesses.<harness>.roles` has priority-ordered `workers` and `reviewers`. Pass `model` verbatim as `--model`. The `families` table gives model families. In cross-family runs, `reviewers` holds checked models from ≥2 families and `unknown` never qualifies.
+3. In cross-family runs, choose the first available known-family `workers` entry leaving an eligible reviewer and, in `SUBMITTED`, the first available `reviewers` entry whose family differs from every writer's. See [allocation, waiting and limits](references/escalation.md#3-allocation-and-limits).
+4. Missing roster or role arrays: never pick roles yourself. List every `canRunChildTask: true` provider's models and option keys. Report `omittedModels` counts. Ask for each model's family and `workers`/`reviewers` order. Mark unmapped ids ineligible for cross-family runs. Show path and draft JSON with both. Write only after approval.
 5. `delegate_task` with `mode: "async"`, `isolation: "shared"`, `role` `implementation` or `review`, the entry's `providerInstanceId` and `model`, and `target.options` as an object (`{}` clears; never omit; convert legacy option arrays to objects); omit `runtimeMode`; `delegate_task` takes no `cwd`. Task names the brief (which names the slot).
 6. Every review is a fresh `delegate_task`, never `t3_thread_send`; never `t3_thread_send` to a top-level thread without `t3_thread_read` in the same turn.
 7. Never poll `task_status`; cancel unneeded runs with `task_cancel(taskId)`.
@@ -43,7 +43,7 @@ The first matching row wins; never fall back. Read only the matched adapter.
 
 ## 3. Start of a run
 1. Preflight: `slots.py --repo "<repo>" init`, then `check.py --repo "<repo>" --strict`; fix errors (torn ledger line, leftover gate worktree or pending journal: `check.py --reconcile`).
-2. Before the first change: `cp.py "<state>" event RUN_START harness=<harness> lead_model="<model>" goal="<goal>"`.
+2. Before the first change: `cp.py "<state>" event RUN_START harness=<harness> lead_model="<model>" goal="<goal>"`. Full hosts run one-family with a usable one-label `families` table, cross-family otherwise. Degraded hosts always run one-family.
 3. Record the run's charter (goal, limits, priorities; at most 16 KB): `flow.py charter FILE`. Put standing decisions and active and superseded requirements in the first lines. Record it again when they change.
 
 ## 4. The loop

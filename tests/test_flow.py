@@ -482,9 +482,10 @@ class TestFlow(unittest.TestCase):
     # A2
 
     def test_flow_records_roster_families(self):
-        self.roster.write_text(json.dumps({'schema_version': 2, 'families': {'azurel': ['m01']}}), encoding='utf-8')
+        self.roster.write_text(json.dumps({'schema_version': 2, 'families': {'azurel': ['m01'], 'brinel': []}}), encoding='utf-8')
         self.ok(run_py(CP_PY, self.sdir, 'event', 'RUN_START', 'harness=t3-code', 'lead_model=m01'))
         self.assertEqual(self.rows()[-1]['lead_family'], 'azurel')
+        self.assertEqual(self.rows()[-1]['review_mode'], 'cross-family')
         self.plan()
         self.ok(self.flow('start', 'C1', '--slot', 'w1', '--base', 'main', '--self'))
         self.assertEqual(self.rows()[-1]['family'], 'azurel')
@@ -847,8 +848,31 @@ class TestFlow(unittest.TestCase):
         self.assertIn(json.dumps({'families': {'<family-label>': [model]}}), err.getvalue())
         self.assertEqual(self.snap(), before)
 
-        # The family rule is for Full hosts: under a degraded host the same family may review.
+        # The family rule is for cross-family runs. Check criteria before reading the one-family reviewer list.
         self.ok(run_py(CP_PY, self.sdir, 'event', 'RUN_START', 'harness=claude-code', 'lead_model=m01', 'goal=degraded'))
+        err = io.StringIO()
+        args = argparse.Namespace(change='C1', model=WRITER, task_id=None)
+        with (mock.patch.object(flow, 'load_contract', return_value=(None, {'criteria': []})),
+              mock.patch.object(flow, 'reviewer_models', side_effect=AssertionError('unexpected roster read')),
+              redirect_stderr(err)):
+            with self.assertRaises(SystemExit) as refused:
+                flow.cmd_review(args, self.repo, self.sdir)
+        self.assertEqual(refused.exception.code, 2)
+        self.assertIn('the review must have criteria to ask', err.getvalue())
+
+        roster = json.loads(self.roster.read_text(encoding='utf-8'))
+        roster['harnesses'] = {'test-host': {'roles': {'reviewers': [{'model': REVIEWER}]}}}
+        self.roster.write_text(json.dumps(roster), encoding='utf-8')
+        rows = self.rows() + [dict(event='RUN_START', harness='test-host', lead_model='m01', review_mode='cross-family')]
+        err = io.StringIO()
+        before = self.snap()
+        with mock.patch.object(flow, 'iter_ledger_unlocked', return_value=rows), redirect_stderr(err):
+            with self.assertRaises(SystemExit) as refused:
+                flow.cmd_review(args, self.repo, self.sdir)
+        self.assertEqual(refused.exception.code, 2)
+        self.assertIn(f'use reviewer {REVIEWER!r}', err.getvalue())
+        self.assertEqual(self.snap(), before)
+
         r = self.ok(self.flow('review', 'C1', '--model', 'm52'))
         task, brief = r.stdout.splitlines()
         self.assertEqual(task, 'C1-r1')

@@ -120,6 +120,92 @@ class TestFlowLand(unittest.TestCase):
         self.ok(self.flow('start', 'C1', '--slot', 'w1', '--base', 'main', '--self'))
         self.assertEqual((self.rows()[-1]['flow'], self.rows()[-1]['family']), ('start', 'unknown'))
 
+    def test_one_family_full_hosts_review_both_rounds_and_promote(self):
+        def roster(host, reviewers, families):
+            self.roster.write_text(json.dumps({
+                'schema_version': 2, 'families': families,
+                'harnesses': {host: {'roles': {'reviewers': reviewers}}},
+            }), encoding='utf-8')
+
+        def refused(needle, *args):
+            before = self.snap()
+            result = self.flow(*args)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn(needle, result.stderr)
+            self.assertEqual(self.snap(), before)
+            return result.stderr
+
+        review = ('review', 'C1', '--model')
+        roster('t3-code', [{'model': 'm90'}, {'model': ' M90 '}, {'model': 'M90'}, {'model': 'm02'}], {'azurel': []})
+        self.run_start('m90')
+        self.assertEqual((self.rows()[-1]['review_mode'], self.rows()[-1]['lead_family']), ('one-family', 'unknown'))
+        report = self.ok(self.flow('report')).stdout
+        self.assertEqual(report, 'total (whole ledger) changes=0 model_runs=0 median_to_ready=- '
+                                 'approved_at_first_review=0 latest_review_mode=one-family\n')
+        refused('C1 is UNPLANNED', *review, 'm90')
+        self.plan()
+        self.ok(self.flow('start', 'C1', '--slot', 'w1', '--base', 'main', '--self'))
+        sha = self.commit(SUB)
+        self.ok(self.flow('submit', 'C1', '--sha', sha))
+        contract = os.path.join(self.sdir, 'contracts', 'C1.json')
+        with open(contract, 'rb') as f:
+            raw = f.read()
+        with open(contract, 'wb') as f:
+            f.write(b'{}')
+        refused('differs from the contract recorded by plan', *review, 'm90', '--task-id', 'C1-w1')
+        with open(contract, 'wb') as f:
+            f.write(raw)
+        refused('task id C1-w1 is already used', *review, 'm90', '--task-id', 'C1-w1')
+        self.assertNotIn('families table', refused('--model must be non-empty', *review, ' '))
+        self.assertIn(str(self.roster), refused("use reviewer 'M90'", *review, '  m90  '))
+        self.assertFalse(os.path.exists(os.path.join(self.sdir, 'briefs', 'C1-r1.md')))
+        self.ok(self.flow(*review, ' M90 '))
+        self.ok(self.verdict('C1', sha, [('R1', 'fail', 'missing check'), *PASS3[1:]]))
+        self.assertFalse(self.rows()[-1]['family_independent'])
+        report = self.ok(self.flow('report')).stdout.splitlines()
+        self.assertIn('state=REWORK', report[0])
+        self.assertEqual(report[1], '  one-family review: writer_models=["m90"] reviewer_model="M90"')
+
+        roster('paseo', [{'model': 'm02'}, {'provider': ' p01/m90 '}, {'provider': ' p02/m90 '},
+                         {'provider': 'p02/m90'}, {'provider': 'p03/m90'}], {'azurel': []})
+        self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'RUN_START', 'harness=paseo', 'lead_model=p01/m90'))
+        self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--self'))
+        fixed = self.commit({'test_app.py': tf.TESTS + tf.SUB_TEST + tf.NEG_TEST})
+        self.ok(self.flow('submit', 'C1', '--sha', fixed))
+        for writer in ('m90', 'p01/m90'):
+            self.assertIn(str(self.roster), refused("use reviewer 'p02/m90'", *review, writer))
+        self.assertFalse(os.path.exists(os.path.join(self.sdir, 'briefs', 'C1-r2.md')))
+        # Changing the roster changes the available reviewers but leaves the active mode fixed.
+        roster('paseo', [{'provider': 'p01/m90'}], {'azurel': ['p01/m90'], 'brinel': ['p02/m90']})
+        self.ok(self.flow(*review, 'p01/m90'))
+        self.assertEqual((self.rows()[-1]['role'], self.rows()[-1]['read_only']), ('review', True))
+        self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'RECEIPT', 'ticket=C1', 'task_id=C1-r2', 'status=APPROVED'))
+
+        def refused_verdict(needle, *fields):
+            result = tf.run_py(tf.CP_PY, self.sdir, 'event', 'REVIEW', 'ticket=C1',
+                               f'candidate_sha={fixed}', 'verdict=APPROVED', *fields)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(needle, result.stderr)
+
+        refused_verdict('has no valid read-only review DISPATCH', 'task_id=C1-w2')
+        refused_verdict("refused forged family_independent=true for ticket 'C1' on harness='paseo'",
+                        'task_id=C1-r2', 'family_independent:=true')
+        self.ok(self.verdict('C1', fixed, PASS3[:1]))
+        refused_verdict('duplicate REVIEW verdict', 'task_id=C1-r2')
+        self.assertFalse(self.rows()[-1]['family_independent'])
+        report = self.ok(self.flow('report')).stdout.splitlines()
+        self.assertEqual(report[1], '  one-family review: writer_models=["m90", "p01/m90"] reviewer_model="p01/m90"')
+        self.run_start()
+        report = self.ok(self.flow('report')).stdout.splitlines()
+        self.assertEqual(report[1], '  one-family review: writer_models=["m90", "p01/m90"] reviewer_model="p01/m90"')
+        self.assertNotIn('latest_review_mode', report[-1])
+        refused("Full harness 't3-code' requires family_independent=true", 'land', 'C1')
+        roster('paseo', [], {'azurel': ['p01/m90']})
+        self.ok(tf.run_py(tf.CP_PY, self.sdir, 'event', 'RUN_START', 'harness=paseo', 'lead_model=p01/m90'))
+        self.ok(self.flow('land', 'C1'))
+        promote = next(row for row in self.rows() if row['event'] == 'PROMOTE')
+        self.assertEqual((self.head(), promote['family_independent']), (fixed, False))
+
     def test_self_built_change_refuses_lead_family_reviewer(self):
         self.run_start('m01')
         self.plan()

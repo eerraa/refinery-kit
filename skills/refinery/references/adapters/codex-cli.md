@@ -1,4 +1,4 @@
-# Harness Adapter: Codex CLI (Degraded Single-Family Mode)
+# Harness Adapter: Codex CLI (Degraded)
 
 ## 1. Detection & Preflight (Priority 4)
 - Match when native `spawn_agent` is present and neither T3 Code (`orchestrator_capabilities`) nor Paseo (`create_agent`) is present.
@@ -16,3 +16,5 @@
 - Detect whether the active host exposes single-agent (`task_name`, `message`, `fork_turns: "none"`) or batch schema and pass explicit slot absolute paths in `message`.
 - **Writer**: `spawn_agent(task_name="<T>-writer", fork_turns="none", message=<the writer brief path that flow.py start or fix printed>)`.
 - **Independent Reviewer**: `spawn_agent(task_name="<T>-review-r<N>", fork_turns="none", message=<read-only guardrail + the review brief path that flow.py review printed + writer's concerns>)`.
+
+For resume, follow [escalation.md §4](../escalation.md#4-restart).

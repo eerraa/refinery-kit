@@ -33,20 +33,20 @@ SKILLS_DIR = os.path.join(REPO_ROOT, 'skills')
 REFINERY_ENTRY = 'refinery/SKILL.md'
 READING_PATHS = (
     # Name, files relative to skills/, word limit, reason to read
-    ('T3 Code', (REFINERY_ENTRY,), 1000, 'Every refinery run on T3 Code'),
-    ('Paseo', (REFINERY_ENTRY, 'refinery/references/adapters/paseo.md'), 1300,
+    ('T3 Code', (REFINERY_ENTRY,), 1050, 'Every refinery run on T3 Code'),
+    ('Paseo', (REFINERY_ENTRY, 'refinery/references/adapters/paseo.md'), 1350,
      'Every refinery run on Paseo'),
-    ('Claude Code', (REFINERY_ENTRY, 'refinery/references/adapters/claude-code.md'), 1300,
+    ('Claude Code', (REFINERY_ENTRY, 'refinery/references/adapters/claude-code.md'), 1350,
      'Every refinery run on Claude Code'),
-    ('Codex CLI', (REFINERY_ENTRY, 'refinery/references/adapters/codex-cli.md'), 1300,
+    ('Codex CLI', (REFINERY_ENTRY, 'refinery/references/adapters/codex-cli.md'), 1350,
      'Every refinery run on Codex CLI'),
-    ('Antigravity', (REFINERY_ENTRY, 'refinery/references/adapters/antigravity.md'), 1300,
+    ('Antigravity', (REFINERY_ENTRY, 'refinery/references/adapters/antigravity.md'), 1350,
      'Every refinery run on Antigravity'),
-    ('T3 Code adapter', ('refinery/references/adapters/t3-code.md',), 130,
+    ('T3 Code adapter', ('refinery/references/adapters/t3-code.md',), 148,
      'Roster or role arrays missing, or MCP tools absent'),
     ('Contract', ('refinery/references/contract.md',), 1050, 'Planning or starting a change'),
-    ('Review', ('refinery/references/review.md',), 930, 'Dispatching review, recording a verdict or starting a fix'),
-    ('Escalation', ('refinery/references/escalation.md',), 1200, 'Handling an incident'),
+    ('Review', ('refinery/references/review.md',), 993, 'Dispatching review, recording a verdict or starting a fix'),
+    ('Escalation', ('refinery/references/escalation.md',), 1427, 'Handling an incident'),
     ('Setup', ('refinery-init/SKILL.md',), 850, 'Invoking refinery-init'),
     ('Setup interview', ('refinery-init/references/interview-guide.md',), 950,
      'Clarifying interview answers and configuring gate evidence'),
@@ -306,6 +306,14 @@ class TestPackagingAndTriggers(unittest.TestCase):
         )
         for snip in required_snippets:
             self.assertIn(snip, text, f'Missing 0-hop T3 invariant in refinery/SKILL.md: {snip}')
+        t3_rules = text.split('## 2. T3 Code rules', 1)[1].split('## 3.', 1)[0]
+        for snip in (
+            'In cross-family runs, `reviewers` holds checked models from ≥2 families and `unknown` never qualifies',
+            'In cross-family runs, choose the first available known-family `workers` entry leaving an eligible reviewer',
+            "in `SUBMITTED`, the first available `reviewers` entry whose family differs from every writer's",
+            'Mark unmapped ids ineligible for cross-family runs',
+        ):
+            self.assertIn(snip, t3_rules)
 
     def test_reading_path_word_limits(self):
         skills = Path(SKILLS_DIR)
@@ -615,7 +623,8 @@ class TestPackagingAndTriggers(unittest.TestCase):
             'allocation': esc.split('## 3.', 1)[1].split('## 4.', 1)[0],
             'restart': esc.split('## 4.', 1)[1].split('## 5.', 1)[0],
             'states': skill.split('## 4. the loop', 1)[1].split('## 5.', 1)[0],
-            'degraded independence': invariants,
+            'review modes': invariants,
+            'run start': skill.split('## 3.', 1)[1].split('## 4.', 1)[0],
         }
         phrases = {
             'stop': (
@@ -624,7 +633,8 @@ class TestPackagingAndTriggers(unittest.TestCase):
                 'or no eligible reviewer',
                 'known-family roster reviewer',
                 'independent of every writer family',
-                '[degraded eligibility](../skill.md#hard-invariants-never)',
+                'cross-family runs need',
+                '[allocation](#3-allocation-and-limits)',
                 'await temporarily unavailable eligible reviewers',
                 'recorded `start`, `fix` or `review`',
                 'cannot run and cannot be awaited',
@@ -636,20 +646,27 @@ class TestPackagingAndTriggers(unittest.TestCase):
                 "target's new head after land conflicts",
             ),
             'allocation': (
-                '**roster (full hosts)**',
+                'fixes the mode for the run',
+                'exactly one label, even with an empty member list',
+                'the exact recorded `one-family` or `cross-family` value governs',
+                'an absent or other value means cross-family',
+                '**cross-family allocation**: stop if the host has only one configured family',
+                'exclude unmapped models',
                 'roster priority',
                 'leaving an eligible reviewer',
-                'only `reviewers` with checked reviews',
-                'at least two families',
-                'review (full hosts)',
-                'in `submitted`, take the first available [eligible reviewer]',
+                'use checked reviewers in both modes',
+                'at least two reviewer families',
+                'cross-family review',
+                'in `submitted`, take the first available [eligible reviewer](#1-what-stops-a-change) from `reviewers`',
+                "first roster reviewer for this host whose model differs from every writer model",
+                'await that reviewer if temporarily unavailable',
                 'in `reviewing`, recover, await or retry the recorded review and model',
                 'draft from the stopped contract',
                 'without partial code',
                 'for the next writer in roster order',
                 'before recording `fix`',
                 'next available same-family writer in roster order',
-                'on full hosts another family requires a reviewer independent of both writer families',
+                'in a cross-family run another family requires a reviewer independent of both writer families',
                 'wait if neither is available',
                 'other of two families reviews',
                 'keep the recorded `fix` model',
@@ -670,10 +687,16 @@ class TestPackagingAndTriggers(unittest.TestCase):
             'states': (
                 'after any stop, re-plan under a new id',
             ),
-            'degraded independence': (
+            'review modes': (
+                'one-family runs are supported',
+                'state the mode at `run_start` and close',
                 'family_independent=false',
                 'fresh read-only subagent',
                 'never the lead or a writer of the change',
+            ),
+            'run start': (
+                'full hosts run one-family with a usable one-label `families` table, cross-family otherwise',
+                'degraded hosts always run one-family',
             ),
         }
         for section, rules in phrases.items():
@@ -687,6 +710,10 @@ class TestPackagingAndTriggers(unittest.TestCase):
                 txt = f.read()
             self.assertNotIn('.refinery/review-checklist.md', txt)
             self.assertNotIn('author_family != reviewer_family', txt, f'adapter {fn} must not restate the family rule')
+            if fn in ('t3-code.md', 'paseo.md'):
+                self.assertIn('one-family review', txt)
+            else:
+                self.assertIn('[escalation.md §4](../escalation.md#4-restart)', txt)
 
         roster_path = os.path.join(SKILLS_DIR, 'refinery', 'assets', 'sample-roster.json')
         with open(roster_path, encoding='utf-8') as f:
@@ -707,6 +734,7 @@ class TestPackagingAndTriggers(unittest.TestCase):
                     f'{host}: worker {worker} has no reviewer of another family',
                 )
         self.assertIn('at least two families', roster.get('comment', '').lower())
+        self.assertIn('for a cross-family run', roster['comment'].lower())
 
         with open(os.path.join(REPO_ROOT, 'README.md'), encoding='utf-8') as f:
             readme = f.read()
@@ -743,6 +771,9 @@ class TestPackagingAndTriggers(unittest.TestCase):
                 self.assertIn(phrase, content, f'{filename} missing {phrase!r}')
 
         paseo = (refinery / 'references' / 'adapters' / 'paseo.md').read_text(encoding='utf-8')
+        self.assertIn('SKILL.md §2 rules 2 and 3', paseo)
+        self.assertIn('whole `provider` wherever T3 Code uses `model`', paseo)
+        self.assertIn('SKILL.md §2 rule 4', paseo)
         self.assertIn(
             'use `get_agent_status` only on completion wakeup, for external mcp client inspection, or on resume',
             paseo.lower(),
