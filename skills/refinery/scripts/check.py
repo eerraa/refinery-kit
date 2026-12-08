@@ -10,12 +10,13 @@ import io
 import json
 import os
 import re
+import shlex
 import sys
 from contextlib import ExitStack, nullcontext, redirect_stderr
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _fs import write_bytes  # noqa: E402
-from _gate import cleanup_leftover_gate_worktrees, gate_lock, gate_worktree_entries  # noqa: E402
+from _gate import cleanup_leftover_gate_worktrees, find_gate_receipt, gate_lock, gate_worktree_entries  # noqa: E402
 from _git import (  # noqa: E402
     MIN_GIT_VERSION,
     find_checked_out_worktree_for_branch,
@@ -26,7 +27,14 @@ from _git import (  # noqa: E402
 )
 from _proc import shell_operator_error  # noqa: E402
 from _promote import reconcile_journal_unlocked  # noqa: E402
-from _state import iter_ledger_unlocked, load_queue_unlocked, locked, reconcile_torn_ledger_unlocked, torn_ledger_error  # noqa: E402
+from _state import (  # noqa: E402
+    find_lease,
+    iter_ledger_unlocked,
+    load_queue_unlocked,
+    locked,
+    reconcile_torn_ledger_unlocked,
+    torn_ledger_error,
+)
 from _trust import (  # noqa: E402
     JOURNAL_FILENAME,
     check_trusted_hooks,
@@ -34,6 +42,7 @@ from _trust import (  # noqa: E402
     configured_slots,
     gate_at_submit_enabled,
     load_trusted_governance,
+    read_gate_cmd_sha,
     resolve_worktrees_dir,
     state_dir_of,
     validate_protected_branches,
@@ -41,6 +50,7 @@ from _trust import (  # noqa: E402
 from flow import contract_path, derive, matching_bytes, recorded_changes, revision_path  # noqa: E402
 
 PLACEHOLDER_RE = re.compile(r'\b(TODO|TBD|FIXME)\b|<fill-in>', re.I)
+COMMAND_PLACEHOLDER_RE = re.compile(r'<([\w-]+)>')
 HOME_PATH_RE = re.compile(r'(?:(?i:\b[A-Za-z]:[\\/]Users[\\/][^\\/\s]+)|/Users/(?!\*)[^/\s]+|/home/(?!\*)[^/\s]+)')
 MAX_PROFILE_LINES = 100
 MAX_ENVELOPE_LINES = 40
@@ -127,20 +137,80 @@ def reconcile_contracts(sdir):
                   file=sys.stderr)
 
 
+def repo_argument(primary):
+    return f'"{primary}"' if os.name == 'nt' else shlex.quote(primary)
+
+
+def check_slot_leases(primary, queue, slot_worktrees, warnings):
+    usable, descriptions = [], []
+    refs = None
+    for slot, worktree in slot_worktrees.items():
+        key, lease, exact = find_lease(queue, slot)
+        lease = lease if isinstance(lease, dict) else {}
+        status, ticket = lease.get('status'), lease.get('ticket_id')
+        if exact and (key not in queue['slots'] or status == 'IDLE'):
+            usable.append(slot)
+        spelling = '' if exact else f' [queue key {key!r}]'
+        descriptions.append(f'{slot}{spelling} (status={status!r}, ticket={ticket!r})')
+
+        branch = lease.get('branch')
+        if not isinstance(branch, str) or not branch:
+            continue
+        ref = f'refs/heads/{branch}'
+        if refs is None:
+            ref_list = run_git(primary, 'for-each-ref', '--format=%(refname)', 'refs/heads', check=False)
+            refs = set(ref_list.stdout.splitlines())
+        if ref_list.returncode:
+            continue
+        if ref not in refs:
+            warnings.append(f'Slot {slot!r} leases branch {branch!r}, which does not exist in Git.')
+        elif worktree is not None and worktree.get('branch') != ref:
+            checked_out = worktree.get('branch')
+            actual = f'has checked out {checked_out.removeprefix("refs/heads/")!r}' if checked_out else 'has a detached HEAD'
+            warnings.append(f'Slot {slot!r} {actual} instead of the leased branch {branch!r}.')
+
+    if slot_worktrees and not usable:
+        warnings.append(f"No change can start until a slot is free. Configured slots are {', '.join(descriptions)}. "
+                        "First confirm that the slot's work is finished and look at the commits it holds before running "
+                        f'`slots.py --repo {repo_argument(primary)} release <slot> --reason TEXT`.')
+    return usable
+
+
+def check_baseline_receipt(primary, sdir, integration_branch, cfg, cfg_sha, gov_ref, warnings):
+    cmd_sha = read_gate_cmd_sha(primary, cfg, gov_ref)
+    if cmd_sha is None:
+        return
+    try:
+        head = run_git(primary, 'rev-parse', '--verify', '--quiet', f'refs/heads/{integration_branch}^{{commit}}', check=False)
+    except (OSError, ValueError):
+        return
+    sha = head.stdout.strip()
+    if head.returncode or not sha or find_gate_receipt(primary, sdir, sha, cfg_sha, cmd_sha) is not None:
+        return
+    warnings.append("No passing gate receipt for the integration head's tree under the current settings. "
+                    'The settings may have changed or the integration branch may have moved outside the kit since the last gate, '
+                    'or the tree may never have been gated. Review briefs will give the base test count as unknown for this tree. '
+                    f'The Lead decides whether to run `slots.py --repo {repo_argument(primary)} gate '
+                    f'--candidate {sha} --base {sha} --ticket BASELINE`.')
+
+
 def run_checks(repo, explicit_primary, bootstrap=False):
     errors, warnings = [], []
+    diagnostics = {} if bootstrap else {'usable_slots': [], 'unmanaged_worktrees': []}
     ver, ver_str = parse_git_version(repo)
     if ver is None or ver < MIN_GIT_VERSION:
         errors.append(f'Git >= 2.38 required (found: {ver_str})')
     try:
         ctx = resolve_repo_context(repo, explicit_primary)
     except SystemExit:
-        return {'ok': False, 'mode': 'bootstrap' if bootstrap else 'strict', 'errors': errors + ['failed to resolve primary repository context'], 'warnings': warnings}
+        return {'ok': False, 'mode': 'bootstrap' if bootstrap else 'strict',
+                'errors': errors + ['failed to resolve primary repository context'], 'warnings': warnings, **diagnostics}
     primary = ctx['primary']
     try:
         cfg, cfg_sha, gov_ref = load_trusted_governance(primary, allow_uncommitted_team=bootstrap)
     except SystemExit:
-        return {'ok': False, 'mode': 'bootstrap' if bootstrap else 'strict', 'primary': primary, 'errors': errors + ['failed to load trusted .refinery/config.json'], 'warnings': warnings}
+        return {'ok': False, 'mode': 'bootstrap' if bootstrap else 'strict', 'primary': primary,
+                'errors': errors + ['failed to load trusted .refinery/config.json'], 'warnings': warnings, **diagnostics}
 
     if cfg.get('schema_version') != 1:
         errors.append(f"config.json schema_version must be 1 (got {cfg.get('schema_version')!r})")
@@ -265,33 +335,52 @@ def run_checks(repo, explicit_primary, bootstrap=False):
         gate_paths = {os.path.normcase(entry) for entry in gate_entries}
 
         reg = [e for e in list_worktrees(primary) if not e.get('bare')]
-        reg_paths = {os.path.realpath(e['path']) for e in reg}
+        reg_by_path = {os.path.realpath(e['path']): e for e in reg}
         managed = {os.path.realpath(primary)}
         integ_br = str(cfg.get('integration_branch') or cfg.get('default_branch') or 'main')
         integ_wt = find_checked_out_worktree_for_branch(primary, integ_br)
         if integ_wt:
             managed.add(integ_wt)
+        slot_worktrees = {}
         for sname in slot_names:
             spath = os.path.realpath(os.path.join(wt_root, sname))
             managed.add(spath)
-            if spath not in reg_paths or not os.path.isdir(spath):
+            worktree = reg_by_path.get(spath) if os.path.isdir(spath) else None
+            if worktree is None:
                 errors.append(f'configured slot {sname!r} missing or unregistered at {spath}; run slots.py init')
+            slot_worktrees[sname] = worktree
+
+        if q is not None:
+            diagnostics['usable_slots'] = check_slot_leases(primary, q, slot_worktrees, warnings)
+        unmanaged = diagnostics['unmanaged_worktrees']
         for e in reg:
             parent, name = os.path.split(e['path'])
             if os.path.normcase(os.path.join(os.path.realpath(parent), name)) in gate_paths:
                 continue
             ep = os.path.realpath(e['path'])
             if ep not in managed:
-                br = (e.get('branch') or 'detached').replace('refs/heads/', '')
-                warnings.append(f'unmanaged/external worktree detected (hands-off): {ep} ({br})')
+                br = (e.get('branch') or 'detached').removeprefix('refs/heads/')
+                unmanaged.append({'path': ep, 'branch': br})
+        if unmanaged:
+            noun = 'worktree' if len(unmanaged) == 1 else 'worktrees'
+            warnings.append(f'{len(unmanaged)} unmanaged {noun} detected. The kit leaves them alone. Use --json to list them.')
+        if has_runtime:
+            check_baseline_receipt(primary, sdir, integ_br, cfg, cfg_sha, gov_ref, warnings)
 
     # Keep the existing diagnostics, including the private trusted-hook check, independent of these errors.
     if count_pattern_missing:
         errors.append('config.json requires checks.gate_count_regex')
     for key in ('gate_cmd', 'fast_cmd'):
-        error = shell_operator_error(key, checks_cfg.get(key))
+        command = checks_cfg.get(key)
+        error = shell_operator_error(key, command)
         if error:
             errors.append(error)
+        args = command if isinstance(command, list) else (command,)
+        words = dict.fromkeys(word for arg in args if isinstance(arg, str)
+                              for word in COMMAND_PLACEHOLDER_RE.findall(arg))
+        for word in words:
+            if word[0].isalpha() and all(c.isalpha() or c.isdecimal() or c in '_-' for c in word[1:]):
+                warnings.append(f'checks.{key} contains <{word}>. The kit runs the command as written and substitutes nothing.')
     try:
         compile_check_regex(checks_cfg, 'skip_regex')
     except ValueError as e:
@@ -300,7 +389,7 @@ def run_checks(repo, explicit_primary, bootstrap=False):
     return {
         'ok': len(errors) == 0, 'mode': 'bootstrap' if bootstrap else 'strict',
         'primary': primary, 'governance': gov_ref, 'config_sha': cfg_sha[:12],
-        'errors': errors, 'warnings': warnings,
+        'errors': errors, 'warnings': warnings, **diagnostics,
     }
 
 
@@ -351,7 +440,11 @@ def main(argv=None):
     if args.json:
         print(json.dumps(res, indent=2))
     else:
-        print(f"[check:{res['mode']}] {'PASS' if res['ok'] else 'FAIL'} primary={res.get('primary')} errors={len(res['errors'])} warnings={len(res['warnings'])}")
+        summary = (f"[check:{res['mode']}] {'PASS' if res['ok'] else 'FAIL'} primary={res.get('primary')} "
+                   f"errors={len(res['errors'])} warnings={len(res['warnings'])}")
+        if 'usable_slots' in res:
+            summary += f" usable_slots={len(res['usable_slots'])}"
+        print(summary)
         for w in res['warnings']:
             print(f'  WARN: {w}')
         for e in res['errors']:
