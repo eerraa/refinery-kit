@@ -6,7 +6,7 @@ Each change gets its own provisional release number on the way to `V1.0.0`.
 
 ## [Unreleased]
 
-- Keep text outside managed ignore markers and preserve config formatting when an update leaves JSON values unchanged. Preview changed config keys and the manifest, and bind the plan hash to the content before and after each change. Updates inherit the repository name and saved local rule when omitted from answers, report retired config keys without removing them, and document answers keys in `render.py --help`.
+- On `--update`, keep text outside managed ignore markers. Preserve config formatting when a manifest is present and the merged JSON values stay the same. Updates without a manifest now keep existing config keys. Preview changed config keys and the manifest, and bind the plan hash to the content before and after each change. Updates inherit the repository name and saved local rule when omitted from answers, report retired config keys without removing them, and document answers keys in `render.py --help`.
 
 - Require promotion to cover all incoming history with the reviewed ranges of named changes or verified merge commits. Land stacked changes together by naming each one, or land the base change first.
 

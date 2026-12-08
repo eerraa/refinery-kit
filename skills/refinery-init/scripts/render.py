@@ -313,6 +313,11 @@ def _normalize_newlines(text):
     return text.replace('\r\n', '\n').replace('\r', '\n')
 
 
+def _normalize_text(text):
+    # Decode as before for comparisons and display, while keeping the original bytes in the plan.
+    return _normalize_newlines(text.encode('utf-8', errors='surrogateescape').decode('utf-8', errors='replace'))
+
+
 def _update_marked_block(existing, begin, end, lines, *, is_update):
     if is_update:
         start = existing.find(begin)
@@ -383,8 +388,9 @@ def _build_plan(primary, exclude_path, answers, is_update, replace_files):
     cfg_path = os.path.join(ref_dir, 'config.json')
     old_cfg = _plan_text(cfg_path)
     old_manifest = _plan_text(manifest_path)
-    existing_cfg = json.loads(old_cfg) if old_cfg is not None else None
-    manifest = json.loads(old_manifest) if old_manifest is not None else None
+    existing_cfg = json.loads(_normalize_text(old_cfg)) if old_cfg is not None else None
+    manifest_text = _normalize_text(old_manifest) if old_manifest is not None else None
+    manifest = json.loads(manifest_text) if manifest_text is not None else None
 
     if not is_update and os.path.exists(cfg_path):
         fail('.refinery/config.json already exists; pass --update to update safely')
@@ -406,6 +412,8 @@ def _build_plan(primary, exclude_path, answers, is_update, replace_files):
 
     ops, preserved = [], []
     final_files = dict(rendered)
+    previous_hashes = (manifest or {}).get('files') or {}
+    kept_config_hash = None
     replace_set = set(replace_files or [])
     for fname, content in rendered.items():
         fpath = os.path.join(ref_dir, fname)
@@ -413,7 +421,7 @@ def _build_plan(primary, exclude_path, answers, is_update, replace_files):
         if cur is None:
             ops.append({'path': fpath, 'label': f'.refinery/{fname}', 'action': 'CREATE', 'old': None, 'new': content})
             continue
-        cur_normalized = _normalize_newlines(cur)
+        cur_normalized = _normalize_text(cur)
         config_changes = []
         if fname == 'config.json' and is_update:
             new_obj = json.loads(content)
@@ -427,7 +435,14 @@ def _build_plan(primary, exclude_path, answers, is_update, replace_files):
                     merged[k] = v
             if manifest is not None:
                 config_changes = list(_config_changes(existing_cfg, merged))
-                content = json.dumps(merged, indent=2, ensure_ascii=False) + '\n' if config_changes else cur
+                if not config_changes:
+                    final_files[fname] = cur_normalized
+                    # Keep the last rendered hash when the config is left as it is.
+                    kept_config_hash = previous_hashes.get(fname)
+                    if kept_config_hash is None:
+                        rendered[fname] = json.dumps(merged, sort_keys=True) + '\n'
+                    continue
+                content = json.dumps(merged, indent=2, ensure_ascii=False) + '\n'
             elif merged != new_obj:
                 # Keep legacy keys even when there is no manifest.
                 content = json.dumps(merged, indent=2, ensure_ascii=False) + '\n'
@@ -436,7 +451,7 @@ def _build_plan(primary, exclude_path, answers, is_update, replace_files):
         if cur == content or (not config_changes and cur_normalized == content):
             continue
         if is_update and manifest and fname != 'config.json':
-            orig_h = (manifest.get('files') or {}).get(fname)
+            orig_h = previous_hashes.get(fname)
             if orig_h and sha256_text(cur_normalized) != orig_h and fname not in replace_set:
                 preserved.append(fname)
                 final_files[fname] = cur_normalized
@@ -462,9 +477,11 @@ def _build_plan(primary, exclude_path, answers, is_update, replace_files):
         if new_gi != old_gi:
             ops.append({'path': gi_path, 'label': '.gitignore', 'action': 'UPDATE' if old_gi is not None else 'CREATE', 'old': old_gi, 'new': new_gi})
 
+    file_hashes = {k: sha256_text(v) for k, v in rendered.items()}
+    if kept_config_hash is not None:
+        file_hashes['config.json'] = kept_config_hash
     manifest_obj = dict(manifest or {})
-    manifest_obj.update(schema_version=1, mode=cfg['mode'],
-                        files={k: sha256_text(v) for k, v in rendered.items()})
+    manifest_obj.update(schema_version=1, mode=cfg['mode'], files=file_hashes)
     if cfg['extra_never']:
         manifest_obj['extra_never'] = cfg['extra_never']
     else:
@@ -472,7 +489,7 @@ def _build_plan(primary, exclude_path, answers, is_update, replace_files):
     if cfg['mode'] == 'team' and any(HOME_PATH_RE.search(s) for s in _iter_strings(manifest_obj)):
         fail('team mode .refinery/.manifest.json contains personal home path')
     new_manifest = json.dumps(manifest_obj, indent=2) + '\n'
-    if old_manifest != new_manifest:
+    if manifest_text != new_manifest:
         ops.append({'path': manifest_path, 'label': '.refinery/.manifest.json',
                     'action': 'UPDATE' if old_manifest is not None else 'CREATE',
                     'old': old_manifest, 'new': new_manifest})
@@ -546,10 +563,12 @@ def main(argv=None):
             print(f"[{op['action']}] {op['label']}")
             for change in op.get('config_changes', ()):
                 print(change)
-            diff = difflib.unified_diff((op['old'] or '').splitlines(True), op['new'].splitlines(True),
+            old_lines = _normalize_text(op['old'] or '').splitlines(keepends=True)
+            new_lines = _normalize_text(op['new']).splitlines(keepends=True)
+            diff = difflib.unified_diff(old_lines, new_lines,
                                         fromfile=f"a/{op['label']}", tofile=f"b/{op['label']}")
             for line in diff:
-                print(line, end='' if line.endswith(('\n', '\r')) else '\n')
+                print(line, end='' if line.endswith('\n') else '\n')
         return 0
 
     written = [os.path.basename(op['label']) for op in ops]

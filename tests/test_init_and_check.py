@@ -139,6 +139,110 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
             self.assertEqual(json.loads(path.read_bytes()), config)
             self.assertTrue(path.read_bytes().endswith(b'\n'))
 
+    def test_update_preserves_and_replaces_non_utf8_files(self):
+        repo = Path(self.tmp, 'legacy-encoding')
+        init_repo(repo)
+        _, apply = self.render_plan(repo, {'gate_cmd': 'echo ok', 'gate_count_regex': '^ok$'})
+        self.apply_render_plan(apply)
+        profile = repo / '.refinery/profile.md'
+        original = profile.read_bytes()
+        for legacy_line in (b'Caf\xe9', '사용자 설정'.encode('cp949')):
+            with self.subTest(legacy_line=legacy_line):
+                customized = original + b'\n' + legacy_line + b'\n'
+                profile.write_bytes(customized)
+                plan, apply = self.render_plan(repo, {}, '--update')
+                self.assertIn('PRESERVED_CUSTOMIZED=profile.md', plan)
+                self.apply_render_plan(apply)
+                self.assertEqual(profile.read_bytes(), customized)
+
+                plan, apply = self.render_plan(repo, {}, '--update', '--replace', 'profile.md')
+                self.assertIn('[UPDATE] .refinery/profile.md', plan)
+                self.apply_render_plan(apply)
+                self.assertEqual(profile.read_bytes(), original)
+
+        profile.write_bytes(original)
+        with self.subTest('non-UTF-8 config value'):
+            config = repo / '.refinery/config.json'
+            customized = config.read_bytes().replace(b'{\n', b'{\n  "local_note": "Caf\xe9",\n', 1)
+            config.write_bytes(customized)
+            _, apply = self.render_plan(repo, {}, '--update')
+            self.apply_render_plan(apply)
+            self.assertEqual(config.read_bytes(), customized)
+
+            _, apply = self.render_plan(repo, {'gate_count_regex': '^pass$'}, '--update')
+            self.apply_render_plan(apply)
+            updated = json.loads(config.read_text(encoding='utf-8'))
+            self.assertEqual(updated['local_note'], 'Caf\ufffd')
+            self.assertEqual(updated['checks']['gate_count_regex'], '^pass$')
+
+    def test_update_manifest_is_stable_across_checkouts_and_config_formatting(self):
+        repo = Path(self.tmp, 'team-checkout')
+        init_repo(repo)
+        git(repo, 'config', 'core.autocrlf', 'false')
+        _, apply = self.render_plan(repo, {'gate_cmd': 'echo ok', 'gate_count_regex': '^ok$',
+                                          'worktrees_dir': 'nested/slots'})
+        self.apply_render_plan(apply)
+        tracked = ('.gitignore', *git(repo, 'ls-files', '--others', '--exclude-standard', '.refinery').splitlines())
+        git(repo, 'add', '--', *tracked)
+        git(repo, 'commit', '-m', 'Track the refinery setup')
+        original = {name: (repo / name).read_bytes() for name in tracked}
+        config_name = '.refinery/config.json'
+        self.assertIn('.refinery/.manifest.json', original)
+
+        for autocrlf, newline in (('false', b'\n'), ('true', b'\r\n')):
+            git(repo, 'config', 'core.autocrlf', autocrlf)
+            for name in tracked:
+                (repo / name).unlink()
+            git(repo, 'checkout-index', '--', *tracked)
+            expected = {name: content.replace(b'\n', newline) for name, content in original.items()}
+            self.assertEqual({name: (repo / name).read_bytes() for name in tracked}, expected)
+            config = json.loads(expected[config_name])
+            for reformatted in (False, True):
+                with self.subTest(autocrlf=autocrlf, reformatted=reformatted):
+                    if reformatted:
+                        expected[config_name] = json.dumps(config, sort_keys=True).encode('utf-8') + newline
+                        (repo / config_name).write_bytes(expected[config_name])
+                    plan, apply = self.render_plan(repo, {}, '--update')
+                    self.assertEqual(len(plan.splitlines()), 2, plan)
+                    self.assertIn('written=none', self.apply_render_plan(apply))
+                    self.assertEqual({name: (repo / name).read_bytes() for name in tracked}, expected)
+
+    def test_update_crlf_diff_shows_only_changed_lines(self):
+        repo = Path(self.tmp, 'crlf-diff')
+        init_repo(repo)
+        _, apply = self.render_plan(repo, {'mode': 'private', 'gate_cmd': 'echo ok',
+                                          'gate_count_regex': '^ok$', 'worktrees_dir': 'nested/slots'})
+        self.apply_render_plan(apply)
+        exclude = repo / '.git/info/exclude'
+        exclude.write_bytes(b'# Caf\xe9\n' + exclude.read_bytes().replace(b'/nested/slots/', b'/old/slots/'))
+        config = repo / '.refinery/config.json'
+        # Match the format used for a config with changed values.
+        config.write_bytes((json.dumps(json.loads(config.read_bytes()), indent=2) + '\n').encode('utf-8'))
+        for path in (config, repo / '.refinery/.manifest.json', exclude):
+            path.write_bytes(path.read_bytes().replace(b'\n', b'\r\n'))
+
+        answers = Path(self.tmp, 'crlf-answers.json')
+        answers.write_text(json.dumps({'gate_count_regex': '^pass$'}), encoding='utf-8')
+        args = ('--repo', str(repo), '--answers', str(answers), '--update')
+        result = subprocess.run(
+            [sys.executable, '-B', '-W', 'error', RENDER_PY, *args, '--dry-run'],
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(b'\r\r\n', result.stdout)
+        changes = [line for line in result.stdout.splitlines()
+                   if line.startswith((b'+', b'-')) and not line.startswith((b'+++ ', b'--- '))]
+        self.assertEqual(changes[:4], [
+            b'-    "gate_count_regex": "^ok$",', b'+    "gate_count_regex": "^pass$",',
+            b'-/old/slots/', b'+/nested/slots/',
+        ])
+        self.assertEqual(len(changes), 6, changes)
+        self.assertTrue(changes[4].startswith(b'-    "config.json": '))
+        self.assertTrue(changes[5].startswith(b'+    "config.json": '))
+        plan_hash = result.stdout.splitlines()[0].removeprefix(b'PLAN_HASH=').decode('ascii')
+        self.apply_render_plan((*args, '--apply', '--plan-hash', plan_hash))
+        self.assertTrue(exclude.read_bytes().startswith(b'# Caf\xe9\r\n'))
+
     def test_update_plans_manifest_and_binds_old_content(self):
         repo = Path(self.tmp, 'manifest-plan')
         init_repo(repo)
