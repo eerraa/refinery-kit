@@ -640,6 +640,14 @@ class TestPackagingAndTriggers(unittest.TestCase):
         self.assertIn('as risks', close_section)
         self.assertIn('never as owner time', close_section)
 
+    def test_review_doc_says_where_the_verdict_file_comes_from(self):
+        text = (Path(SKILLS_DIR) / 'refinery' / 'references' / 'review.md').read_text(encoding='utf-8')
+        section = text.split('## 2. Answers, findings and rulings', 1)[1].split('## 3.', 1)[0]
+        for sentence in ('The brief names a verdict file when one can be prepared.',
+                         'The reviewer writes the JSON there or answers with it.',
+                         'The Lead passes a file holding it to `verdict --file`.'):
+            self.assertIn(sentence, section)
+
     def test_documents_state_review_method(self):
         with open(os.path.join(SKILLS_DIR, 'refinery', 'SKILL.md'), encoding='utf-8') as f:
             skill_md = f.read()

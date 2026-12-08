@@ -6,6 +6,8 @@ Each change gets its own provisional release number on the way to `V1.0.0`.
 
 ## [Unreleased]
 
+- Review briefs offer a verdict file outside the checkout when one can be prepared. If a file cannot be prepared, the review still dispatches and the reviewer returns the verdict JSON as the answer. `flow.py verdict --file` shows evidence when an uncertain answer needs a ruling.
+
 - Clarify review brief scope and temporary file cleanup, writer and fix brief authority, and gate receipt reuse in the profile. Document ignored input folders, the personal information check, evidence for test count patterns, and how to record and resume delegations without a change.
 
 - Report usable worker slots, lease branch mismatches, missing baseline gate receipts, and placeholder-shaped commands in preflight. Summarize unmanaged worktrees and list them in strict JSON output.

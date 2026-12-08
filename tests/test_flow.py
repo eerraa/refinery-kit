@@ -43,6 +43,13 @@ TEST_CHANGE_GUIDANCE = [
     'Weigh this evidence when answering, and never change an answer on this evidence alone.',
 ]
 
+VERDICT_HANDOFF = [
+    'If the host lets you write there, put only the verdict JSON below in that file and leave it in place '
+    'as the exception to temporary file cleanup. Then answer with one line saying the verdict is in the file.',
+    'Only if you cannot write there, follow the instruction below to return the verdict JSON as your answer.',
+]
+
+
 REVIEW_ANSWERS = [
     'Answer each listed id exactly once, judging each on its own. Unlisted ids are refused.',
     'Answer fail only for a demonstrated violation of what the id asks. Show a criterion the reviewed commit breaks '
@@ -143,6 +150,8 @@ class TestFlow(unittest.TestCase):
         return r
 
     def flow(self, *args, env=None):
+        if args[0] == 'review':
+            env = dict(os.environ if env is None else env, TMPDIR=self.tmp, TEMP=self.tmp, TMP=self.tmp)
         return run_py(FLOW_PY, '--repo', self.repo, *args, env=env)
 
     def json_file(self, obj, raw=None):
@@ -503,7 +512,8 @@ class TestFlow(unittest.TestCase):
             self.roster.write_text(json.dumps({'schema_version': 2, 'families': {'azurel': ['m02']}}), encoding='utf-8')
             return write_brief(*args)
 
-        with mock.patch.object(flow, 'write_brief', side_effect=edit_before_append), redirect_stdout(io.StringIO()):
+        with mock.patch.object(tempfile, 'tempdir', self.tmp), \
+                mock.patch.object(flow, 'write_brief', side_effect=edit_before_append), redirect_stdout(io.StringIO()):
             self.assertEqual(flow.cmd_review(argparse.Namespace(change='C1', model='m02', task_id=None), self.repo, self.sdir), 0)
         self.assertEqual(self.rows()[-1]['family'], 'brinel')
         self.ok(self.verdict('C1', sha, [('R1', 'pass', ''), ('R2', 'pass', ''), ('R3', 'pass', '')]))
@@ -815,6 +825,161 @@ class TestFlow(unittest.TestCase):
 
     # A4
 
+    def test_review_names_a_verdict_file_outside_the_checkout(self):
+        sha = self.submitted()
+        key = hashlib.sha256(os.fsencode(os.path.realpath(self.repo))).hexdigest()[:16]
+        folder = Path(self.tmp, 'refinery-verdicts', key)
+        self.assertFalse(folder.exists())
+
+        for round_number in (1, 2):
+            task = f'C1-r{round_number}'
+            path = folder / f'{task}.json'
+            if round_number == 2:
+                path.write_text('leftover verdict', encoding='utf-8')
+
+            lines = self.ok(self.flow('review', 'C1', '--model', REVIEWER)).stdout.splitlines()
+            brief = Path(self.sdir, 'briefs', f'{task}.md')
+            self.assertEqual(lines, [task, str(brief), str(path)])
+            self.assertTrue(path.is_absolute())
+            self.assertTrue(path.parent.is_dir())
+            self.assertFalse(path.exists())
+            self.assertFalse(path.is_relative_to(self.repo))
+            brief_lines = self.read(brief).splitlines()
+            handoff = brief_lines.index(f'Verdict file: {path}')
+            self.assertIn('Read only: do not edit, create or delete files in the repository or any of its worktrees.',
+                          brief_lines[handoff - 1])
+            self.assertEqual(brief_lines[handoff + 1:handoff + 3], VERDICT_HANDOFF)
+            self.assertEqual(git(self.repo, '--no-optional-locks', 'status', '--porcelain'), '')
+
+            answers = [{'id': 'R2', 'answer': 'pass' if round_number == 2 else 'fail',
+                        'evidence': 'Checked the negative case.'}]
+            if round_number == 1:
+                answers += [{'id': i, 'answer': 'pass', 'evidence': ''} for i in ('R1', 'R3')]
+            raw = json.dumps({'review_sha': sha, 'answers': answers, 'notes': []}).encode('utf-8')
+            path.write_bytes(raw)
+            missing_file = self.flow('verdict', 'C1')
+            self.assertEqual(missing_file.returncode, 2)
+            self.assertIn('the following arguments are required: --file', missing_file.stderr)
+            result = self.ok(self.flow('verdict', 'C1', '--file', str(path)))
+            expected = 'REWORK -> REWORK failed=R2' if round_number == 1 else 'APPROVED -> READY'
+            self.assertEqual(result.stdout, f'[verdict] C1 {expected}\n')
+            self.assertEqual(path.read_bytes(), raw)
+            self.assertEqual(self.rows()[-1]['verdict_sha256'], hashlib.sha256(raw).hexdigest())
+            self.assertEqual(git(self.repo, '--no-optional-locks', 'status', '--porcelain'), '')
+
+            if round_number == 1:
+                self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER))
+                sha = self.commit({'test_app.py': TESTS + SUB_TEST + NEG_TEST})
+                self.ok(self.flow('submit', 'C1', '--sha', sha))
+
+    def test_review_dispatches_as_before_when_no_verdict_file_can_be_prepared(self):
+        checkout = Path(self.repo)
+        inside = checkout / 'tmp dir \u00e9'
+        inside.mkdir()
+        obstacle = Path(self.tmp, 'refinery-verdicts')
+        obstacle.write_text('in the way', encoding='utf-8')
+
+        cases = [('C1', 'w1', inside, 'TMPDIR'), ('C2', 'w2', self.tmp, 'refinery-verdicts')]
+        for change, slot, tmp, reason in cases:
+            with self.subTest(change=change):
+                self.plan(change)
+                self.start(change, slot=slot)
+                worktree = checkout / '.refinery' / 'worktrees' / slot
+                sha = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST}, wt=worktree)
+                self.ok(self.flow('submit', change, '--sha', sha))
+                before = set(checkout.rglob('*'))
+                env = dict(os.environ, TMPDIR=str(tmp), TEMP=str(tmp), TMP=str(tmp))
+                r = self.ok(run_py(FLOW_PY, '--repo', self.repo, 'review', change, '--model', REVIEWER, env=env))
+                task = f'{change}-r1'
+                brief = Path(self.sdir, 'briefs', f'{task}.md')
+                self.assertEqual(r.stdout.splitlines(), [task, str(brief)])
+                brief_lines = self.read(brief).splitlines()
+                self.assertFalse(any(line.startswith('Verdict file: ') for line in brief_lines))
+                self.assertTrue(set(VERDICT_HANDOFF).isdisjoint(brief_lines))
+                row = self.rows()[-1]
+                self.assertEqual((row['event'], row['ticket'], row['task_id'], row['review_sha']),
+                                 ('DISPATCH', change, task, sha))
+                self.assertEqual(len(r.stderr.splitlines()), 1, r.stderr)
+                self.assertIn('no verdict file is offered for this review', r.stderr)
+                self.assertIn(reason, r.stderr)
+                self.assertEqual(set(checkout.rglob('*')) - before, {brief})
+
+        self.assertEqual(list(inside.iterdir()), [])
+        self.assertEqual(obstacle.read_text(encoding='utf-8'), 'in the way')
+
+    def assert_review_fallback(self, sha, returncode, stdout, stderr, reason, *, stdout_encoding='utf-8'):
+        task = 'C1-r1'
+        brief = Path(self.sdir, 'briefs', f'{task}.md')
+        self.assertEqual(returncode, 0, stdout + stderr)
+        brief_output = str(brief).encode(stdout_encoding, 'replace').decode(stdout_encoding)
+        self.assertEqual(stdout.splitlines(), [task, brief_output])
+        brief_lines = self.read(brief).splitlines()
+        self.assertFalse(any(line.startswith('Verdict file: ') for line in brief_lines))
+        self.assertTrue(set(VERDICT_HANDOFF).isdisjoint(brief_lines))
+        row = self.rows()[-1]
+        self.assertEqual((row['event'], row['ticket'], row['task_id'], row['review_sha']), ('DISPATCH', 'C1', task, sha))
+        self.assertEqual(len(stderr.splitlines()), 1, stderr)
+        self.assertIn('no verdict file is offered for this review', stderr)
+        self.assertIn(reason, stderr)
+
+    def test_review_dispatches_as_before_when_the_brief_cannot_encode_the_verdict_path(self):
+        sha = self.submitted()
+        bad_temp = Path(self.tmp, 'caf\udce9 temp')
+        try:
+            bad_temp.mkdir()
+        except (OSError, UnicodeError):
+            pass  # Some filesystems reject names containing undecodable bytes or unpaired surrogates.
+        else:
+            env = dict(os.environ, TMPDIR=str(bad_temp), TEMP=str(bad_temp), TMP=str(bad_temp))
+            r = run_py(FLOW_PY, '--repo', self.repo, 'review', 'C1', '--model', REVIEWER, env=env)
+            self.assert_review_fallback(sha, r.returncode, r.stdout, r.stderr, 'UTF-8')
+            self.assertEqual(list(bad_temp.iterdir()), [])
+            return
+
+        flow = _load('flow', 'flow.py')
+        with mock.patch.object(tempfile, 'tempdir', str(bad_temp)), \
+                redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+            rc = flow.cmd_review(argparse.Namespace(change='C1', model=REVIEWER, task_id=None), self.repo, self.sdir)
+        self.assert_review_fallback(sha, rc, stdout.getvalue(), stderr.getvalue(), 'UTF-8')
+
+    def test_review_dispatches_as_before_when_stdout_cannot_encode_the_verdict_path(self):
+        sha = self.submitted()
+        flow = _load('flow', 'flow.py')
+        review_temp = Path(self.tmp, 'review temp \u00e9')
+        review_temp.mkdir()
+        with io.TextIOWrapper(io.BytesIO(), encoding='ascii', errors='replace') as stdout, \
+                mock.patch.object(tempfile, 'tempdir', str(review_temp)), \
+                redirect_stdout(stdout), redirect_stderr(io.StringIO()) as stderr:
+            rc = flow.cmd_review(argparse.Namespace(change='C1', model=REVIEWER, task_id=None), self.repo, self.sdir)
+            stdout.flush()
+            actual = stdout.buffer.getvalue().decode('ascii')
+        self.assert_review_fallback(sha, rc, actual, stderr.getvalue(), 'stdout', stdout_encoding='ascii')
+        self.assertEqual(list(review_temp.iterdir()), [])
+
+    def test_review_dispatches_as_before_when_verdict_path_checks_raise(self):
+        sha = self.submitted()
+        flow = _load('flow', 'flow.py')
+        with mock.patch.object(tempfile, 'gettempdir', side_effect=TypeError('temp path check failed')), \
+                redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+            rc = flow.cmd_review(argparse.Namespace(change='C1', model=REVIEWER, task_id=None), self.repo, self.sdir)
+        self.assert_review_fallback(sha, rc, stdout.getvalue(), stderr.getvalue(), 'temp path check failed')
+
+    def test_review_dispatches_as_before_when_verdict_brief_write_fails(self):
+        sha = self.submitted()
+        flow = _load('flow', 'flow.py')
+        write_brief = flow.write_brief
+
+        def write_base_brief(sdir, task, lines):
+            if any(line.startswith('Verdict file: ') for line in lines):
+                raise OSError('cannot write the brief with a verdict path')
+            return write_brief(sdir, task, lines)
+
+        with mock.patch.object(tempfile, 'tempdir', self.tmp), \
+                mock.patch.object(flow, 'write_brief', side_effect=write_base_brief), \
+                redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+            rc = flow.cmd_review(argparse.Namespace(change='C1', model=REVIEWER, task_id=None), self.repo, self.sdir)
+        self.assert_review_fallback(sha, rc, stdout.getvalue(), stderr.getvalue(), 'cannot write the brief with a verdict path')
+
     def test_review_asks_criteria_and_refuses_same_family(self):
         sha = self.submitted()
         before = self.snap()
@@ -874,14 +1039,14 @@ class TestFlow(unittest.TestCase):
         self.assertEqual(self.snap(), before)
 
         r = self.ok(self.flow('review', 'C1', '--model', 'm52'))
-        task, brief = r.stdout.splitlines()
+        task, brief, _ = r.stdout.splitlines()
         self.assertEqual(task, 'C1-r1')
         d = self.rows()[-1]
         self.assertEqual({k: d.get(k) for k in ('event', 'role', 'review_sha', 'read_only', 'asked', 'flow')},
                          {'event': 'DISPATCH', 'role': 'review', 'review_sha': sha, 'read_only': True,
                           'asked': ['R1', 'R2', 'R3'], 'flow': 'review'})
         text = self.read(brief)
-        self.assertLessEqual(len(text.splitlines()), 34)
+        self.assertLessEqual(len(text.splitlines()), 37)
         for needle in (os.path.join(self.sdir, 'contracts', 'C1.json'), f'Commit to review: {sha}', f'Base: {self.base}',
                        'Ids to answer: R1, R2, R3', '"answer": "pass|fail|uncertain"', '"evidence"', '"findings"', '"notes"',
                        'Read only', f'diff {self.base} {sha}'):
@@ -901,12 +1066,12 @@ class TestFlow(unittest.TestCase):
             self.assertIn("reviewer's family", r.stderr)
         self.assertEqual(self.snap(), before)
         r = self.ok(self.flow('review', 'C1', '--model', REVIEWER))
-        task2, brief2 = r.stdout.splitlines()
+        task2, brief2, _ = r.stdout.splitlines()
         self.assertEqual(task2, 'C1-r2')
         d2 = self.rows()[-1]
         self.assertEqual((d2['review_sha'], d2['asked']), (sha2, ['R2', 'R3']))
         text2 = self.read(brief2)
-        self.assertLessEqual(len(text2.splitlines()), 34)
+        self.assertLessEqual(len(text2.splitlines()), 37)
         self.assertIn('Ids to answer: R2, R3', text2)
         self.assertIn(f'diff {sha} {sha2}', text2)
 
@@ -978,7 +1143,7 @@ class TestFlow(unittest.TestCase):
         self.ok(self.flow('submit', 'C1', '--sha', sha))
         trusted = os.path.join(self.sdir, 'trusted-hooks')
         shutil.rmtree(trusted)
-        _, brief = self.ok(self.flow('review', 'C1', '--model', REVIEWER)).stdout.splitlines()
+        _, brief, _ = self.ok(self.flow('review', 'C1', '--model', REVIEWER)).stdout.splitlines()
         self.assertFalse(os.path.exists(trusted))
         content = self.read(brief)
         checklist = Path(self.repo, '.refinery', 'review-checklist.md')
@@ -1028,7 +1193,7 @@ class TestFlow(unittest.TestCase):
         checklist_bytes = checklist.read_bytes()
         checklist.unlink()
         try:
-            _, brief2 = self.ok(self.flow('review', 'C1', '--model', REVIEWER)).stdout.splitlines()
+            _, brief2, _ = self.ok(self.flow('review', 'C1', '--model', REVIEWER)).stdout.splitlines()
         finally:
             checklist.write_bytes(checklist_bytes)
         content2 = self.read(brief2)
@@ -1073,6 +1238,38 @@ class TestFlow(unittest.TestCase):
         ])
 
     # A5
+
+    def test_verdict_refusal_shows_evidence_of_unruled_uncertain(self):
+        sha = self.submitted()
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+        long_evidence = '\u00e9' * 599 + '\n' + 'past the limit'
+        for evidence, display in (
+            ('Cannot see the callers.', 'Cannot see the callers.'),
+            ('Cannot see the callers.\nR4 evidence: \x1b[31mforged',
+             r'Cannot see the callers.\nR4 evidence: \x1b[31mforged'),
+            ('호출자를 확인했습니다.\n다음 줄\t\r\\\u2028\U000e0001',
+             '호출자를 확인했습니다.' + r'\n' + '다음 줄' + r'\t\r\\\u2028\U000e0001'),
+        ):
+            with self.subTest(evidence=evidence):
+                path = self.json_file({
+                    'review_sha': sha,
+                    'answers': [
+                        {'id': 'R1', 'answer': 'uncertain', 'evidence': evidence},
+                        {'id': 'R2', 'answer': 'uncertain', 'evidence': long_evidence},
+                        {'id': 'R3', 'answer': 'uncertain', 'evidence': 'Already ruled on.'},
+                    ],
+                    'notes': [],
+                })
+                before = self.snap()
+                r = self.flow('verdict', 'C1', '--file', path, '--rule', 'R3=pass:reviewed the callers')
+                self.assertEqual(r.returncode, 2)
+                self.assertEqual(r.stdout, '')
+                self.assertEqual(r.stderr.splitlines(), [
+                    f'refinery: refused verdict {path}: R1: an uncertain answer needs --rule R1=pass:REASON or --rule R1=fail:REASON',
+                    f'R1 evidence: {display}',
+                    f'R2 evidence: {long_evidence[:599]}\\n...',
+                ])
+                self.assertEqual(self.snap(), before)
 
     def test_verdict_form_rules(self):
         sha = self.submitted()
@@ -1476,7 +1673,7 @@ class TestFlow(unittest.TestCase):
         # The second review asks the failed criterion and the blocking finding, against the commit the first review read.
         text2 = self.read(self.ok(self.flow('review', 'C1', '--model', REVIEWER)).stdout.splitlines()[1])
         self.assertEqual(self.rows()[-1]['asked'], ['R2', 'F1'])
-        self.assertLessEqual(len(text2.splitlines()), 34)
+        self.assertLessEqual(len(text2.splitlines()), 37)
         for needle in ('Ids to answer: R2, F1', f'The first review read {sha}', f'diff {sha} {sha2}', stored):
             self.assertIn(needle, text2)
         closed = [{'id': 'R2', 'answer': 'pass', 'evidence': ''}, {'id': 'F1', 'answer': 'pass', 'evidence': ''}]
@@ -2907,7 +3104,7 @@ class TestFlow(unittest.TestCase):
         sha1 = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST})
         self.ok(self.flow('submit', 'C1', '--sha', sha1))
 
-        _, rev1_path = self.ok(self.flow('review', 'C1', '--model', REVIEWER)).stdout.splitlines()
+        _, rev1_path, verdict_path = self.ok(self.flow('review', 'C1', '--model', REVIEWER)).stdout.splitlines()
         rev1_lines = self.read(rev1_path).splitlines()
         self.assertLessEqual(len(rev1_lines), 37)
         at = rev1_lines.index('Findings: report a defect outside the listed ids only when, on the default configuration of git and the tools,')
@@ -2921,6 +3118,8 @@ class TestFlow(unittest.TestCase):
             'Ids to answer: R1, R2, R3',
             'Read only: do not edit, create or delete files in the repository or any of its worktrees. '
             "Do not commit, switch branches or start other agents. Delete any file this task created in the host's temporary location.",
+            f'Verdict file: {verdict_path}',
+            *VERDICT_HANDOFF,
             f'Read the change with: git -C "{self.repo}" diff {self.base} {sha1}',
             'Reviewed tree test count: 2',
             'Base tree test count: unknown',
@@ -2970,7 +3169,7 @@ class TestFlow(unittest.TestCase):
 
         sha2 = self.commit({'app.py': APP_SUB + '# fixed\n'})
         self.ok(self.flow('submit', 'C1', '--sha', sha2))
-        _, rev2_path = self.ok(self.flow('review', 'C1', '--model', REVIEWER)).stdout.splitlines()
+        _, rev2_path, _ = self.ok(self.flow('review', 'C1', '--model', REVIEWER)).stdout.splitlines()
         rev2_text = self.read(rev2_path)
         self.assertIn('the base commit already has is a note, which the Lead may plan as a new change', rev2_text)
 

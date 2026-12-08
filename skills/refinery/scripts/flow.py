@@ -23,14 +23,16 @@ import io
 import json
 import ntpath
 import os
+from pathlib import Path
 import re
 import statistics
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import slots  # noqa: E402
-from _fs import fail, file_lock, sha256_bytes, write_bytes, write_json  # noqa: E402
+from _fs import fail, file_lock, sha256_bytes, warn, write_bytes, write_json  # noqa: E402
 from _gate import check_gate_receipt, execute_gate, find_gate_receipt  # noqa: E402
 from _git import (  # noqa: E402
     git_diff_changed_lines,
@@ -802,7 +804,8 @@ def review_gate_evidence(primary, sdir, base, sha):
     yield from review_test_change_lines(primary, base, sha, cfg)
 
 
-def review_brief(primary, sdir, cpath, change, task, sha, base, prev, asked, fpath, invariants, requirements=(), sources=()):
+def review_brief(primary, sdir, cpath, change, task, sha, base, prev, asked, fpath, invariants,
+                 requirements=(), sources=(), *, verdict_path=None):
     checklist = os.path.join(primary, '.refinery', 'review-checklist.md')
     return [f'# Review brief: change {change}, task {task}',
             f'Contract (goal, scope, criteria): {cpath}',
@@ -819,6 +822,11 @@ def review_brief(primary, sdir, cpath, change, task, sha, base, prev, asked, fpa
             *([f'F ids are blocking findings of the first review; pass means closed: {fpath}'] if fpath else []),
             'Read only: do not edit, create or delete files in the repository or any of its worktrees. '
             "Do not commit, switch branches or start other agents. Delete any file this task created in the host's temporary location.",
+            *([f'Verdict file: {verdict_path}',
+               'If the host lets you write there, put only the verdict JSON below in that file and leave it in place '
+               'as the exception to temporary file cleanup. Then answer with one line saying the verdict is in the file.',
+               'Only if you cannot write there, follow the instruction below to return the verdict JSON as your answer.']
+              if verdict_path is not None else []),
             f'Read the change with: git -C "{primary}" diff {prev or base} {sha}',
             *review_gate_evidence(primary, sdir, base, sha),
             'Answer each listed id exactly once, judging each on its own. Unlisted ids are refused.',
@@ -843,6 +851,45 @@ def review_brief(primary, sdir, cpath, change, task, sha, base, prev, asked, fpa
             f'{{"review_sha": "{sha}", "answers": [{{"id": "<listed id>", "answer": "pass|fail|uncertain",',
             '  "evidence": "<text>"}], "findings": [{"location": "<file:line>", "trigger": "<input or steps>",',
             '  "consequence": "<what goes wrong>"}], "notes": ["<text>"]}']
+
+
+def prepare_verdict_path(primary, task):
+    worktrees = run_git_bytes(primary, 'worktree', 'list', '--porcelain', '-z', check=False)
+    if worktrees.returncode:
+        raise OSError(f'cannot list worktrees: {os.fsdecode(worktrees.stderr).strip()}')
+    roots = {Path(primary)}
+    roots.update(Path(os.fsdecode(field.removeprefix(b'worktree '))).resolve()
+                 for field in worktrees.stdout.split(b'\0') if field.startswith(b'worktree '))
+
+    temp = Path(tempfile.gettempdir())
+    key = sha256_bytes(os.fsencode(primary))[:16]
+    folder = temp / 'refinery-verdicts' / key
+    path = folder / f'{task}.json'
+    verdict_path = str(path)
+    if verdict_path.splitlines() != [verdict_path]:
+        raise ValueError('verdict path contains a line break')
+    try:
+        verdict_path.encode('utf-8')
+    except UnicodeEncodeError as e:
+        raise ValueError(f'verdict path cannot be written in the UTF-8 brief: {e}') from e
+    try:
+        verdict_path.encode(getattr(sys.stdout, 'encoding', None) or 'utf-8')
+    except UnicodeEncodeError as e:
+        raise ValueError(f'verdict path cannot be written to stdout: {e}') from e
+
+    ancestors = {parent for route in (folder, temp.resolve(), folder.resolve()) for parent in (route, *route.parents)}
+    for root in roots:
+        # File identity also detects spelling differences on case-insensitive POSIX volumes.
+        if root in ancestors or (root.exists() and any(p.exists() and p.samefile(root) for p in ancestors)):
+            raise ValueError(f'verdict directory must be outside the repository and its worktrees: {folder} '
+                             '(check TMPDIR, TEMP or TMP)')
+
+    folder.mkdir(parents=True, exist_ok=True)
+    # An existing folder may allow lookup but deny file creation.
+    with tempfile.TemporaryFile(dir=folder):
+        pass
+    path.unlink(missing_ok=True)
+    return verdict_path
 
 
 def cmd_review(a, primary, sdir):
@@ -878,13 +925,27 @@ def cmd_review(a, primary, sdir):
                     fail(f"refused: --model matches a writer's model; use reviewer {alternate!r} from the roster at {path}")
         prev = s['review']['review_sha'] if s['reviews'] else None
         fpath = stored(sdir, 'findings', s['review']['task_id']) if s['findings'] else None
-        brief = write_brief(sdir, task, review_brief(primary, sdir, cpath, a.change, task, s['sha'], s['first']['base_sha'], prev, asked,
-                                                     fpath, c.get('invariants', []), c.get('requirements', []), c.get('sources', ())))
+        brief_args = (primary, sdir, cpath, a.change, task, s['sha'], s['first']['base_sha'], prev, asked,
+                      fpath, c.get('invariants', []), c.get('requirements', []), c.get('sources', ()))
+        try:
+            verdict_path = prepare_verdict_path(primary, task)
+            brief = write_brief(sdir, task, review_brief(*brief_args, verdict_path=verdict_path))
+        except Exception as e:
+            verdict_path = None
+            reason = str(e) or type(e).__name__
+            if not reason.isprintable():
+                reason = json.dumps(reason)
+            encoding = getattr(sys.stderr, 'encoding', None) or 'utf-8'
+            reason = reason.encode(encoding, 'backslashreplace').decode(encoding)
+            warn(f'no verdict file is offered for this review: {reason}')
+            brief = write_brief(sdir, task, review_brief(*brief_args))
         append_event_unlocked(sdir, 'DISPATCH', [('ticket', a.change), ('task_id', task), ('role', 'review'), ('model', a.model.strip()),
                                                  ('slot', f"{s['first']['slot']}-readonly"), ('review_sha', s['sha']),
                                                  ('read_only', True), ('flow', 'review'), ('asked', asked)],
                               dispatch_family=fam)
     print(task, brief, sep='\n')
+    if verdict_path is not None:
+        print(verdict_path)
     return 0
 
 
@@ -908,6 +969,12 @@ def parse_dismiss(items, ids):
             fail(f"--dismiss {m.group(1)} names no finding of this verdict file (its findings: {', '.join(ids) or 'none'})")
         out[m.group(1)] = m.group(2).strip()
     return out
+
+
+def render_verdict_evidence(evidence):
+    clipped = evidence[:600] + ('...' if len(evidence) > 600 else '')
+    # ascii() supplies the escape for a single character. Omit its surrounding quotes.
+    return ''.join(ascii(char)[1:-1] if char == '\\' or not char.isprintable() else char for char in clipped)
 
 
 def check_verdict(v, rules, asked, sha, label):
@@ -940,7 +1007,20 @@ def check_verdict(v, rules, asked, sha, label):
         if ans != 'pass' and not x['evidence'].strip():
             bad(f'{i}: the answer {ans} needs evidence')
         if ans == 'uncertain' and i not in rules:
-            bad(f'{i}: an uncertain answer needs --rule {i}=pass:REASON or --rule {i}=fail:REASON')
+            # Keep the first refusal and include the evidence for other ids that also need a ruling.
+            unruled = {}
+            for answer in v['answers']:
+                if not isinstance(answer, dict) or sorted(answer) != ['answer', 'evidence', 'id']:
+                    continue
+                aid, evidence = answer['id'], answer['evidence']
+                if (isinstance(aid, str) and aid in asked and aid not in rules and aid not in got
+                        and answer['answer'] == 'uncertain' and text(evidence)):
+                    unruled.setdefault(aid, evidence)
+            evidence_lines = ''.join(
+                f'\n{aid} evidence: {render_verdict_evidence(evidence)}'
+                for aid, evidence in unruled.items()
+            )
+            bad(f'{i}: an uncertain answer needs --rule {i}=pass:REASON or --rule {i}=fail:REASON{evidence_lines}')
         got[i] = ans
     missing = [i for i in asked if i not in got]
     if missing:
