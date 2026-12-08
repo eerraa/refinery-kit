@@ -65,6 +65,212 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix='refinery-init-test-')
         self.addCleanup(lambda: _rmtree_force(self.tmp))
 
+    def render_plan(self, repo, answers, *options):
+        path = Path(self.tmp, 'render-answers.json')
+        path.write_text(json.dumps(answers), encoding='utf-8')
+        args = ('--repo', str(repo), '--answers', str(path), *options)
+        plan = run_py(RENDER_PY, *args, '--dry-run')
+        self.assertEqual(plan.returncode, 0, plan.stdout + plan.stderr)
+        plan_hash = plan.stdout.splitlines()[0].removeprefix('PLAN_HASH=')
+        return plan.stdout, (*args, '--apply', '--plan-hash', plan_hash)
+
+    def apply_render_plan(self, args):
+        result = run_py(RENDER_PY, *args)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    def test_update_keeps_text_outside_managed_block(self):
+        for mode in ('private', 'team'):
+            for newline in (b'\n', b'\r\n'):
+                with self.subTest(mode=mode, newline=newline):
+                    repo = Path(self.tmp, f'{mode}-{len(newline)}')
+                    init_repo(repo)
+                    answers = {'mode': mode, 'worktrees_dir': 'nested/slots',
+                               'gate_cmd': 'echo ok', 'gate_count_regex': '^ok$'}
+                    _, apply = self.render_plan(repo, answers)
+                    self.apply_render_plan(apply)
+                    if mode == 'private':
+                        target = repo / '.git/info/exclude'
+                        begin, end = b'# >>> refinery-kit private >>>', b'# <<< refinery-kit private <<<'
+                        managed = [b'.refinery/', b'/nested/slots/']
+                        label = 'info/exclude'
+                    else:
+                        target = repo / '.gitignore'
+                        begin, end = b'# >>> refinery-kit >>>', b'# <<< refinery-kit >>>'
+                        managed = [b'/nested/slots/']
+                        label = '.gitignore'
+                    prefix = b'# before' + newline * 3
+                    suffix = newline * 3 + b'# after\r\nuntracked.txt'
+                    target.write_bytes(prefix + newline.join([begin, b'/old/path/', end]) + suffix)
+                    expected = prefix + newline.join([begin, *managed, end]) + suffix
+                    for attempt in range(3):
+                        plan, apply = self.render_plan(repo, {}, '--update')
+                        self.assertEqual(any(line.startswith('[UPDATE] ') and line.endswith(label)
+                                             for line in plan.splitlines()), attempt == 0, plan)
+                        self.apply_render_plan(apply)
+                        self.assertEqual(target.read_bytes(), expected)
+
+    def test_update_keeps_config_bytes_and_lists_changed_keys(self):
+        repo = Path(self.tmp, 'formatted-config')
+        init_repo(repo)
+        _, apply = self.render_plan(repo, {'gate_cmd': 'echo ok', 'gate_count_regex': '^ok$'})
+        self.apply_render_plan(apply)
+        path = repo / '.refinery/config.json'
+        config = json.loads(path.read_bytes())
+        formatted = (json.dumps(config, ensure_ascii=False) + '\r\n').encode('utf-8')
+        path.write_bytes(formatted)
+        plan, apply = self.render_plan(repo, {}, '--update')
+        with self.subTest('equal values'):
+            self.assertNotIn('[UPDATE] .refinery/config.json', plan)
+            self.apply_render_plan(apply)
+            self.assertEqual(path.read_bytes(), formatted)
+
+        del config['checks']['skip_regex']
+        path.write_bytes(json.dumps(config).encode('utf-8'))
+        plan, apply = self.render_plan(repo, {'gate_count_regex': '^pass$'}, '--update')
+        with self.subTest('changed and added keys'):
+            summary = plan.split('[UPDATE] .refinery/config.json\n', 1)[1].split('--- a/', 1)[0]
+            self.assertEqual(summary.splitlines(), [
+                'checks.gate_count_regex: "^ok$" -> "^pass$"',
+                'checks.skip_regex: (absent) -> null',
+            ])
+            self.apply_render_plan(apply)
+            config['checks'].update(gate_count_regex='^pass$', skip_regex=None)
+            self.assertEqual(json.loads(path.read_bytes()), config)
+            self.assertTrue(path.read_bytes().endswith(b'\n'))
+
+    def test_update_plans_manifest_and_binds_old_content(self):
+        repo = Path(self.tmp, 'manifest-plan')
+        init_repo(repo)
+        manifest = repo / '.refinery/.manifest.json'
+        first, apply = self.render_plan(repo, {'gate_cmd': 'echo ok', 'gate_count_regex': '^ok$'})
+        with self.subTest('first init'):
+            self.assertFalse(manifest.exists())
+            self.assertIn('[CREATE] .refinery/.manifest.json', first)
+            self.assertIn('+++ b/.refinery/.manifest.json', first)
+        self.apply_render_plan(apply)
+        config = repo / '.refinery/config.json'
+        extra = {'flags': ['keep', False]}
+        manifest.write_bytes(json.dumps(dict(json.loads(manifest.read_bytes()), extension=extra)).encode('utf-8') + b'\n')
+        answers = {'gate_count_regex': '^pass$'}
+        plan, apply = self.render_plan(repo, answers, '--update')
+        with self.subTest('manifest diff is last'):
+            actions = [line for line in plan.splitlines() if line.startswith('[')]
+            self.assertEqual(actions[-1], '[UPDATE] .refinery/.manifest.json', plan)
+            self.assertIn('+++ b/.refinery/.manifest.json', plan)
+        original = {path: path.read_bytes() for path in (manifest, config)}
+        for changed_file, before, after in (
+            (manifest, b'\n', b'\r\n'),
+            (config, b'\n', b'\r\n'),
+            (config, b'"^ok$"', b'"^other$"'),
+        ):
+            with self.subTest(stale=changed_file.name, changed=before):
+                try:
+                    edited = original[changed_file].replace(before, after)
+                    self.assertNotEqual(edited, original[changed_file])
+                    changed_file.write_bytes(edited)
+                    result = run_py(RENDER_PY, *apply)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn('plan_hash mismatch (expected ', result.stderr)
+                    self.assertIn('); rerun --dry-run', result.stderr)
+                    self.assertEqual(changed_file.read_bytes(), edited)
+                finally:
+                    for path, content in original.items():
+                        path.write_bytes(content)
+
+        _, apply = self.render_plan(repo, answers, '--update')
+        applied = self.apply_render_plan(apply)
+        with self.subTest('unknown key persists'):
+            self.assertEqual(json.loads(manifest.read_bytes()).get('extension'), extra)
+            self.assertIn('.manifest.json preserved=', applied)
+        with self.subTest('unchanged manifest'):
+            timestamp = manifest.stat().st_mtime_ns
+            plan, apply = self.render_plan(repo, answers, '--update')
+            self.assertNotIn('.refinery/.manifest.json', plan)
+            self.assertIn('written=none', self.apply_render_plan(apply))
+            self.assertEqual(manifest.stat().st_mtime_ns, timestamp)
+
+    def test_update_inherits_repo_name_and_extra_never(self):
+        repo = Path(self.tmp, 'checkout-folder')
+        init_repo(repo)
+        _, apply = self.render_plan(repo, {
+            'repo_name': 'Configured name', 'extra_never': 'Keep a local rule.', 'stacks': ['python'],
+            'guidance_files': ['guidance.md'], 'gate_cmd': 'echo ok', 'gate_count_regex': '^ok$',
+        })
+        self.apply_render_plan(apply)
+        ref = repo / '.refinery'
+        manifest = ref / '.manifest.json'
+        data = json.loads(manifest.read_bytes())
+        with self.subTest('stored answers'):
+            self.assertEqual(data.get('extra_never'), 'Keep a local rule.')
+            self.assertNotIn('stacks', data)
+            self.assertNotIn('guidance_files', data)
+
+        for answers, name, rule in (
+            ({}, 'Configured name', 'Keep a local rule.'),
+            ({'repo_name': 'New name', 'extra_never': ''}, 'New name', ''),
+        ):
+            with self.subTest(answers=answers):
+                _, apply = self.render_plan(repo, answers, '--update')
+                self.apply_render_plan(apply)
+                self.assertEqual(json.loads((ref / 'config.json').read_bytes())['repo_name'], name)
+                profile = (ref / 'profile.md').read_text(encoding='utf-8')
+                self.assertIn(rule or 'Governance changes', profile)
+                if not rule:
+                    self.assertNotIn('Keep a local rule.', profile)
+                self.assertNotIn('guidance.md', profile)
+                checklist = (ref / 'review-checklist.md').read_text(encoding='utf-8')
+                self.assertNotIn('Python Hygiene', checklist)
+                self.assertEqual(json.loads(manifest.read_bytes()).get('extra_never'), rule or None)
+
+    def test_render_help_lists_answer_keys_and_update_names_retired_keys(self):
+        import ast
+        import re
+
+        tree = ast.parse(Path(RENDER_PY).read_text(encoding='utf-8'))
+        answer_keys = set()
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and ast.unparse(node.func) == 'answers.get'):
+                if isinstance(node.args[0], ast.Constant):
+                    answer_keys.add(node.args[0].value)
+            elif isinstance(node, ast.Subscript) and ast.unparse(node.value) == 'answers':
+                answer_keys.add(ast.literal_eval(node.slice))
+            elif isinstance(node, ast.Compare) and ast.unparse(node.comparators[0]) == 'answers':
+                answer_keys.add(ast.literal_eval(node.left))
+            elif isinstance(node, ast.Call) and ast.unparse(node.func) == '_optional_regex':
+                answer_keys.add(ast.literal_eval(node.args[2]))
+        help_result = run_py(RENDER_PY, '--help')
+        self.assertEqual(help_result.returncode, 0, help_result.stderr)
+        help_keys = re.findall(r'^  ([a-z][a-z_]+) +\S', help_result.stdout, re.M)
+        with self.subTest('help keys'):
+            self.assertCountEqual(help_keys, answer_keys)
+
+        for with_manifest in (True, False):
+            with self.subTest(with_manifest=with_manifest):
+                repo = Path(self.tmp, f'retired-keys-{with_manifest}')
+                init_repo(repo)
+                _, apply = self.render_plan(repo, {
+                    'repo_name': 'Configured name', 'gate_cmd': 'echo ok', 'gate_count_regex': '^ok$',
+                })
+                self.apply_render_plan(apply)
+                ref = repo / '.refinery'
+                if not with_manifest:
+                    (ref / '.manifest.json').unlink()
+                path = ref / 'config.json'
+                config = json.loads(path.read_bytes())
+                config.update(staging_slot='old', extension={'keep': 'value'})
+                config['checks']['gate_at_submit'] = True
+                path.write_bytes(json.dumps(config).encode('utf-8'))
+                plan, apply = self.render_plan(repo, {'gate_count_regex': '^pass$'}, '--update')
+                self.assertEqual([line for line in plan.splitlines() if line.startswith('RETIRED_CONFIG_KEY=')],
+                                 ['RETIRED_CONFIG_KEY=staging_slot'])
+                applied = self.apply_render_plan(apply)
+                self.assertNotIn('RETIRED_CONFIG_KEY=', applied)
+                config['checks']['gate_count_regex'] = '^pass$'
+                self.assertEqual(json.loads(path.read_bytes()), config)
+
+
     def test_discover_node_ts_collisions_and_sibling_recommendation(self):
         repo = os.path.join(self.tmp, 'webapp')
         init_repo(repo)
@@ -742,8 +948,8 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
         exclude = os.path.join(repo, '.git', 'info', 'exclude')
         answers = {'gate_cmd': 'python -m unittest', 'fast_cmd': 'python -m unittest -q',
                    'gate_count_regex': r'^Ran ([0-9]+) tests? in '}
-        _, ops, _, manifest, _ = render._build_plan(repo, exclude, answers, False, [])
-        render._apply(repo, ops, manifest)
+        _, ops, _, _, _ = render._build_plan(repo, exclude, answers, False, [])
+        render._apply(ops)
         cfg_path = os.path.join(repo, '.refinery', 'config.json')
         with open(cfg_path, encoding='utf-8') as f:
             cfg = json.load(f)
