@@ -854,35 +854,42 @@ def review_brief(primary, sdir, cpath, change, task, sha, base, prev, asked, fpa
 
 
 def prepare_verdict_path(primary, task):
+    worktrees = run_git_bytes(primary, 'worktree', 'list', '--porcelain', '-z', check=False)
+    if worktrees.returncode:
+        raise OSError(f'cannot list worktrees: {os.fsdecode(worktrees.stderr).strip()}')
+    roots = {Path(primary)}
+    roots.update(Path(os.fsdecode(field.removeprefix(b'worktree '))).resolve()
+                 for field in worktrees.stdout.split(b'\0') if field.startswith(b'worktree '))
+
+    temp = Path(tempfile.gettempdir())
+    key = sha256_bytes(os.fsencode(primary))[:16]
+    folder = temp / 'refinery-verdicts' / key
+    path = folder / f'{task}.json'
+    verdict_path = str(path)
+    if verdict_path.splitlines() != [verdict_path]:
+        raise ValueError('verdict path contains a line break')
     try:
-        worktrees = run_git_bytes(primary, 'worktree', 'list', '--porcelain', '-z', check=False)
-        if worktrees.returncode:
-            raise OSError(f'cannot list worktrees: {os.fsdecode(worktrees.stderr).strip()}')
-        roots = {Path(primary)}
-        roots.update(Path(os.fsdecode(field.removeprefix(b'worktree '))).resolve()
-                     for field in worktrees.stdout.split(b'\0') if field.startswith(b'worktree '))
+        verdict_path.encode('utf-8')
+    except UnicodeEncodeError as e:
+        raise ValueError(f'verdict path cannot be written in the UTF-8 brief: {e}') from e
+    try:
+        verdict_path.encode(getattr(sys.stdout, 'encoding', None) or 'utf-8')
+    except UnicodeEncodeError as e:
+        raise ValueError(f'verdict path cannot be written to stdout: {e}') from e
 
-        temp = Path(tempfile.gettempdir())
-        key = sha256_bytes(os.fsencode(primary))[:16]
-        folder = temp / 'refinery-verdicts' / key
-        ancestors = {parent for path in (folder, temp.resolve(), folder.resolve()) for parent in (path, *path.parents)}
-        for root in roots:
-            # File identity also detects spelling differences on case-insensitive POSIX volumes.
-            if root in ancestors or (root.exists() and any(p.exists() and p.samefile(root) for p in ancestors)):
-                raise ValueError(f'verdict directory must be outside the repository and its worktrees: {folder} '
-                                 '(check TMPDIR, TEMP or TMP)')
+    ancestors = {parent for route in (folder, temp.resolve(), folder.resolve()) for parent in (route, *route.parents)}
+    for root in roots:
+        # File identity also detects spelling differences on case-insensitive POSIX volumes.
+        if root in ancestors or (root.exists() and any(p.exists() and p.samefile(root) for p in ancestors)):
+            raise ValueError(f'verdict directory must be outside the repository and its worktrees: {folder} '
+                             '(check TMPDIR, TEMP or TMP)')
 
-        folder.mkdir(parents=True, exist_ok=True)
-        # An existing folder may allow lookup but deny file creation.
-        with tempfile.TemporaryFile(dir=folder):
-            pass
-        path = folder / f'{task}.json'
-        path.unlink(missing_ok=True)
-    except (OSError, RuntimeError, ValueError) as e:
-        reason = str(e)
-        warn(f'no verdict file is offered for this review: {reason if reason.isprintable() else json.dumps(reason)}')
-        return None
-    return path
+    folder.mkdir(parents=True, exist_ok=True)
+    # An existing folder may allow lookup but deny file creation.
+    with tempfile.TemporaryFile(dir=folder):
+        pass
+    path.unlink(missing_ok=True)
+    return verdict_path
 
 
 def cmd_review(a, primary, sdir):
@@ -918,10 +925,20 @@ def cmd_review(a, primary, sdir):
                     fail(f"refused: --model matches a writer's model; use reviewer {alternate!r} from the roster at {path}")
         prev = s['review']['review_sha'] if s['reviews'] else None
         fpath = stored(sdir, 'findings', s['review']['task_id']) if s['findings'] else None
-        verdict_path = prepare_verdict_path(primary, task)
-        brief = write_brief(sdir, task, review_brief(primary, sdir, cpath, a.change, task, s['sha'], s['first']['base_sha'], prev, asked,
-                                                     fpath, c.get('invariants', []), c.get('requirements', []), c.get('sources', ()),
-                                                     verdict_path=verdict_path))
+        brief_args = (primary, sdir, cpath, a.change, task, s['sha'], s['first']['base_sha'], prev, asked,
+                      fpath, c.get('invariants', []), c.get('requirements', []), c.get('sources', ()))
+        try:
+            verdict_path = prepare_verdict_path(primary, task)
+            brief = write_brief(sdir, task, review_brief(*brief_args, verdict_path=verdict_path))
+        except Exception as e:
+            verdict_path = None
+            reason = str(e) or type(e).__name__
+            if not reason.isprintable():
+                reason = json.dumps(reason)
+            encoding = getattr(sys.stderr, 'encoding', None) or 'utf-8'
+            reason = reason.encode(encoding, 'backslashreplace').decode(encoding)
+            warn(f'no verdict file is offered for this review: {reason}')
+            brief = write_brief(sdir, task, review_brief(*brief_args))
         append_event_unlocked(sdir, 'DISPATCH', [('ticket', a.change), ('task_id', task), ('role', 'review'), ('model', a.model.strip()),
                                                  ('slot', f"{s['first']['slot']}-readonly"), ('review_sha', s['sha']),
                                                  ('read_only', True), ('flow', 'review'), ('asked', asked)],
@@ -952,6 +969,12 @@ def parse_dismiss(items, ids):
             fail(f"--dismiss {m.group(1)} names no finding of this verdict file (its findings: {', '.join(ids) or 'none'})")
         out[m.group(1)] = m.group(2).strip()
     return out
+
+
+def render_verdict_evidence(evidence):
+    clipped = evidence[:600] + ('...' if len(evidence) > 600 else '')
+    # ascii() supplies the escape for a single character. Omit its surrounding quotes.
+    return ''.join(ascii(char)[1:-1] if char == '\\' or not char.isprintable() else char for char in clipped)
 
 
 def check_verdict(v, rules, asked, sha, label):
@@ -992,9 +1015,9 @@ def check_verdict(v, rules, asked, sha, label):
                 aid, evidence = answer['id'], answer['evidence']
                 if (isinstance(aid, str) and aid in asked and aid not in rules and aid not in got
                         and answer['answer'] == 'uncertain' and text(evidence)):
-                    unruled.setdefault(aid, evidence[:600] + ('...' if len(evidence) > 600 else ''))
+                    unruled.setdefault(aid, evidence)
             evidence_lines = ''.join(
-                f'\n{aid} evidence: {evidence if evidence.isprintable() else json.dumps(evidence)}'
+                f'\n{aid} evidence: {render_verdict_evidence(evidence)}'
                 for aid, evidence in unruled.items()
             )
             bad(f'{i}: an uncertain answer needs --rule {i}=pass:REASON or --rule {i}=fail:REASON{evidence_lines}')

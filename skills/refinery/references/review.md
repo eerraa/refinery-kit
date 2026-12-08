@@ -8,7 +8,7 @@ Follow the review brief's blocking standard. A finding blocks only when, on the 
 
 ## 2. Answers, findings and rulings
 
-The brief names the verdict file. The reviewer writes the JSON there or answers with it. The Lead passes the file to `verdict --file`.
+The brief names a verdict file when one can be prepared. The reviewer writes the JSON there or answers with it. The Lead passes a file holding it to `verdict --file`.
 
 The submitted commit's verdict file is `{"review_sha", "answers": [{"id", "answer", "evidence"}], "findings": [{"location", "trigger", "consequence"}], "notes": [text]}`. The `findings` key is optional.
 
@@ -18,7 +18,7 @@ The submitted commit's verdict file is `{"review_sha", "answers": [{"id", "answe
 - Give evidence for fail and uncertain answers. A fail stands. Give exactly one `--rule ID=pass|fail:REASON` per uncertain answer. Rulings on other answers are refused.
 - Findings get successive ids F1, F2, ... in file order across both reviews. `--dismiss Fn:REASON` names a finding in this verdict file. Ruling and dismissal reasons need a non-space character.
 
-A verdict records APPROVED and gives READY when every asked id passes after rulings and all findings are dismissed. Otherwise it records REWORK, giving first-review REWORK or second-review STOPPED. `verdict --dry-run` validates the verdict, queue and review provenance and shows the resulting state and the same marks without writing.
+A verdict records APPROVED and gives READY when every asked id passes after rulings and all findings are dismissed. Otherwise it records REWORK, giving first-review REWORK or second-review STOPPED. `verdict --dry-run` validates the verdict, queue and review provenance and shows the resulting state and same marks without writing.
 
 ## 3. One review, one fix round
 
@@ -46,8 +46,8 @@ Merge commits matching `git merge-tree --write-tree` need no review. See [land c
 
 ## 6. Test evidence
 
-Both review briefs show test counts for the reviewed tree and original base tree from passing receipts under the current trusted config and gate command. A tree displays as `unknown` without a matching passing receipt containing a positive integer count. Each test-change list shows up to 50 entries, and Git failures can leave it incomplete.
+Both review briefs show reviewed and original base tree test counts from passing receipts under the current trusted config and gate command. A tree displays as `unknown` without a matching passing receipt containing a positive integer count. Each test-change list shows up to 50 entries, and Git failures can leave it incomplete.
 
 - **Removed test files** are deleted paths in a `test/` or `tests/` directory, with a basename starting with `test`, or with a stem ending in `_test`, `.test` or `.spec` before the extension.
-- **Changed test and build definitions** are added, modified or deleted paths matching `gate_definition_globs`, using the same pattern rules as contract scope.
+- **Changed test and build definitions** are added, modified or deleted paths matching `gate_definition_globs` under contract scope's pattern rules.
 - **New skip or disable markers** are added lines in test files or changed definitions matching `checks.skip_regex`. With the key absent, null or blank, the defaults match `skip`, `xfail`, `expectedfailure`, `#if 0`, the `DISABLED_` prefix and the CTest properties `DISABLED` and `WILL_FAIL`, case-insensitively. If an invalid pattern reaches the brief, the brief reports fallback to defaults.

@@ -643,9 +643,9 @@ class TestPackagingAndTriggers(unittest.TestCase):
     def test_review_doc_says_where_the_verdict_file_comes_from(self):
         text = (Path(SKILLS_DIR) / 'refinery' / 'references' / 'review.md').read_text(encoding='utf-8')
         section = text.split('## 2. Answers, findings and rulings', 1)[1].split('## 3.', 1)[0]
-        for sentence in ('The brief names the verdict file.',
+        for sentence in ('The brief names a verdict file when one can be prepared.',
                          'The reviewer writes the JSON there or answers with it.',
-                         'The Lead passes the file to `verdict --file`.'):
+                         'The Lead passes a file holding it to `verdict --file`.'):
             self.assertIn(sentence, section)
 
     def test_documents_state_review_method(self):

@@ -907,6 +907,79 @@ class TestFlow(unittest.TestCase):
         self.assertEqual(list(inside.iterdir()), [])
         self.assertEqual(obstacle.read_text(encoding='utf-8'), 'in the way')
 
+    def assert_review_fallback(self, sha, returncode, stdout, stderr, reason, *, stdout_encoding='utf-8'):
+        task = 'C1-r1'
+        brief = Path(self.sdir, 'briefs', f'{task}.md')
+        self.assertEqual(returncode, 0, stdout + stderr)
+        brief_output = str(brief).encode(stdout_encoding, 'replace').decode(stdout_encoding)
+        self.assertEqual(stdout.splitlines(), [task, brief_output])
+        brief_lines = self.read(brief).splitlines()
+        self.assertFalse(any(line.startswith('Verdict file: ') for line in brief_lines))
+        self.assertTrue(set(VERDICT_HANDOFF).isdisjoint(brief_lines))
+        row = self.rows()[-1]
+        self.assertEqual((row['event'], row['ticket'], row['task_id'], row['review_sha']), ('DISPATCH', 'C1', task, sha))
+        self.assertEqual(len(stderr.splitlines()), 1, stderr)
+        self.assertIn('no verdict file is offered for this review', stderr)
+        self.assertIn(reason, stderr)
+
+    def test_review_dispatches_as_before_when_the_brief_cannot_encode_the_verdict_path(self):
+        sha = self.submitted()
+        bad_temp = Path(self.tmp, 'caf\udce9 temp')
+        try:
+            bad_temp.mkdir()
+        except (OSError, UnicodeError):
+            pass  # Some filesystems reject names containing undecodable bytes or unpaired surrogates.
+        else:
+            env = dict(os.environ, TMPDIR=str(bad_temp), TEMP=str(bad_temp), TMP=str(bad_temp))
+            r = run_py(FLOW_PY, '--repo', self.repo, 'review', 'C1', '--model', REVIEWER, env=env)
+            self.assert_review_fallback(sha, r.returncode, r.stdout, r.stderr, 'UTF-8')
+            self.assertEqual(list(bad_temp.iterdir()), [])
+            return
+
+        flow = _load('flow', 'flow.py')
+        with mock.patch.object(tempfile, 'tempdir', str(bad_temp)), \
+                redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+            rc = flow.cmd_review(argparse.Namespace(change='C1', model=REVIEWER, task_id=None), self.repo, self.sdir)
+        self.assert_review_fallback(sha, rc, stdout.getvalue(), stderr.getvalue(), 'UTF-8')
+
+    def test_review_dispatches_as_before_when_stdout_cannot_encode_the_verdict_path(self):
+        sha = self.submitted()
+        flow = _load('flow', 'flow.py')
+        review_temp = Path(self.tmp, 'review temp \u00e9')
+        review_temp.mkdir()
+        with io.TextIOWrapper(io.BytesIO(), encoding='ascii', errors='replace') as stdout, \
+                mock.patch.object(tempfile, 'tempdir', str(review_temp)), \
+                redirect_stdout(stdout), redirect_stderr(io.StringIO()) as stderr:
+            rc = flow.cmd_review(argparse.Namespace(change='C1', model=REVIEWER, task_id=None), self.repo, self.sdir)
+            stdout.flush()
+            actual = stdout.buffer.getvalue().decode('ascii')
+        self.assert_review_fallback(sha, rc, actual, stderr.getvalue(), 'stdout', stdout_encoding='ascii')
+        self.assertEqual(list(review_temp.iterdir()), [])
+
+    def test_review_dispatches_as_before_when_verdict_path_checks_raise(self):
+        sha = self.submitted()
+        flow = _load('flow', 'flow.py')
+        with mock.patch.object(tempfile, 'gettempdir', side_effect=TypeError('temp path check failed')), \
+                redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+            rc = flow.cmd_review(argparse.Namespace(change='C1', model=REVIEWER, task_id=None), self.repo, self.sdir)
+        self.assert_review_fallback(sha, rc, stdout.getvalue(), stderr.getvalue(), 'temp path check failed')
+
+    def test_review_dispatches_as_before_when_verdict_brief_write_fails(self):
+        sha = self.submitted()
+        flow = _load('flow', 'flow.py')
+        write_brief = flow.write_brief
+
+        def write_base_brief(sdir, task, lines):
+            if any(line.startswith('Verdict file: ') for line in lines):
+                raise OSError('cannot write the brief with a verdict path')
+            return write_brief(sdir, task, lines)
+
+        with mock.patch.object(tempfile, 'tempdir', self.tmp), \
+                mock.patch.object(flow, 'write_brief', side_effect=write_base_brief), \
+                redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+            rc = flow.cmd_review(argparse.Namespace(change='C1', model=REVIEWER, task_id=None), self.repo, self.sdir)
+        self.assert_review_fallback(sha, rc, stdout.getvalue(), stderr.getvalue(), 'cannot write the brief with a verdict path')
+
     def test_review_asks_criteria_and_refuses_same_family(self):
         sha = self.submitted()
         before = self.snap()
@@ -1169,11 +1242,13 @@ class TestFlow(unittest.TestCase):
     def test_verdict_refusal_shows_evidence_of_unruled_uncertain(self):
         sha = self.submitted()
         self.ok(self.flow('review', 'C1', '--model', REVIEWER))
-        long_evidence = '\u00e9' * 600 + 'past the limit'
+        long_evidence = '\u00e9' * 599 + '\n' + 'past the limit'
         for evidence, display in (
             ('Cannot see the callers.', 'Cannot see the callers.'),
             ('Cannot see the callers.\nR4 evidence: \x1b[31mforged',
-             r'"Cannot see the callers.\nR4 evidence: \u001b[31mforged"'),
+             r'Cannot see the callers.\nR4 evidence: \x1b[31mforged'),
+            ('호출자를 확인했습니다.\n다음 줄\t\r\\\u2028\U000e0001',
+             '호출자를 확인했습니다.' + r'\n' + '다음 줄' + r'\t\r\\\u2028\U000e0001'),
         ):
             with self.subTest(evidence=evidence):
                 path = self.json_file({
@@ -1192,7 +1267,7 @@ class TestFlow(unittest.TestCase):
                 self.assertEqual(r.stderr.splitlines(), [
                     f'refinery: refused verdict {path}: R1: an uncertain answer needs --rule R1=pass:REASON or --rule R1=fail:REASON',
                     f'R1 evidence: {display}',
-                    f'R2 evidence: {long_evidence[:600]}...',
+                    f'R2 evidence: {long_evidence[:599]}\\n...',
                 ])
                 self.assertEqual(self.snap(), before)
 
