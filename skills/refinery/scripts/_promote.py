@@ -289,8 +289,9 @@ def run_promote(args):
             'target_branch': target_branch, 'target_ref': target_ref,
             'target_worktree': target_wt, 'expected_head': expected_sha, 'candidate_sha': cand_sha,
             'ticket_shas': ticket_shas, 'family_independent': all_indep,
-            'unreviewed': sorted(unreviewed),
         }
+        if unreviewed:
+            journal['unreviewed'] = sorted(unreviewed)
         write_json(jpath, journal)
 
         # CAS update-ref FIRST: if interrupted before CAS, target_wt was untouched;

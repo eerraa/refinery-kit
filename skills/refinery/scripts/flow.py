@@ -735,7 +735,7 @@ def cmd_submit(a, primary, sdir):
             fails.append(f"FAIL tests: not found in any file of {sha[:12]}: {'; '.join(miss)}")
     if not fails:
         # The diff from start's base routes the change. A lane the Lead raised stays raised in later rounds.
-        lane, why = lane_of(primary, cfg, base, sha, forced=a.strict or s['raised'])
+        lane, why = lane_of(primary, cfg, base, sha, forced=getattr(a, 'strict', False) or s['raised'])
         full_gate = full_gate and lane != 'light'
         if full_gate:
             gate_res = execute_gate(a.repo, a.primary, sha, base, ticket=a.change)

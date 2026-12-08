@@ -6,6 +6,8 @@ Each change gets its own provisional release number on the way to `V1.0.0`.
 
 ## [Unreleased]
 
+- Add an adaptive path. With a `policy` in the trusted config, `flow.py submit` routes each change from its diff: changes under `.refinery/`, gate definitions, `policy.strict_paths` or above `policy.light_max_lines` keep the reviewed path, and `submit --strict` raises any change to it. Other changes pass the fast check, land on the unprotected integration branch before review with `flow.py land`, and are reviewed there in one reviewer session with `flow.py cover`. A rejected change is flagged and settled by a reviewed repair change. `flow.py release` checks that no unreviewed change remains and gates the integration head. `policy.max_unreviewed` caps the changes waiting for review. Under a policy, `start --self` no longer binds the run to one change. `next` and `report` show lanes, unreviewed changes and time to the integration branch against `policy.targets_minutes`. A config without `policy` behaves as before. See `skills/refinery/references/adaptive.md`.
+
 - Review briefs offer a verdict file outside the checkout when one can be prepared. If a file cannot be prepared, the review still dispatches and the reviewer returns the verdict JSON as the answer. `flow.py verdict --file` shows evidence when an uncertain answer needs a ruling.
 
 - Clarify review brief scope and temporary file cleanup, writer and fix brief authority, and gate receipt reuse in the profile. Document ignored input folders, the personal information check, evidence for test count patterns, and how to record and resume delegations without a change.

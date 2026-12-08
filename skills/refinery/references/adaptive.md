@@ -1,0 +1,29 @@
+# Adaptive path (`refinery`)
+
+Read this when the trusted config has a `policy`. Without one, every change takes the reviewed path in SKILL.md.
+
+## 1. Routing
+
+`submit` routes each change from its diff since start's base and prints `lane=light` or `lane=strict`. Land and promotion compute the lane again from the diff.
+
+A change is strict when the diff touches `.refinery/`, a `gate_definition_globs` path or a `policy.strict_paths` glob, when its changed lines exceed `policy.light_max_lines`, or when `policy.default_lane` is `strict`. `submit C --sha SHA --strict` raises a change to strict for all its rounds. Nothing lowers a lane. A strict change follows SKILL.md unchanged.
+
+## 2. Light lane
+
+1. `submit` runs the slot, scope and tests checks and `checks.fast_cmd`, never the gate. The light lane needs `checks.fast_cmd`.
+2. `land C...` puts SUBMITTED light changes on the integration branch before review (LANDED). It refuses other targets, a protected integration branch, and more than `policy.max_unreviewed` (default 8) unreviewed changes. Landing light changes alone runs no gate. A land that includes a READY change gates the candidate.
+3. `cover --model M [C...]` records one review per LANDED change (CHECKING). It prints a batch brief, then one line per change with its task, brief and verdict file. Dispatch one fresh read-only reviewer with the batch brief and record its handle for each task. Without names it takes every LANDED change the model may review and reports the others as skipped. [Reviewer independence](review.md#4-independence) is unchanged.
+4. Run `verdict C --file F` for each change. Approval gives PROMOTED. Any other verdict gives FLAGGED. A flagged change stays on the branch and gets no fix round. Plan a repair change, start it from the integration branch and link it with `flow.py rule "repairs C: <ids>" --change <repair>`. The repair takes its own lane and review. Once the repair is PROMOTED, the flagged change is settled. If the repair is flagged too, ask the owner.
+5. `review C --model M` before landing stays allowed. The change then follows the reviewed path.
+
+## 3. Release
+
+`release [--dry-run]` checks the integration head before the branch leaves by the project's own route (a pull request, or protected promotion of reviewed changes). It refuses while a change that landed before review has neither an approved review nor a reviewed, PROMOTED repair on the branch. It then requires a passing gate receipt for the head's tree and runs the gate when none matches. Run it before every hand-off of the branch.
+
+## 4. Lead builds
+
+With a policy, `start --self` leaves the run free for other changes. Self-build only small light changes and keep no detail of them afterwards. A reviewer of the Lead's family cannot cover them in a cross-family run. Leave rulings on your own change to the owner.
+
+## 5. Pace
+
+`next` shows each change's lane and lists the unreviewed changes on the branch. `report` shows minutes to the integration branch per lane against `policy.targets_minutes`. Cover when several changes wait or the cap is near.

@@ -7,6 +7,7 @@ A shareable, harness-agnostic [`agentskills.io`](https://agentskills.io) multi-s
 - A `/refinery` change takes at least one writer session, one reviewer session in a fresh context, and one full run of the configured gate command. The Lead session coordinates the work. A fix round adds a second review.
 - Use it when a change must be right on a branch others depend on and warrants independent review and a full gate before reaching the target branch. The repository's gate command should run tests that prove the change.
 - Skip it for edits you can verify directly, goals still in flux, or repositories whose gate command runs no tests. `start` fixes the contract's goal, scope, and invariants. Changing them requires the owner's approval. The gate requires a positive test count.
+- With a `policy` in `.refinery/config.json`, low-stakes changes take a lighter route inside `/refinery`: a fast check, landing on the integration branch before review, one reviewer session for several changes, and a full gate before the branch leaves ([adaptive.md](skills/refinery/references/adaptive.md)).
 - Use `refinery-council` when the Lead edits directly with a committee debate or an advisor's check after the edit.
 - Weigh the added sessions and gate time per task. The kit enforces no token or spending cap.
 
