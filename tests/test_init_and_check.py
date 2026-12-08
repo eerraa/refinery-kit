@@ -79,6 +79,141 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
 
+    def test_update_shows_diff_of_preserved_files(self):
+        for mode in ('team', 'private'):
+            repo = Path(self.tmp, mode)
+            init_repo(repo)
+            _, apply = self.render_plan(repo, {'mode': mode, 'gate_cmd': 'echo ok', 'gate_count_regex': '^ok$'})
+            self.apply_render_plan(apply)
+            names = ('profile.md', 'worker-envelope.md')
+            originals = {name: (repo / '.refinery' / name).read_bytes() for name in names}
+            samples = ((b'Local Caf\xe9\n', b'\n'), (b'Local CRLF\n', b'\r\n'), (b'Local last line', b'\n'))
+            for index, (line, newline) in enumerate(samples):
+                with self.subTest(mode=mode, line=line):
+                    answers = {'gate_count_regex': f'^{index}$'}
+                    expected_plan, _ = self.render_plan(repo, answers, '--update')
+                    kept = {name: (content + line).replace(b'\n', newline)
+                            for name, content in originals.items()}
+                    for name, content in kept.items():
+                        (repo / '.refinery' / name).write_bytes(content)
+
+                    plan, apply = self.render_plan(repo, answers, '--update')
+                    planned, *previews = plan.split('[PRESERVED] ')
+                    self.assertIn('PRESERVED_CUSTOMIZED=profile.md,worker-envelope.md\n', planned)
+                    self.assertEqual(planned.replace('PRESERVED_CUSTOMIZED=profile.md,worker-envelope.md\n', ''),
+                                     expected_plan)
+                    self.assertEqual(len(previews), len(names), plan)
+                    for name, preview in zip(names, previews):
+                        label = f'.refinery/{name}'
+                        self.assertTrue(preview.startswith(
+                            f'{label} (kept; diff to the new template, not applied)\n'
+                            f'--- a/{label}\n+++ b/{label}\n'), preview)
+                        self.assertIn('-' + line.decode('utf-8', errors='replace').rstrip('\n') + '\n', preview)
+
+                    replaced, _ = self.render_plan(repo, answers, '--update', '--replace', names[0])
+                    self.assertIn(f'[UPDATE] .refinery/{names[0]}\n', replaced)
+                    self.assertNotIn(f'[PRESERVED] .refinery/{names[0]} ', replaced)
+                    self.assertIn(f'[PRESERVED] .refinery/{names[1]} ', replaced)
+                    self.apply_render_plan(apply)
+                    for name, content in kept.items():
+                        self.assertEqual((repo / '.refinery' / name).read_bytes(), content)
+                        (repo / '.refinery' / name).write_bytes(originals[name])
+
+    def test_topology_refusal_names_release_and_apply_reports_what_is_left(self):
+        repo = Path(self.tmp, 'repo with spaces')
+        init_repo(repo)
+        _, apply = self.render_plan(repo, {'mode': 'private', 'gate_cmd': 'echo ok', 'gate_count_regex': '^ok$'})
+        self.apply_render_plan(apply)
+        repo_arg = ('--repo', str(repo))
+        result = run_py(SLOTS_PY, *repo_arg, 'init')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        head = git(repo, 'rev-parse', 'HEAD')
+        for slot in ('w1', 'w2'):
+            result = run_py(SLOTS_PY, *repo_arg, 'prepare', slot, '--base', head, '--ticket', 'T1', '--reserve')
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        refinery = repo / '.refinery'
+        before = {path: path.read_bytes() for path in refinery.rglob('*') if path.is_file()}
+        answers = {'worktrees_dir': 'new/slots'}
+        answers_path = Path(self.tmp, 'topology.json')
+        answers_path.write_text(json.dumps(answers), encoding='utf-8')
+        result = run_py(RENDER_PY, *repo_arg, '--answers', str(answers_path), '--update', '--dry-run')
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn('refused topology update (worktrees_dir) while slots have active leases '
+                      '(w1=IN_PROGRESS, w2=IN_PROGRESS)', result.stderr)
+        self.assertIn('confirm', result.stderr)
+        self.assertIn('work is finished', result.stderr)
+        self.assertIn('commits it still holds', result.stderr)
+        for slot in ('w1', 'w2'):
+            self.assertRegex(result.stderr, rf'(?m)^.*slots\.py --repo .+ release {slot} --reason TEXT$')
+        self.assertEqual({path: path.read_bytes() for path in refinery.rglob('*') if path.is_file()}, before)
+
+        for slot in ('w1', 'w2'):
+            result = run_py(SLOTS_PY, *repo_arg, 'release', slot, '--reason', 'work finished')
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        queue = refinery / 'state/QUEUE.json'
+        queue_before = queue.read_bytes()
+        worktrees_before = git(repo, 'worktree', 'list', '--porcelain')
+        _, apply = self.render_plan(repo, answers, '--update')
+        report = self.apply_render_plan(apply).splitlines()
+        self.assertEqual(len(report), 2, report)
+        self.assertIn('settings files only', report[1])
+        self.assertIn('queue and worktrees were not changed', report[1])
+        self.assertRegex(report[1], r'slots\.py --repo .+ init.*check\.py --repo .+ --strict')
+        self.assertEqual(queue.read_bytes(), queue_before)
+        self.assertEqual(git(repo, 'worktree', 'list', '--porcelain'), worktrees_before)
+        self.assertFalse((repo / 'new/slots').exists())
+
+    def test_discover_reports_missing_keys_leases_and_existing_worktrees_dir(self):
+        repo = Path(self.tmp, 'discovery')
+        init_repo(repo)
+        state = repo / '.refinery/state'
+        state.mkdir(parents=True)
+        config_path = state.parent / 'config.json'
+        config = {'worktrees_dir': 'saved/slots', 'checks': {'gate_at_submit': False}}
+        config_path.write_text(json.dumps(config), encoding='utf-8')
+        os.utime(repo / 'README.md', ns=(1_000_000_000_000_000_000, 1_000_000_000_000_000_000))
+
+        def read_discovery():
+            before = {path: path.read_bytes() for path in repo.rglob('*') if path.is_file()}
+            result = run_py(DISCOVER_PY, '--repo', str(repo))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            info = json.loads(result.stdout)
+            self.assertFalse((state / '.cp.lock').exists())
+            self.assertEqual({path: path.read_bytes() for path in repo.rglob('*') if path.is_file()}, before)
+            return info
+
+        info = read_discovery()
+        existing = info['existing_refinery']
+        self.assertEqual(existing['config'], config)
+        self.assertEqual(existing['missing_required_keys'],
+                         ['checks.gate_count_regex', 'checks.gate_cmd', 'checks.fast_cmd'])
+        self.assertEqual(existing['active_leases'], [])
+        keys = list(info)
+        self.assertEqual(keys[keys.index('recommended_worktrees_dir') - 1], 'existing_worktrees_dir')
+        self.assertEqual(info['existing_worktrees_dir'], 'saved/slots')
+        self.assertEqual(info['recommended_worktrees_dir'], '.refinery/worktrees')
+        self.assertTrue(info['worktree_recommendation_reason'].startswith(
+            "The existing worktrees_dir 'saved/slots' is in use. Changing it is a topology change."))
+
+        config['checks'].update(gate_script='.refinery/hooks/gate.py', fast_cmd='echo fast')
+        config_path.write_text(json.dumps(config), encoding='utf-8')
+        queue = state / 'QUEUE.json'
+        queue.write_text(json.dumps({'control_plane': 'refinery', 'schema_version': 1, 'slots': {
+            'w1': {'status': 'IN_PROGRESS', 'ticket_id': 'T1', 'task_id': 'T1-w1'},
+            'w2': {'status': 'IDLE'},
+        }}), encoding='utf-8')
+        existing = read_discovery()['existing_refinery']
+        self.assertEqual(existing['missing_required_keys'], ['checks.gate_count_regex'])
+        self.assertEqual(existing['active_leases'], [
+            {'slot': 'w1', 'status': 'IN_PROGRESS', 'ticket_id': 'T1', 'task_id': 'T1-w1'},
+        ])
+        for contents in (b'{bad json', b'{"slots":[]}', b'{"slots":{"w1":{"status":"\xff"}}}'):
+            queue.write_bytes(contents)
+            existing = read_discovery()['existing_refinery']
+            self.assertTrue(existing['queue_error'])
+            self.assertNotIn('active_leases', existing)
+
     def test_update_keeps_text_outside_managed_block(self):
         for mode in ('private', 'team'):
             for newline in (b'\n', b'\r\n'):
