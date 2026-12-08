@@ -15,7 +15,7 @@ import string
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _repo import fail, file_lock, read_text, resolve_repo_identity, run_git, sha256_text  # noqa: E402
+from _repo import fail, file_lock, read_text, resolve_repo_identity, sha256_text  # noqa: E402
 
 ASSETS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'assets')
 PLACEHOLDER_RE = re.compile(r'\b(TODO|TBD|FIXME)\b|<fill-in>', re.I)
@@ -27,6 +27,31 @@ EXCLUDE_BEGIN = '# >>> refinery-kit private >>>'
 EXCLUDE_END = '# <<< refinery-kit private <<<'
 GITIGNORE_BEGIN = '# >>> refinery-kit >>>'
 GITIGNORE_END = '# <<< refinery-kit >>>'
+RETIRED_CONFIG_KEYS = ('staging_slot',)
+ABSENT = object()
+ANSWERS_HELP = """\
+Answers JSON keys (updates inherit existing settings where available):
+  repo_name             Display name. Defaults to the checkout name.
+  mode                  team or private. Defaults to team.
+  default_branch        Default branch name. Defaults to main.
+  integration_branch    Integration branch name. Defaults to default_branch.
+  worktrees_dir         Worktree directory. Defaults to .refinery/worktrees.
+  worker_slots          Non-empty list of slot names. Defaults to ["w1", "w2"].
+  protected_branches    Branch list. Defaults to [default_branch] when branches differ, otherwise [].
+  fast_cmd              Fast check command. Defaults to null when the gate runs at submit.
+  gate_cmd              Gate command. Defaults to null with gate_script, otherwise required.
+  gate_script           Gate script under .refinery/hooks/. Defaults to null.
+  gate_success_regex    Success pattern. Defaults to null (use the exit code).
+  gate_count_regex      Test count pattern with at most one capture group. Required.
+  skip_regex            Pattern for skipped tests. Defaults to null.
+  gate_timeout_seconds  Timeout in seconds. Defaults to 900.
+  heavy_lock            Lock path. Defaults to null.
+  gate_definition_globs List of gate definition globs. Defaults to ["package.json", "pyproject.toml", "Makefile"].
+  post_prepare          Post-prepare hook under .refinery/hooks/. Defaults to null.
+  extra_never           Repository rule. Defaults to the manifest value on update, otherwise empty.
+  guidance_files        List of guidance paths. Defaults to [].
+  stacks                List of stack names. Defaults to ["generic"].
+"""
 
 
 def _load_template(name):
@@ -135,8 +160,12 @@ def _normalize_answers(answers, primary, existing_cfg=None):
     if gate_count_regex is None:
         fail('config.json requires checks.gate_count_regex')
 
+    repo_name = str(answers.get('repo_name') or os.path.basename(primary.rstrip('/\\')) or 'repo').strip()
+    if 'repo_name' not in answers:
+        repo_name = ex.get('repo_name', repo_name)
+
     return {
-        'repo_name': str(answers.get('repo_name') or os.path.basename(primary.rstrip('/\\')) or 'repo').strip(),
+        'repo_name': repo_name,
         'mode': mode, 'default_branch': default_br, 'integration_branch': integ_br,
         'protected_branches': list(pb), 'worktrees_dir': wt_dir,
         'worker_slots': list(slots),
@@ -272,15 +301,66 @@ def _validate_rendered(rendered, mode):
                 fail(f'team mode .refinery/{name} contains personal home path')
 
 
-def _update_marked_block(existing, begin, end, lines):
+def _plan_text(path):
+    try:
+        with open(path, encoding='utf-8', errors='surrogateescape', newline='') as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
+def _normalize_newlines(text):
+    return text.replace('\r\n', '\n').replace('\r', '\n')
+
+
+def _normalize_text(text):
+    # Decode as before for comparisons and display, while keeping the original bytes in the plan.
+    return _normalize_newlines(text.encode('utf-8', errors='surrogateescape').decode('utf-8', errors='replace'))
+
+
+def _update_marked_block(existing, begin, end, lines, *, is_update):
+    if is_update:
+        start = existing.find(begin)
+        if start != -1:
+            after_begin = start + len(begin)
+            stop = existing.find(end, after_begin)
+            if stop != -1:
+                newline = '\r\n' if existing.startswith('\r\n', after_begin) else '\n'
+                block = newline.join([begin, *lines, end])
+                return existing[:start] + block + existing[stop + len(end):]
+
+    normalized = _normalize_newlines(existing)
     block = '\n'.join([begin, *lines, end])
-    if begin in existing and end in existing:
-        pre = existing.split(begin, 1)[0].rstrip('\n')
-        post = existing.split(end, 1)[1].lstrip('\n')
+    if not is_update and begin in normalized and end in normalized:
+        pre = normalized.split(begin, 1)[0].rstrip('\n')
+        post = normalized.split(end, 1)[1].lstrip('\n')
         parts = [p for p in (pre, block, post) if p]
-        return '\n'.join(parts) + '\n'
-    base = existing.rstrip('\n')
+        updated = '\n'.join(parts) + '\n'
+        return existing if updated == normalized else updated
+    base = normalized.rstrip('\n')
     return (base + '\n' if base else '') + block + '\n'
+
+
+def _json_equal(old, new):
+    if isinstance(old, bool) or isinstance(new, bool):
+        return old is new
+    if isinstance(old, list) and isinstance(new, list):
+        return len(old) == len(new) and all(_json_equal(a, b) for a, b in zip(old, new))
+    if isinstance(old, dict) and isinstance(new, dict):
+        return old.keys() == new.keys() and all(_json_equal(value, new[key]) for key, value in old.items())
+    return old == new
+
+
+def _config_changes(old, new, prefix=''):
+    for key in dict.fromkeys([*old, *new]):
+        path = f'{prefix}{key}'
+        before, after = old.get(key, ABSENT), new.get(key, ABSENT)
+        if isinstance(before, dict) and isinstance(after, dict):
+            yield from _config_changes(before, after, f'{path}.')
+        elif not _json_equal(before, after):
+            before_json = '(absent)' if before is ABSENT else json.dumps(before)
+            after_json = '(absent)' if after is ABSENT else json.dumps(after)
+            yield f'{path}: {before_json} -> {after_json}'
 
 
 def _check_active_leases_enforced(state_dir, worker_slots=None):
@@ -306,15 +386,21 @@ def _build_plan(primary, exclude_path, answers, is_update, replace_files):
     ref_dir = os.path.join(primary, '.refinery')
     manifest_path = os.path.join(ref_dir, '.manifest.json')
     cfg_path = os.path.join(ref_dir, 'config.json')
-    existing_cfg = json.loads(read_text(cfg_path)) if os.path.isfile(cfg_path) else None
-    manifest = json.loads(read_text(manifest_path)) if os.path.isfile(manifest_path) else None
+    old_cfg = _plan_text(cfg_path)
+    old_manifest = _plan_text(manifest_path)
+    existing_cfg = json.loads(_normalize_text(old_cfg)) if old_cfg is not None else None
+    manifest_text = _normalize_text(old_manifest) if old_manifest is not None else None
+    manifest = json.loads(manifest_text) if manifest_text is not None else None
 
     if not is_update and os.path.exists(cfg_path):
         fail('.refinery/config.json already exists; pass --update to update safely')
     if is_update and not os.path.exists(cfg_path):
         fail('--update requires existing .refinery/config.json')
 
+    if is_update and manifest and 'extra_never' in manifest:
+        answers = {'extra_never': manifest['extra_never'], **answers}
     cfg = _normalize_answers(answers, primary, existing_cfg if is_update else None)
+    retired = [key for key in RETIRED_CONFIG_KEYS if is_update and key in existing_cfg]
     if is_update and existing_cfg:
         changed_topo = [k for k in TOPOLOGY_KEYS if existing_cfg.get(k) != cfg.get(k)]
         if changed_topo:
@@ -326,17 +412,20 @@ def _build_plan(primary, exclude_path, answers, is_update, replace_files):
 
     ops, preserved = [], []
     final_files = dict(rendered)
+    previous_hashes = (manifest or {}).get('files') or {}
+    kept_config_hash = None
     replace_set = set(replace_files or [])
     for fname, content in rendered.items():
         fpath = os.path.join(ref_dir, fname)
-        if not os.path.exists(fpath):
-            ops.append({'path': fpath, 'label': f'.refinery/{fname}', 'action': 'CREATE', 'old': '', 'new': content})
+        cur = old_cfg if fname == 'config.json' else _plan_text(fpath)
+        if cur is None:
+            ops.append({'path': fpath, 'label': f'.refinery/{fname}', 'action': 'CREATE', 'old': None, 'new': content})
             continue
-        cur = read_text(fpath)
-        if fname == 'config.json' and is_update and manifest:
+        cur_normalized = _normalize_text(cur)
+        config_changes = []
+        if fname == 'config.json' and is_update:
             new_obj = json.loads(content)
-            cur_obj = json.loads(cur)
-            merged = dict(cur_obj)
+            merged = dict(existing_cfg)
             for k, v in new_obj.items():
                 if isinstance(v, dict) and isinstance(merged.get(k), dict):
                     sub = dict(merged[k])
@@ -344,18 +433,31 @@ def _build_plan(primary, exclude_path, answers, is_update, replace_files):
                     merged[k] = sub
                 else:
                     merged[k] = v
-            content = json.dumps(merged, indent=2, ensure_ascii=False) + '\n'
+            if manifest is not None:
+                config_changes = list(_config_changes(existing_cfg, merged))
+                if not config_changes:
+                    final_files[fname] = cur_normalized
+                    # Keep the last rendered hash when the config is left as it is.
+                    kept_config_hash = previous_hashes.get(fname)
+                    if kept_config_hash is None:
+                        rendered[fname] = json.dumps(merged, sort_keys=True) + '\n'
+                    continue
+                content = json.dumps(merged, indent=2, ensure_ascii=False) + '\n'
+            elif merged != new_obj:
+                # Keep legacy keys even when there is no manifest.
+                content = json.dumps(merged, indent=2, ensure_ascii=False) + '\n'
             rendered[fname] = content
             final_files[fname] = content
-        if cur == content:
+        if cur == content or (not config_changes and cur_normalized == content):
             continue
         if is_update and manifest and fname != 'config.json':
-            orig_h = (manifest.get('files') or {}).get(fname)
-            if orig_h and sha256_text(cur) != orig_h and fname not in replace_set:
+            orig_h = previous_hashes.get(fname)
+            if orig_h and sha256_text(cur_normalized) != orig_h and fname not in replace_set:
                 preserved.append(fname)
-                final_files[fname] = cur
+                final_files[fname] = cur_normalized
                 continue
-        ops.append({'path': fpath, 'label': f'.refinery/{fname}', 'action': 'UPDATE', 'old': cur, 'new': content})
+        ops.append({'path': fpath, 'label': f'.refinery/{fname}', 'action': 'UPDATE', 'old': cur,
+                    'new': content, 'config_changes': config_changes})
 
     # Validate final merged & preserved files AFTER --update merge (catches private->team home paths).
     _validate_rendered(final_files, cfg['mode'])
@@ -364,52 +466,56 @@ def _build_plan(primary, exclude_path, answers, is_update, replace_files):
     custom_wt = _nested_custom_wt_rel(primary, cfg['worktrees_dir'])
     if cfg['mode'] == 'private':
         lines = ['.refinery/'] + ([f'/{custom_wt}/'] if custom_wt else [])
-        old_ex = read_text(exclude_path)
-        new_ex = _update_marked_block(old_ex, EXCLUDE_BEGIN, EXCLUDE_END, lines)
+        old_ex = _plan_text(exclude_path)
+        new_ex = _update_marked_block(old_ex or '', EXCLUDE_BEGIN, EXCLUDE_END, lines, is_update=is_update)
         if new_ex != old_ex:
             ops.append({'path': exclude_path, 'label': exclude_path, 'action': 'UPDATE', 'old': old_ex, 'new': new_ex})
     elif custom_wt:
         gi_path = os.path.join(primary, '.gitignore')
-        old_gi = read_text(gi_path)
-        new_gi = _update_marked_block(old_gi, GITIGNORE_BEGIN, GITIGNORE_END, [f'/{custom_wt}/'])
+        old_gi = _plan_text(gi_path)
+        new_gi = _update_marked_block(old_gi or '', GITIGNORE_BEGIN, GITIGNORE_END, [f'/{custom_wt}/'], is_update=is_update)
         if new_gi != old_gi:
-            ops.append({'path': gi_path, 'label': '.gitignore', 'action': 'UPDATE' if os.path.exists(gi_path) else 'CREATE', 'old': old_gi, 'new': new_gi})
+            ops.append({'path': gi_path, 'label': '.gitignore', 'action': 'UPDATE' if old_gi is not None else 'CREATE', 'old': old_gi, 'new': new_gi})
 
-    manifest_obj = {
-        'schema_version': 1, 'mode': cfg['mode'],
-        'files': {k: sha256_text(v) for k, v in rendered.items()},
-    }
+    file_hashes = {k: sha256_text(v) for k, v in rendered.items()}
+    if kept_config_hash is not None:
+        file_hashes['config.json'] = kept_config_hash
+    manifest_obj = dict(manifest or {})
+    manifest_obj.update(schema_version=1, mode=cfg['mode'], files=file_hashes)
+    if cfg['extra_never']:
+        manifest_obj['extra_never'] = cfg['extra_never']
+    else:
+        manifest_obj.pop('extra_never', None)
+    if cfg['mode'] == 'team' and any(HOME_PATH_RE.search(s) for s in _iter_strings(manifest_obj)):
+        fail('team mode .refinery/.manifest.json contains personal home path')
+    new_manifest = json.dumps(manifest_obj, indent=2) + '\n'
+    if manifest_text != new_manifest:
+        ops.append({'path': manifest_path, 'label': '.refinery/.manifest.json',
+                    'action': 'UPDATE' if old_manifest is not None else 'CREATE',
+                    'old': old_manifest, 'new': new_manifest})
     plan_hash = sha256_text(json.dumps(
-        [{'label': o['label'], 'action': o['action'], 'new': o['new']} for o in ops],
+        [{key: op[key] for key in ('label', 'action', 'old', 'new')} for op in ops],
         sort_keys=True,
     ))
-    return cfg, ops, preserved, manifest_obj, plan_hash
+    return cfg, ops, preserved, retired, plan_hash
 
 
-def _apply(primary, ops, manifest_obj):
-    ref_dir = os.path.join(primary, '.refinery')
-    os.makedirs(ref_dir, exist_ok=True)
+def _apply(ops):
     for op in ops:
         os.makedirs(os.path.dirname(os.path.abspath(op['path'])), exist_ok=True)
         tmp = f"{op['path']}.{os.getpid()}.tmp"
         with open(tmp, 'wb') as f:
-            f.write(op['new'].encode('utf-8'))
+            f.write(op['new'].encode('utf-8', errors='surrogateescape'))
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, op['path'])
-    mpath = os.path.join(ref_dir, '.manifest.json')
-    tmp = f'{mpath}.{os.getpid()}.tmp'
-    with open(tmp, 'wb') as f:
-        f.write((json.dumps(manifest_obj, indent=2) + '\n').encode('utf-8'))
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, mpath)
 
 
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding='utf-8', errors='replace')
-    p = argparse.ArgumentParser(prog='render.py', description='Config-only template renderer for refinery-init.')
+    p = argparse.ArgumentParser(prog='render.py', description='Config-only template renderer for refinery-init.',
+                                epilog=ANSWERS_HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--repo', default='.')
     p.add_argument('--primary', default=None)
     p.add_argument('--answers', required=True)
@@ -440,21 +546,29 @@ def main(argv=None):
     state_dir = os.path.join(primary, '.refinery', 'state')
     lock_ctx = file_lock(os.path.join(state_dir, '.cp.lock')) if os.path.isdir(state_dir) else contextlib.nullcontext()
     with lock_ctx:
-        cfg, ops, preserved, manifest_obj, plan_hash = _build_plan(primary, exclude_path, answers, args.update, args.replace)
+        cfg, ops, preserved, retired, plan_hash = _build_plan(primary, exclude_path, answers, args.update, args.replace)
         if args.apply:
             if args.plan_hash.strip() != plan_hash:
                 fail(f'plan_hash mismatch (expected {plan_hash}, got {args.plan_hash.strip()}); rerun --dry-run')
-            _apply(primary, ops, manifest_obj)
+            _apply(ops)
 
     if args.dry_run:
         print(f'PLAN_HASH={plan_hash}')
         print(f'MODE={cfg["mode"]} PRIMARY={primary}')
         if preserved:
             print(f'PRESERVED_CUSTOMIZED={",".join(preserved)}')
+        for key in retired:
+            print(f'RETIRED_CONFIG_KEY={key}')
         for op in ops:
             print(f"[{op['action']}] {op['label']}")
-            diff = difflib.unified_diff(op['old'].splitlines(True), op['new'].splitlines(True), fromfile=f"a/{op['label']}", tofile=f"b/{op['label']}")
-            sys.stdout.write(''.join(diff))
+            for change in op.get('config_changes', ()):
+                print(change)
+            old_lines = _normalize_text(op['old'] or '').splitlines(keepends=True)
+            new_lines = _normalize_text(op['new']).splitlines(keepends=True)
+            diff = difflib.unified_diff(old_lines, new_lines,
+                                        fromfile=f"a/{op['label']}", tofile=f"b/{op['label']}")
+            for line in diff:
+                print(line, end='' if line.endswith('\n') else '\n')
         return 0
 
     written = [os.path.basename(op['label']) for op in ops]
