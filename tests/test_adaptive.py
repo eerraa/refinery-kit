@@ -325,6 +325,53 @@ class TestAdaptive(unittest.TestCase):
         self.assertNotIn('[gate]', r.stdout)
         self.assertEqual([x['released_sha'] for x in self.rows() if x.get('flow') == 'release'], [self.base, self.base])
 
+    # 8. Preflight and setup read the policy as the flow does.
+
+    def test_preflight_and_setup_check_the_policy(self):
+        def strict_check():
+            return tf.run_py(tf.CHECK_PY, '--repo', self.repo, '--strict')
+        self.policy(strict_path=['app.py'])
+        r = strict_check()
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn('config.json policy has unknown key(s): strict_path', r.stdout + r.stderr)
+        path = os.path.join(self.repo, '.refinery', 'config.json')
+        with open(path, encoding='utf-8') as f:
+            checks = json.load(f)['checks']
+        self.config(policy={}, checks=dict(checks, fast_cmd=None))
+        r = strict_check()
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn('checks.fast_cmd when the policy allows the light lane', r.stdout + r.stderr)
+        self.config(policy={'default_lane': 'strict'})
+        self.ok(strict_check())
+        self.config(policy={}, checks=checks)
+        self.ok(strict_check())
+
+    def test_setup_writes_and_keeps_the_policy(self):
+        def render(answers, *options):
+            answers_path = self.json_file(answers)
+            args = (tf.RENDER_PY, '--repo', self.repo, '--answers', answers_path, '--update')
+            plan = tf.run_py(*args, '--dry-run')
+            if plan.returncode:
+                return plan
+            plan_hash = plan.stdout.splitlines()[0].removeprefix('PLAN_HASH=')
+            return self.ok(tf.run_py(*args, '--apply', '--plan-hash', plan_hash))
+
+        def config():
+            with open(os.path.join(self.repo, '.refinery', 'config.json'), encoding='utf-8') as f:
+                return json.load(f)
+        self.assertNotIn('policy', config())
+        policy = {'strict_paths': ['src/core/**'], 'max_unreviewed': 4}
+        render({'policy': policy})
+        self.assertEqual(config()['policy'], policy)
+        render({})
+        self.assertEqual(config()['policy'], policy)
+        r = render({'policy': {'lanes': 2}})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('policy must be an object with keys from: default_lane', r.stderr)
+        r = render({'policy': {}, 'fast_cmd': ''})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('answers must provide non-empty fast_cmd when the policy allows the light lane', r.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

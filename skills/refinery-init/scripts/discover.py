@@ -313,7 +313,9 @@ def _missing_required_keys(config):
         missing.append('checks.gate_count_regex')
     if not str(checks.get('gate_cmd') or '').strip() and not checks.get('gate_script'):
         missing.append('checks.gate_cmd')
-    if checks.get('gate_at_submit') is False and not str(checks.get('fast_cmd') or '').strip():
+    policy = config.get('policy') if isinstance(config, dict) else None
+    light = isinstance(policy, dict) and policy.get('default_lane', 'light') == 'light'
+    if (checks.get('gate_at_submit') is False or light) and not str(checks.get('fast_cmd') or '').strip():
         missing.append('checks.fast_cmd')
     return missing
 

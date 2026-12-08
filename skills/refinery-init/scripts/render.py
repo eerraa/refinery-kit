@@ -48,6 +48,8 @@ Answers JSON keys (updates inherit existing settings where available):
   heavy_lock            Lock path. Defaults to null.
   gate_definition_globs List of gate definition globs. Defaults to ["package.json", "pyproject.toml", "Makefile"].
   post_prepare          Post-prepare hook under .refinery/hooks/. Defaults to null.
+  policy                Adaptive routing object. Absent keeps every change on the reviewed path. Keys: default_lane
+                        (light or strict), strict_paths (globs), light_max_lines, max_unreviewed, targets_minutes.
   extra_never           Repository rule. Defaults to the manifest value on update, otherwise empty.
   guidance_files        List of guidance paths. Defaults to [].
   stacks                List of stack names. Defaults to ["generic"].
@@ -100,6 +102,34 @@ def _validate_command(key, command):
     if {'&&', '||', '|', ';', '&', '>', '>>', '<'}.intersection(argv):
         fail(f'checks.{key} contains a shell operator. Commands run without a shell. '
              'Use checks.gate_script for a several-step gate (a .py wrapper also runs on Windows).')
+
+
+POLICY_KEYS = ('default_lane', 'strict_paths', 'light_max_lines', 'max_unreviewed', 'targets_minutes')
+
+
+def _normalize_policy(policy, fast_cmd):
+    """Check the adaptive policy as the refinery scripts read it (unknown keys are refused there too)."""
+    if policy is None:
+        return None
+    if not isinstance(policy, dict) or set(policy) - set(POLICY_KEYS):
+        fail(f"policy must be an object with keys from: {', '.join(POLICY_KEYS)}")
+    lane = policy.get('default_lane', 'light')
+    paths = policy.get('strict_paths', [])
+    targets = policy.get('targets_minutes', {})
+    positive = lambda v: type(v) is int and v >= 1
+    if lane not in ('light', 'strict'):
+        fail('policy.default_lane must be light or strict')
+    if not isinstance(paths, list) or not all(isinstance(g, str) and g.strip() for g in paths):
+        fail('policy.strict_paths must be a list of non-empty globs')
+    if policy.get('light_max_lines') is not None and not positive(policy['light_max_lines']):
+        fail('policy.light_max_lines must be a positive integer or null')
+    if 'max_unreviewed' in policy and not positive(policy['max_unreviewed']):
+        fail('policy.max_unreviewed must be a positive integer')
+    if not isinstance(targets, dict) or not all(k in ('light', 'strict') and positive(v) for k, v in targets.items()):
+        fail('policy.targets_minutes must map light and strict to positive integers')
+    if lane == 'light' and not fast_cmd:
+        fail('answers must provide non-empty fast_cmd when the policy allows the light lane')
+    return dict(policy)
 
 
 def _normalize_answers(answers, primary, existing_cfg=None):
@@ -177,6 +207,7 @@ def _normalize_answers(answers, primary, existing_cfg=None):
         'heavy_lock': heavy_lock,
         'gate_definition_globs': list(answers.get('gate_definition_globs') if 'gate_definition_globs' in answers else ex.get('gate_definition_globs', ['package.json', 'pyproject.toml', 'Makefile'])),
         'post_prepare': post_prepare,
+        'policy': _normalize_policy(answers.get('policy') if 'policy' in answers else ex.get('policy'), fast_cmd),
         'extra_never': str(answers.get('extra_never') or '').strip(),
         'guidance_files': list(answers.get('guidance_files') or []),
         'stacks': list(answers.get('stacks') or ['generic']),
@@ -257,6 +288,11 @@ def _render_files(cfg, primary):
         'review-checklist.md': _load_template('review-checklist.md.tmpl').substitute(subs).rstrip() + '\n',
         'worker-envelope.md': _load_template('worker-envelope.md.tmpl').substitute(subs).rstrip() + '\n',
     }
+    if cfg.get('policy') is not None:
+        # The template has no policy key: a config without one keeps every change on the reviewed path.
+        config = json.loads(rendered['config.json'])
+        config['policy'] = cfg['policy']
+        rendered['config.json'] = json.dumps(config, indent=2, ensure_ascii=False) + '\n'
     if cfg['mode'] == 'team':
         gi = _load_template('gitignore.tmpl').substitute(subs).rstrip() + '\n'
         wt_abs = os.path.realpath(cfg['worktrees_dir'] if os.path.isabs(cfg['worktrees_dir']) else os.path.join(primary, cfg['worktrees_dir']))
