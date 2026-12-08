@@ -2806,6 +2806,31 @@ class TestFlow(unittest.TestCase):
             self.assertEqual(self.snap(), before)
         self.assertEqual(json.loads(self.read(Path(self.sdir, 'contracts', 'C1.json')))['sources'], sources)
 
+    def test_briefs_scope_read_only_and_say_what_the_brief_sets(self):
+        flow = _load('_flow_brief_wording', 'flow.py')
+        cpath = os.path.join(self.sdir, 'contracts', 'C1.json')
+        lease = {'branch': 'slot/w1', 'base_sha': self.base}
+        writer_rule = (
+            'This brief sets the slot, branch, base commit and answer form. '
+            'If a repository rule forbids something the contract requires, answer BLOCKED.'
+        )
+        for task, options in (
+            ('C1-w1', {'add_criteria': True}),
+            ('C1-w2', {'start_base': self.base}),
+        ):
+            with self.subTest(task=task):
+                lines = flow.writer_brief(self.repo, cpath, 'C1', task, self.w1, lease, [], ['app.py'], **options)
+                self.assertIn(writer_rule, lines)
+
+        review_rule = (
+            'Read only: do not edit, create or delete files in the repository or any of its worktrees. '
+            "Do not commit, switch branches or start other agents. Delete any file this task created in the host's temporary location."
+        )
+        for task, prev in (('C1-r1', None), ('C1-r2', self.base)):
+            with self.subTest(task=task):
+                lines = flow.review_brief(self.repo, self.sdir, cpath, 'C1', task, self.base, self.base, prev, ['R1'], None, ())
+                self.assertIn(review_rule, lines)
+
     def test_briefs_offer_writer_criteria_and_base_defects_as_notes(self):
         invariants = ['app.py imports nothing.']
         rules = ('AGENTS.md', 'GEMINI.md', 'literal/CLAUDE.md', 'nest/AGENTS.md', 'slash/GEMINI.md',
@@ -2836,6 +2861,7 @@ class TestFlow(unittest.TestCase):
               for p in sorted(rules, key=lambda p: (p.count('/'), p))),
         ]
         writer_lines = [
+            'This brief sets the slot, branch, base commit and answer form. If a repository rule forbids something the contract requires, answer BLOCKED.',
             'Before building, read the contract against the base commit. If a decision, requirement, invariant or',
             'criterion is ambiguous, already broken by the base, or conflicts with another, report it under concerns.',
             'Answer BLOCKED before building when it blocks the work. For an invariant that keeps base behaviour,',
@@ -2893,7 +2919,8 @@ class TestFlow(unittest.TestCase):
             f'Commit to review: {sha1}',
             f'Base: {self.base}',
             'Ids to answer: R1, R2, R3',
-            'Read only: do not edit, create or delete files, commit, switch branches or start other agents.',
+            'Read only: do not edit, create or delete files in the repository or any of its worktrees. '
+            "Do not commit, switch branches or start other agents. Delete any file this task created in the host's temporary location.",
             f'Read the change with: git -C "{self.repo}" diff {self.base} {sha1}',
             'Reviewed tree test count: 2',
             'Base tree test count: unknown',

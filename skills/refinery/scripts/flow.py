@@ -484,6 +484,7 @@ def writer_brief(primary, cpath, change, task, spath, lease, extra, scope, gate_
             *writer_rule_lines(spath, scope),
             *([f"Start's base commit (for comparisons): {start_base}"] if start_base is not None else []),
             *extra,
+            'This brief sets the slot, branch, base commit and answer form. If a repository rule forbids something the contract requires, answer BLOCKED.',
             'Before building, read the contract against the base commit. If a decision, requirement, invariant or',
             'criterion is ambiguous, already broken by the base, or conflicts with another, report it under concerns.',
             'Answer BLOCKED before building when it blocks the work. For an invariant that keeps base behaviour,',
@@ -816,7 +817,8 @@ def review_brief(primary, sdir, cpath, change, task, sha, base, prev, asked, fpa
                'wherever it was fixed.'] if prev else []),
             f"Ids to answer: {', '.join(asked)}",
             *([f'F ids are blocking findings of the first review; pass means closed: {fpath}'] if fpath else []),
-            'Read only: do not edit, create or delete files, commit, switch branches or start other agents.',
+            'Read only: do not edit, create or delete files in the repository or any of its worktrees. '
+            "Do not commit, switch branches or start other agents. Delete any file this task created in the host's temporary location.",
             f'Read the change with: git -C "{primary}" diff {prev or base} {sha}',
             *review_gate_evidence(primary, sdir, base, sha),
             'Answer each listed id exactly once, judging each on its own. Unlisted ids are refused.',
