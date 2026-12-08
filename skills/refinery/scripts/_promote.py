@@ -249,7 +249,9 @@ def run_promote(args):
                 base, receipt = submitted_start(rows, tid, tsha)
                 if base is None:
                     fail(f'refused promote: {tid}@{tsha[:12]} has no flow.py start and submit records')
-                lane, why = lane_of(primary, cfg, base, tsha, forced=receipt.get('lane') != 'light')
+                lane, why = lane_of(primary, cfg, base, tsha, forced=receipt.get('lane_reason') == 'raised by the Lead')
+                if lane == 'light' and receipt.get('lane') != 'light':
+                    lane, why = 'strict', 'submit recorded the strict lane'
                 if lane != 'light':
                     fail(f'refused promote: {tid} is on the strict lane ({why}); it needs an approved review first')
                 continue

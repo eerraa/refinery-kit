@@ -1504,8 +1504,10 @@ def cmd_land(a, primary, sdir):
             fail(f"refused: {', '.join(early)} not reviewed; a change lands before its review only on the unprotected "
                  f'integration branch {integration!r}')
         for ch, cur in early.items():
-            # Recomputed from the diff: the ledger's lane is a note, and a lane the Lead raised stays raised.
-            lane, why = lane_of(primary, cfg, cur['first']['base_sha'], cur['sha'], forced=cur['lane'] != 'light')
+            # Recomputed from the diff: the ledger cannot lower the lane, and a lane the Lead raised stays raised.
+            lane, why = lane_of(primary, cfg, cur['first']['base_sha'], cur['sha'], forced=cur['raised'])
+            if lane == 'light' and cur['lane'] != 'light':
+                lane, why = 'strict', 'submit recorded the strict lane'
             if lane != 'light':
                 fail(f'refused: {ch} is SUBMITTED on the strict lane ({why}); allowed: review')
         if len(waiting) + len(early) > policy['max_unreviewed']:
