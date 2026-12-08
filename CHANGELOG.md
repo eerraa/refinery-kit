@@ -4,6 +4,10 @@ All notable changes to `refinery-kit` are documented in this file.
 
 Each change gets its own provisional release number on the way to `V1.0.0`.
 
+## [Unreleased]
+
+- Require promotion to cover all incoming history with the reviewed ranges of named changes or verified merge commits. Land stacked changes together by naming each one, or land the base change first.
+
 ## [0.0.1] - 2026-12-08
 
 - Start a new `main` history with the three skills from `v4.0.1`: `refinery`, `refinery-init`, and `refinery-council`. Earlier tags and the upgrade notes below document the previous history.

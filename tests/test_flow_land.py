@@ -32,10 +32,10 @@ class TestFlowLand(unittest.TestCase):
     def wt(self, slot):
         return os.path.realpath(os.path.join(self.repo, '.refinery', 'worktrees', slot))
 
-    def ready(self, change, files, slot='w1', mode=('--model', WRITER), **contract):
-        """Plan, build, submit and approve a change on main; return its approved commit."""
+    def ready(self, change, files, slot='w1', mode=('--model', WRITER), *, base='main', **contract):
+        """Plan, build, submit and approve a change; return its approved commit."""
         self.plan(change, **contract)
-        self.ok(self.flow('start', change, '--slot', slot, '--base', 'main', *mode))
+        self.ok(self.flow('start', change, '--slot', slot, '--base', base, *mode))
         sha = self.commit(files, wt=self.wt(slot))
         self.ok(self.flow('submit', change, '--sha', sha))
         self.ok(self.flow('review', change, '--model', REVIEWER))
@@ -377,6 +377,102 @@ class TestFlowLand(unittest.TestCase):
         self.assertEqual(tf.git(self.repo, 'diff', '--name-only', head, cand).split(), ['app.py', 'notes.md', 'test_app.py'])
         self.assertEqual([row['tickets'] for row in self.rows() if row['event'] == 'PROMOTE'], [{'C1': sha1, 'C2': sha2}])
         self.assertEqual(self.states('C1', 'C2'), ['PROMOTED', 'PROMOTED'])
+
+    def set_gate_at_submit(self, enabled):
+        cfg_path = os.path.join(self.repo, '.refinery', 'config.json')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+        cfg['checks']['gate_at_submit'] = enabled
+        self.commit({'.refinery/config.json': json.dumps(cfg, indent=2) + '\n'}, wt=self.repo,
+                    msg=f'chore: gate_at_submit {enabled}')
+
+    def test_land_refuses_stacked_tip_alone(self):
+        self.set_gate_at_submit(False)
+        head = self.head()
+        self.plan('C1')
+        self.ok(self.flow('start', 'C1', '--slot', 'w1', '--base', head, '--model', WRITER))
+        sha1 = self.commit(SUB)
+        self.ok(self.flow('submit', 'C1', '--sha', sha1))
+        sha2 = self.ready('C2', NOTES, slot='w2', base=sha1, scope=['notes.md'], tests=[])
+
+        def refused(c1_state):
+            before = self.snap(), self.refs()
+            def check(r):
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertNotIn('[gate]', r.stdout + r.stderr)
+                self.assertIn(f'1 commit outside every named reviewed range, including 1 unverified wave commit ({sha1[:12]})', r.stderr)
+                self.assertIn('Name the changes they belong to in the same land, or land those first.', r.stderr)
+                self.assertEqual((self.snap(), self.refs()), before)
+                self.assertEqual((self.head(), self.states('C1', 'C2')), (head, [c1_state, 'READY']))
+                self.assertNotIn(sha1, tf.git(self.repo, 'rev-list', 'main').splitlines())
+
+            check(self.flow('land', 'C2', '--dry-run'))
+            check(self.flow('land', 'C2'))
+            check(tf.run_py(tf.SLOTS_PY, '--repo', self.repo, 'promote', '--candidate', sha2,
+                            '--expected-head', head, '--ticket', 'C2'))
+
+        refused('SUBMITTED')
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+        self.ok(self.verdict('C1', sha1, PASS3))
+        refused('READY')
+
+    def test_land_refuses_unowned_base(self):
+        head = self.head()
+        tree = tf.git(self.repo, 'rev-parse', 'main^{tree}')
+        unowned = tf.git(self.repo, 'commit-tree', tree, '-p', head, '-m', 'unowned')
+        self.ready('C1', SUB, base=unowned)
+        before = self.snap(), self.refs()
+        for flags in (('--dry-run',), ()):
+            r = self.flow('land', 'C1', *flags)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn(f'1 commit outside every named reviewed range, including 1 unverified wave commit ({unowned[:12]})', r.stderr)
+            self.assertEqual((self.snap(), self.refs(), self.head(), self.states('C1')), (*before, head, ['READY']))
+            self.assertNotIn(unowned, tf.git(self.repo, 'rev-list', 'main').splitlines())
+
+    def test_land_promotes_whole_stack(self):
+        for gate_at_submit in (True, False):
+            self.set_gate_at_submit(gate_at_submit)
+            for together in (True, False):
+                with self.subTest(gate_at_submit=gate_at_submit, together=together):
+                    # Give each stack its own files so the target can keep the earlier stacks.
+                    tag = f'{int(gate_at_submit)}{int(together)}'
+                    c1, c2 = f'Base{tag}', f'Tip{tag}'
+                    f1, f2 = f'base{tag}.txt', f'tip{tag}.txt'
+                    sha1 = self.ready(c1, {f1: 'base\n'}, scope=[f1], tests=[])
+                    sha2 = self.ready(c2, {f2: 'tip\n'}, slot='w2', base=sha1, scope=[f2], tests=[])
+                    if together:
+                        head = self.head()
+                        linear = tf.run_py(tf.SLOTS_PY, '--repo', self.repo, 'promote', '--candidate', sha2,
+                                           '--expected-head', head, '--tickets', f'{c1}={sha1},{c2}={sha2}')
+                        self.assertEqual(linear.returncode, 2, linear.stdout + linear.stderr)
+                        self.assertIn('linear-multi-ticket', linear.stderr)
+                        self.assertEqual(self.head(), head)
+                        r = self.ok(self.flow('land', c1, c2))
+                    else:
+                        r = self.ok(self.flow('land', c1))
+                        self.assertEqual('[gate] PASS' in r.stdout, not gate_at_submit)
+                        self.assertEqual((self.head(), self.states(c1, c2)), (sha1, ['PROMOTED', 'READY']))
+                        r = self.ok(self.flow('land', c2))
+                        self.assertEqual(self.head(), sha2)
+                    self.assertEqual('[gate] PASS' in r.stdout, not gate_at_submit)
+                    self.assertEqual(self.states(c1, c2), ['PROMOTED', 'PROMOTED'])
+                    self.assertTrue({sha1, sha2}.issubset(tf.git(self.repo, 'rev-list', 'main').splitlines()))
+
+    def test_promotion_refuses_missing_start_base(self):
+        sha = self.ready('C1', SUB)
+        rows = self.rows()
+        start = next(row for row in rows if row.get('flow') == 'start')
+        del start['base_sha']
+        with open(os.path.join(self.sdir, 'MERGE_LEDGER.jsonl'), 'w', encoding='utf-8', newline='\n') as f:
+            f.writelines(json.dumps(row) + '\n' for row in rows)
+        before = self.snap(), self.refs()
+        for r in (self.flow('land', 'C1'),
+                  tf.run_py(tf.SLOTS_PY, '--repo', self.repo, 'promote', '--candidate', sha,
+                            '--expected-head', self.base, '--ticket', 'C1')):
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn('C1 has no recorded start base', r.stderr)
+            self.assertNotIn('[gate]', r.stdout + r.stderr)
+        self.assertEqual((self.snap(), self.refs(), self.states('C1')), (*before, ['READY']))
 
     # B4
 

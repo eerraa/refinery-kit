@@ -172,6 +172,18 @@ def writer_models(rows, ticket):
     return list(dict.fromkeys(values[i] for i in sorted(values)))
 
 
+def latest_review_index(rows, ticket, candidate_sha):
+    for i in range(len(rows) - 1, -1, -1):
+        row = rows[i]
+        if (
+            row.get('event') == 'REVIEW'
+            and _json_id_eq(row.get('ticket'), ticket)
+            and sha_eq(row.get('candidate_sha'), candidate_sha)
+        ):
+            return i
+    return None
+
+
 def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, require_full_independence=True):
     if not isinstance(ticket, str) or not ticket.strip():
         return None, f'ticket must be a non-empty string (got {_safe_repr(ticket)})'
@@ -213,16 +225,7 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
         review_rs = latest_rs
         prefix_len = len(row_list)
     else:
-        rev_idx = None
-        for i in range(len(row_list) - 1, -1, -1):
-            r = row_list[i]
-            if (
-                r.get('event') == 'REVIEW'
-                and _json_id_eq(r.get('ticket'), ticket)
-                and sha_eq(r.get('candidate_sha'), cand_norm)
-            ):
-                rev_idx = i
-                break
+        rev_idx = latest_review_index(row_list, ticket, cand_norm)
         if rev_idx is None:
             return None, f'no REVIEW event for ticket {ticket!r} at {cand_norm[:12]}'
         rev = row_list[rev_idx]
