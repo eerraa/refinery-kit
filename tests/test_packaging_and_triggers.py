@@ -315,6 +315,42 @@ class TestPackagingAndTriggers(unittest.TestCase):
         ):
             self.assertIn(snip, t3_rules)
 
+    def test_docs_state_first_use_corrections(self):
+        skills = Path(SKILLS_DIR)
+        expected = {
+            'refinery/SKILL.md': (
+                'Keep input files outside the checkout or in a folder Git ignores in the primary checkout.',
+            ),
+            'refinery-init/SKILL.md': (
+                'Never write personal absolute paths, private model slugs, or subscription settings into `.refinery/`',
+                'The scripts check only home-directory paths and only in `team` mode.',
+            ),
+            'refinery-init/references/interview-guide.md': (
+                'with a runner in an existing environment or saved runner output',
+                'a cold run with tests registered (must pass with a positive count)',
+                'a run with no tests registered (must fail)',
+                'If the runner supports skipping, check an all-skipped run.',
+                'If it passes, tell the user the pattern counts skipped tests.',
+                'Report each unconfirmed case to the user.',
+                'tell the owner the counted unit and that the pattern cannot see skips within groups',
+            ),
+            'refinery/references/escalation.md': (
+                'For delegations without a change, record task name, model and result file path before dispatch and handle afterward',
+                'via `flow.py rule TEXT` without `--change`',
+                "use the roster's `research` entry if present or ask the owner",
+                'on restart collect the result first and redispatch only after confirmed end',
+            ),
+            'refinery-init/assets/profile.md.tmpl': (
+                'a passing receipt keyed by the candidate tree, trusted config and gate command',
+                'gates that tree once if no receipt matches',
+            ),
+        }
+        for filename, phrases in expected.items():
+            with self.subTest(filename=filename):
+                text = (skills / filename).read_text(encoding='utf-8')
+                for phrase in phrases:
+                    self.assertIn(phrase, text)
+
     def test_reading_path_word_limits(self):
         skills = Path(SKILLS_DIR)
         for name, files, limit, reason in READING_PATHS:

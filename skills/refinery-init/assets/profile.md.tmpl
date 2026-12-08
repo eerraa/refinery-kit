@@ -16,7 +16,7 @@ ${extra_never_block}
 - **Worker fast check**: `${fast_cmd_label}`
 - **Promotion gate**: `${gate_cmd}` (timeout `${gate_timeout_seconds}s`; success regex: `${gate_success_regex_label}`)
 - **Heavy / exclusive lock**: `${heavy_lock_label}`
-- **Gate scope**: Single-change landings descending from the target's head gate the approved SHA; multi-change waves build deterministic merges via `flow.py land` and run one gate covering the exact `{ticket: sha}` map.
+- **Gate scope**: When promotion is needed, `flow.py land` uses the approved commit for a single change descending from the target head and builds deterministic merges otherwise. It reuses a passing receipt keyed by the candidate tree, trusted config and gate command, or gates that tree once if no receipt matches.
 
 ## 3. Conflict Surfaces & Sequencing
 - Promote shared interfaces, schemas, and build/test config changes as serialized tickets before dependent parallel leaf tickets.
