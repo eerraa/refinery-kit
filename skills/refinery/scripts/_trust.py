@@ -7,7 +7,7 @@ import os
 import re
 
 from _fs import fail, sha256_bytes
-from _git import run_git, run_git_bytes
+from _git import git_diff_names_no_renames, glob_match, run_git, run_git_bytes
 
 JOURNAL_FILENAME = '.promote.journal.json'
 ALLOWED_HOOK_EXTS = frozenset(('.py', '.ps1', '.sh'))
@@ -56,6 +56,85 @@ def gate_at_submit_enabled(cfg):
     if not isinstance(val, bool):
         fail(f'config.json checks.gate_at_submit must be a JSON boolean (got {val!r})')
     return val
+
+
+LANES = ('light', 'strict')
+POLICY_KEYS = frozenset(('default_lane', 'strict_paths', 'light_max_lines', 'max_unreviewed', 'targets_minutes'))
+DEFAULT_MAX_UNREVIEWED = 8
+
+
+def policy_of(cfg):
+    """Return the validated adaptive policy, or None when the trusted config has none (then every change is strict).
+
+    Unknown keys are refused, so a misspelt strict_paths never loosens the route.
+    """
+    policy = cfg.get('policy')
+    if policy is None:
+        return None
+
+    def bad(msg):
+        fail(f'config.json policy {msg}')
+    if not isinstance(policy, dict):
+        bad('must be a JSON object')
+    unknown = sorted(set(policy) - POLICY_KEYS)
+    if unknown:
+        bad(f"has unknown key(s): {', '.join(unknown)}")
+    lane = policy.get('default_lane', 'light')
+    if lane not in LANES:
+        bad(f'default_lane must be light or strict (got {lane!r})')
+    paths = policy.get('strict_paths', [])
+    if not isinstance(paths, list) or not all(isinstance(g, str) and g.strip() for g in paths):
+        bad('strict_paths must be a list of non-empty globs')
+    max_lines = policy.get('light_max_lines')
+    if max_lines is not None and (type(max_lines) is not int or max_lines < 1):
+        bad('light_max_lines must be a positive integer or null')
+    max_unreviewed = policy.get('max_unreviewed', DEFAULT_MAX_UNREVIEWED)
+    if type(max_unreviewed) is not int or max_unreviewed < 1:
+        bad('max_unreviewed must be a positive integer')
+    targets = policy.get('targets_minutes', {})
+    if not isinstance(targets, dict) or any(k not in LANES or type(v) is not int or v < 1 for k, v in targets.items()):
+        bad('targets_minutes must map light and strict to positive integers')
+    return {'default_lane': lane, 'strict_paths': list(paths), 'light_max_lines': max_lines,
+            'max_unreviewed': max_unreviewed, 'targets_minutes': dict(targets)}
+
+
+def lane_of(primary, cfg, base, sha, forced=False):
+    """Return (lane, reason) for the commits base..sha. The trusted policy decides from the diff alone.
+
+    The Lead can raise a change to strict (forced) and never lower it. Callers recompute the lane where it
+    matters (submit, land, promote) instead of trusting a value in the ledger.
+    """
+    policy = policy_of(cfg)
+    if policy is None:
+        return 'strict', 'the trusted config has no policy'
+    if forced:
+        return 'strict', 'raised by the Lead'
+    globs = cfg.get('gate_definition_globs')
+    globs = [g for g in globs if isinstance(g, str)] if isinstance(globs, list) else []
+    globs += policy['strict_paths']
+    for path in git_diff_names_no_renames(primary, base, sha):
+        shown = path if path.isprintable() else repr(path)
+        if path.replace('\\', '/').lstrip('/').lower().startswith('.refinery/'):
+            return 'strict', f'{shown} is under .refinery/'
+        hit = next((g for g in globs if glob_match(path, g)), None)
+        if hit is not None:
+            return 'strict', f'{shown} matches {hit}'
+    cap = policy['light_max_lines']
+    if cap is not None:
+        stat = run_git(primary, 'diff', '--no-renames', '--ignore-submodules=none', '--numstat', f'{base}..{sha}', check=False)
+        if stat.returncode:
+            return 'strict', 'the changed lines could not be counted'
+        lines = 0
+        for row in stat.stdout.splitlines():
+            added, removed = (row.split('\t') + ['', ''])[:2]
+            if not (added.isdigit() and removed.isdigit()):
+                return 'strict', 'a binary file changed and light_max_lines is set'
+            lines += int(added) + int(removed)
+        if lines > cap:
+            return 'strict', f'{lines} changed lines exceed light_max_lines {cap}'
+    if policy['default_lane'] == 'strict':
+        return 'strict', 'policy default_lane is strict'
+    return 'light', 'policy'
 
 
 def check_regex_value(checks, key):
