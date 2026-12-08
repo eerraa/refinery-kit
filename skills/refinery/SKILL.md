@@ -8,7 +8,7 @@ argument-hint: "[goal or change]"
 
 # Refinery Orchestrator (`refinery`)
 
-Run `<skill-dir>/scripts/*.py` with `python3` (`py -3` on Windows). `<state>` is `<repo>/.refinery/state`; keep input files outside the checkout.
+Run `<skill-dir>/scripts/*.py` with `python3` (`py -3` on Windows). `<state>` is `<repo>/.refinery/state`. Keep input files outside the checkout or in a folder Git ignores in the primary checkout.
 
 ## Hard Invariants (NEVER)
 - **Child role guard**: If invoked as a delegated writer or reviewer, stop and never run `refinery` or start agents.
@@ -44,7 +44,7 @@ The first matching row wins; never fall back. Read only the matched adapter. `RU
 ## 3. Start of a run
 1. Preflight: `slots.py --repo "<repo>" init`, then `check.py --repo "<repo>" --strict`; fix errors (torn ledger line, leftover gate worktree or pending journal: `check.py --reconcile`).
 2. Before the first change: `cp.py "<state>" event RUN_START harness=<harness> lead_model="<model>" goal="<goal>"`. Full hosts run one-family with a usable one-label `families` table, cross-family otherwise. Degraded hosts always run one-family.
-3. Record the run's charter (goal, limits, priorities; at most 16 KB): `flow.py charter FILE`. Put standing decisions and active and superseded requirements in the first lines. Record it again when they change.
+3. Record the run's charter (goal, limits, priorities; at most 16 KB): `flow.py charter FILE`. Start with standing decisions and active and superseded requirements. Record it again when they change.
 
 ## 4. The loop
 Run `next` for each change's allowed verb and `next --direction` at session start, after compaction and at handover.
@@ -61,7 +61,7 @@ Run `next` for each change's allowed verb and `next --direction` at session star
 - `next [C] [--all] [--direction]`: print states. Without C, PROMOTED and STOPPED require `--all`.
 - `report`: print times, builds, reviews, rulings and dismissals.
 
-If a gate can outlast the shell timeout, run `submit` or `land` in the background and wait for completion. Read [escalation.md](references/escalation.md) when a step does not pass.
+If a gate can outlast the shell timeout, run `submit` or `land` in the background and await completion. Read [escalation.md](references/escalation.md) when a step does not pass.
 
 PLANNED, BUILDING, SUBMITTED, REVIEWING, then READY or REWORK. A fix continues through FIXING, SUBMITTED and REVIEWING to READY or STOPPED. `stop` gives STOPPED; `land` makes READY PROMOTED. READY means the review chain is complete and the gate still decides promotion. Only rows these verbs write (marked `flow`) move a state. After any stop, re-plan under a new id only as allowed by [escalation](references/escalation.md#1-what-stops-a-change).
 
