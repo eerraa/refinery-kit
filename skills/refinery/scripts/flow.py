@@ -32,14 +32,13 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import slots  # noqa: E402
-from _fs import fail, file_lock, sha256_bytes, write_bytes, write_json  # noqa: E402
+from _fs import fail, file_lock, sha256_bytes, warn, write_bytes, write_json  # noqa: E402
 from _gate import check_gate_receipt, execute_gate, find_gate_receipt  # noqa: E402
 from _git import (  # noqa: E402
     git_diff_changed_lines,
     git_diff_names_no_renames,
     git_diff_status_no_renames,
     glob_match,
-    list_worktrees,
     resolve_repo_context,
     run_git,
     run_git_bytes,
@@ -855,19 +854,34 @@ def review_brief(primary, sdir, cpath, change, task, sha, base, prev, asked, fpa
 
 
 def prepare_verdict_path(primary, task):
-    key = sha256_bytes(os.fsencode(primary))[:16]
     try:
-        folder = Path(tempfile.gettempdir(), 'refinery-verdicts', key)
-        resolved = folder.resolve()
-        for worktree in list_worktrees(primary):
-            root = Path(worktree['path']).resolve()
-            if folder.is_relative_to(root) or resolved.is_relative_to(root):
-                fail(f'verdict directory must be outside the repository and its worktrees: {folder}')
+        worktrees = run_git_bytes(primary, 'worktree', 'list', '--porcelain', '-z', check=False)
+        if worktrees.returncode:
+            raise OSError(f'cannot list worktrees: {os.fsdecode(worktrees.stderr).strip()}')
+        roots = {Path(primary)}
+        roots.update(Path(os.fsdecode(field.removeprefix(b'worktree '))).resolve()
+                     for field in worktrees.stdout.split(b'\0') if field.startswith(b'worktree '))
+
+        temp = Path(tempfile.gettempdir())
+        key = sha256_bytes(os.fsencode(primary))[:16]
+        folder = temp / 'refinery-verdicts' / key
+        ancestors = {parent for path in (folder, temp.resolve(), folder.resolve()) for parent in (path, *path.parents)}
+        for root in roots:
+            # File identity also detects spelling differences on case-insensitive POSIX volumes.
+            if root in ancestors or (root.exists() and any(p.exists() and p.samefile(root) for p in ancestors)):
+                raise ValueError(f'verdict directory must be outside the repository and its worktrees: {folder} '
+                                 '(check TMPDIR, TEMP or TMP)')
+
         folder.mkdir(parents=True, exist_ok=True)
+        # An existing folder may allow lookup but deny file creation.
+        with tempfile.TemporaryFile(dir=folder):
+            pass
         path = folder / f'{task}.json'
         path.unlink(missing_ok=True)
-    except (OSError, RuntimeError) as e:
-        fail(f'cannot prepare verdict file for {task}: {e}')
+    except (OSError, RuntimeError, ValueError) as e:
+        reason = str(e)
+        warn(f'no verdict file is offered for this review: {reason if reason.isprintable() else json.dumps(reason)}')
+        return None
     return path
 
 
@@ -912,7 +926,9 @@ def cmd_review(a, primary, sdir):
                                                  ('slot', f"{s['first']['slot']}-readonly"), ('review_sha', s['sha']),
                                                  ('read_only', True), ('flow', 'review'), ('asked', asked)],
                               dispatch_family=fam)
-    print(task, brief, verdict_path, sep='\n')
+    print(task, brief, sep='\n')
+    if verdict_path is not None:
+        print(verdict_path)
     return 0
 
 
@@ -977,7 +993,10 @@ def check_verdict(v, rules, asked, sha, label):
                 if (isinstance(aid, str) and aid in asked and aid not in rules and aid not in got
                         and answer['answer'] == 'uncertain' and text(evidence)):
                     unruled.setdefault(aid, evidence[:600] + ('...' if len(evidence) > 600 else ''))
-            evidence_lines = ''.join(f'\n{aid} evidence: {evidence}' for aid, evidence in unruled.items())
+            evidence_lines = ''.join(
+                f'\n{aid} evidence: {evidence if evidence.isprintable() else json.dumps(evidence)}'
+                for aid, evidence in unruled.items()
+            )
             bad(f'{i}: an uncertain answer needs --rule {i}=pass:REASON or --rule {i}=fail:REASON{evidence_lines}')
         got[i] = ans
     missing = [i for i in asked if i not in got]

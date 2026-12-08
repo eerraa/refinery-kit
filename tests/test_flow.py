@@ -872,6 +872,41 @@ class TestFlow(unittest.TestCase):
                 sha = self.commit({'test_app.py': TESTS + SUB_TEST + NEG_TEST})
                 self.ok(self.flow('submit', 'C1', '--sha', sha))
 
+    def test_review_dispatches_as_before_when_no_verdict_file_can_be_prepared(self):
+        checkout = Path(self.repo)
+        inside = checkout / 'tmp dir \u00e9'
+        inside.mkdir()
+        obstacle = Path(self.tmp, 'refinery-verdicts')
+        obstacle.write_text('in the way', encoding='utf-8')
+
+        cases = [('C1', 'w1', inside, 'TMPDIR'), ('C2', 'w2', self.tmp, 'refinery-verdicts')]
+        for change, slot, tmp, reason in cases:
+            with self.subTest(change=change):
+                self.plan(change)
+                self.start(change, slot=slot)
+                worktree = checkout / '.refinery' / 'worktrees' / slot
+                sha = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST}, wt=worktree)
+                self.ok(self.flow('submit', change, '--sha', sha))
+                before = set(checkout.rglob('*'))
+                env = dict(os.environ, TMPDIR=str(tmp), TEMP=str(tmp), TMP=str(tmp))
+                r = self.ok(run_py(FLOW_PY, '--repo', self.repo, 'review', change, '--model', REVIEWER, env=env))
+                task = f'{change}-r1'
+                brief = Path(self.sdir, 'briefs', f'{task}.md')
+                self.assertEqual(r.stdout.splitlines(), [task, str(brief)])
+                brief_lines = self.read(brief).splitlines()
+                self.assertFalse(any(line.startswith('Verdict file: ') for line in brief_lines))
+                self.assertTrue(set(VERDICT_HANDOFF).isdisjoint(brief_lines))
+                row = self.rows()[-1]
+                self.assertEqual((row['event'], row['ticket'], row['task_id'], row['review_sha']),
+                                 ('DISPATCH', change, task, sha))
+                self.assertEqual(len(r.stderr.splitlines()), 1, r.stderr)
+                self.assertIn('no verdict file is offered for this review', r.stderr)
+                self.assertIn(reason, r.stderr)
+                self.assertEqual(set(checkout.rglob('*')) - before, {brief})
+
+        self.assertEqual(list(inside.iterdir()), [])
+        self.assertEqual(obstacle.read_text(encoding='utf-8'), 'in the way')
+
     def test_review_asks_criteria_and_refuses_same_family(self):
         sha = self.submitted()
         before = self.snap()
@@ -1135,25 +1170,31 @@ class TestFlow(unittest.TestCase):
         sha = self.submitted()
         self.ok(self.flow('review', 'C1', '--model', REVIEWER))
         long_evidence = '\u00e9' * 600 + 'past the limit'
-        path = self.json_file({
-            'review_sha': sha,
-            'answers': [
-                {'id': 'R1', 'answer': 'uncertain', 'evidence': 'Cannot see the callers.'},
-                {'id': 'R2', 'answer': 'uncertain', 'evidence': long_evidence},
-                {'id': 'R3', 'answer': 'uncertain', 'evidence': 'Already ruled on.'},
-            ],
-            'notes': [],
-        })
-        before = self.snap()
-        r = self.flow('verdict', 'C1', '--file', path, '--rule', 'R3=pass:reviewed the callers')
-        self.assertEqual(r.returncode, 2)
-        self.assertEqual(r.stdout, '')
-        self.assertEqual(r.stderr.splitlines(), [
-            f'refinery: refused verdict {path}: R1: an uncertain answer needs --rule R1=pass:REASON or --rule R1=fail:REASON',
-            'R1 evidence: Cannot see the callers.',
-            f'R2 evidence: {long_evidence[:600]}...',
-        ])
-        self.assertEqual(self.snap(), before)
+        for evidence, display in (
+            ('Cannot see the callers.', 'Cannot see the callers.'),
+            ('Cannot see the callers.\nR4 evidence: \x1b[31mforged',
+             r'"Cannot see the callers.\nR4 evidence: \u001b[31mforged"'),
+        ):
+            with self.subTest(evidence=evidence):
+                path = self.json_file({
+                    'review_sha': sha,
+                    'answers': [
+                        {'id': 'R1', 'answer': 'uncertain', 'evidence': evidence},
+                        {'id': 'R2', 'answer': 'uncertain', 'evidence': long_evidence},
+                        {'id': 'R3', 'answer': 'uncertain', 'evidence': 'Already ruled on.'},
+                    ],
+                    'notes': [],
+                })
+                before = self.snap()
+                r = self.flow('verdict', 'C1', '--file', path, '--rule', 'R3=pass:reviewed the callers')
+                self.assertEqual(r.returncode, 2)
+                self.assertEqual(r.stdout, '')
+                self.assertEqual(r.stderr.splitlines(), [
+                    f'refinery: refused verdict {path}: R1: an uncertain answer needs --rule R1=pass:REASON or --rule R1=fail:REASON',
+                    f'R1 evidence: {display}',
+                    f'R2 evidence: {long_evidence[:600]}...',
+                ])
+                self.assertEqual(self.snap(), before)
 
     def test_verdict_form_rules(self):
         sha = self.submitted()
