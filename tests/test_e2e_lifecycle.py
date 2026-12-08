@@ -2,12 +2,14 @@
 """End-to-end real Git repository lifecycle test: from a fresh repository to a promoted commit with flow.py verbs."""
 import json
 import os
+from pathlib import Path
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 def _rmtree_force(path):
@@ -78,7 +80,7 @@ class TestEndToEndGitLifecycle(unittest.TestCase):
         return path
 
     def test_e2e_flow_lifecycle(self):
-        repo = self._seed_python_repo('team-e2e')
+        repo = self._seed_python_repo('team e2e \u00e9')
 
         # 1. Discover
         r_disc = run_py(DISCOVER_PY, '--repo', repo, '--json')
@@ -150,15 +152,28 @@ class TestEndToEndGitLifecycle(unittest.TestCase):
         self.assertIn(f'E2E-1 SUBMITTED {sha1}', flow('submit', 'E2E-1', '--sha', sha1))
 
         # 5. Independent cross-family review and its verdict
-        r_task, r_brief = flow('review', 'E2E-1', '--model', 'm01').splitlines()
+        review_temp = Path(self.tmp, 'review temp \u00e9')
+        review_temp.mkdir()
+        with mock.patch.dict(os.environ, dict.fromkeys(('TMPDIR', 'TEMP', 'TMP'), str(review_temp))):
+            r_task, r_brief, r_verdict = flow('review', 'E2E-1', '--model', 'm01').splitlines()
         self.assertEqual(r_task, 'E2E-1-r1')
         self.assertTrue(os.path.isfile(r_brief))
+        verdict_path = Path(r_verdict)
+        self.assertTrue(verdict_path.is_absolute())
+        self.assertTrue(verdict_path.parent.is_dir())
+        self.assertTrue(verdict_path.is_relative_to(review_temp))
+        self.assertFalse(verdict_path.is_relative_to(repo))
+        self.assertEqual(git(repo, '--no-optional-locks', 'status', '--porcelain'), '')
         v_path = self._write_json('verdict.json', {
             'review_sha': sha1,
             'answers': [{'id': 'R1', 'answer': 'pass', 'evidence': 'calc.py:4 and tests/test_calc.py:6'}],
             'notes': [],
         })
+        verdict_path.write_bytes(Path(v_path).read_bytes())
+        self.assertIn('E2E-1 APPROVED -> READY', flow('verdict', 'E2E-1', '--file', r_verdict, '--dry-run'))
         self.assertIn('E2E-1 APPROVED -> READY', flow('verdict', 'E2E-1', '--file', v_path))
+        self.assertEqual(verdict_path.read_bytes(), Path(v_path).read_bytes())
+        self.assertEqual(git(repo, '--no-optional-locks', 'status', '--porcelain'), '')
 
         # 6. Land: gate and promote onto dev
         self.assertIn('PROMOTED target=dev', flow('land', 'E2E-1'))

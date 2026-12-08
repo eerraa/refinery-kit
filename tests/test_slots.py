@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 def _rmtree_force(path):
@@ -2805,7 +2806,8 @@ class TestSlotsAndPromotion(unittest.TestCase):
         git(w1, 'commit', '-m', 'docs: add note')
         c1_sha = git(w1, 'rev-parse', 'HEAD')
         self.assertEqual(run_py(FLOW_PY, '--repo', repo, 'submit', 'C1', '--sha', c1_sha).returncode, 0)
-        self.assertEqual(run_py(FLOW_PY, '--repo', repo, 'review', 'C1', '--model', 'm51').returncode, 0)
+        with mock.patch.dict(os.environ, dict(TMPDIR=self.tmp, TEMP=self.tmp, TMP=self.tmp)):
+            self.assertEqual(run_py(FLOW_PY, '--repo', repo, 'review', 'C1', '--model', 'm51').returncode, 0)
         vpath = os.path.join(self.tmp, 'v-land.json')
         with open(vpath, 'w', encoding='utf-8') as f:
             json.dump({'review_sha': c1_sha, 'answers': [{'id': 'R1', 'answer': 'pass', 'evidence': 'note.txt added'}], 'notes': []}, f)
