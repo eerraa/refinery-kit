@@ -376,10 +376,14 @@ def _check_active_leases_enforced(state_dir, worker_slots=None):
     slots_list = worker_slots if isinstance(worker_slots, list) and worker_slots else ['w1', 'w2']
     allowed = {s.lower() for s in slots_list if isinstance(s, str)}
     return [
-        f"{name}={lease['status']}"
+        (name, lease['status'])
         for name, lease in q['slots'].items()
         if str(name).lower() in allowed and isinstance(lease, dict) and lease.get('status') in ('IN_PROGRESS', 'PINNED')
     ]
+
+
+def _repo_arg(primary):
+    return f'"{primary}"' if os.name == 'nt' else shlex.quote(primary)
 
 
 def _build_plan(primary, exclude_path, answers, is_update, replace_files):
@@ -406,7 +410,12 @@ def _build_plan(primary, exclude_path, answers, is_update, replace_files):
         if changed_topo:
             active = _check_active_leases_enforced(os.path.join(ref_dir, 'state'), existing_cfg.get('worker_slots'))
             if active:
-                fail(f'refused topology update ({", ".join(changed_topo)}) while slots have active leases ({", ".join(active)})')
+                leases = ', '.join(f'{slot}={status}' for slot, status in active)
+                release = '\n'.join(f'  slots.py --repo {_repo_arg(primary)} release {slot} --reason TEXT'
+                                    for slot, _ in active)
+                fail(f'refused topology update ({", ".join(changed_topo)}) while slots have active leases ({leases})\n'
+                     f'Before releasing a slot, confirm its work is finished and inspect the commits it still holds.\n'
+                     f'{release}')
 
     rendered = _render_files(cfg, primary)
 
@@ -453,7 +462,7 @@ def _build_plan(primary, exclude_path, answers, is_update, replace_files):
         if is_update and manifest and fname != 'config.json':
             orig_h = previous_hashes.get(fname)
             if orig_h and sha256_text(cur_normalized) != orig_h and fname not in replace_set:
-                preserved.append(fname)
+                preserved.append((fname, cur, content))
                 final_files[fname] = cur_normalized
                 continue
         ops.append({'path': fpath, 'label': f'.refinery/{fname}', 'action': 'UPDATE', 'old': cur,
@@ -511,6 +520,13 @@ def _apply(ops):
         os.replace(tmp, op['path'])
 
 
+def _print_diff(label, old, new):
+    old_lines = _normalize_text(old or '').splitlines(keepends=True)
+    new_lines = _normalize_text(new).splitlines(keepends=True)
+    for line in difflib.unified_diff(old_lines, new_lines, fromfile=f'a/{label}', tofile=f'b/{label}'):
+        print(line, end='' if line.endswith('\n') else '\n')
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding='utf-8', errors='replace')
@@ -552,27 +568,31 @@ def main(argv=None):
                 fail(f'plan_hash mismatch (expected {plan_hash}, got {args.plan_hash.strip()}); rerun --dry-run')
             _apply(ops)
 
+    preserved_names = ','.join(name for name, _, _ in preserved)
     if args.dry_run:
         print(f'PLAN_HASH={plan_hash}')
         print(f'MODE={cfg["mode"]} PRIMARY={primary}')
-        if preserved:
-            print(f'PRESERVED_CUSTOMIZED={",".join(preserved)}')
+        if preserved_names:
+            print(f'PRESERVED_CUSTOMIZED={preserved_names}')
         for key in retired:
             print(f'RETIRED_CONFIG_KEY={key}')
         for op in ops:
             print(f"[{op['action']}] {op['label']}")
             for change in op.get('config_changes', ()):
                 print(change)
-            old_lines = _normalize_text(op['old'] or '').splitlines(keepends=True)
-            new_lines = _normalize_text(op['new']).splitlines(keepends=True)
-            diff = difflib.unified_diff(old_lines, new_lines,
-                                        fromfile=f"a/{op['label']}", tofile=f"b/{op['label']}")
-            for line in diff:
-                print(line, end='' if line.endswith('\n') else '\n')
+            _print_diff(op['label'], op['old'], op['new'])
+        for name, old, new in preserved:
+            label = f'.refinery/{name}'
+            print(f'[PRESERVED] {label} (kept; diff to the new template, not applied)')
+            _print_diff(label, old, new)
         return 0
 
     written = [os.path.basename(op['label']) for op in ops]
-    print(f"[render] OK mode={cfg['mode']} written={','.join(written) or 'none'} preserved={','.join(preserved) or 'none'}")
+    print(f"[render] OK mode={cfg['mode']} written={','.join(written) or 'none'} preserved={preserved_names or 'none'}")
+    if args.update:
+        repo = _repo_arg(primary)
+        print(f'Update wrote settings files only. The queue and worktrees were not changed. '
+              f'Run slots.py --repo {repo} init, then check.py --repo {repo} --strict.')
     return 0
 
 

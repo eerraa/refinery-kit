@@ -10,6 +10,8 @@ import re
 import shlex
 import sys
 
+if __name__ == '__main__':
+    sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _repo import (  # noqa: E402
     MIN_GIT_VERSION,
@@ -78,6 +80,11 @@ def _cmake_presets(base_dir, prefix):
     return steps, workflow
 
 
+def _dirty_count(repo):
+    status = run_git(repo, '--no-optional-locks', 'status', '--porcelain', check=False)
+    return sum(bool(line.strip()) for line in status.stdout.splitlines())
+
+
 def _detect_branches(primary):
     cur = run_git(primary, 'rev-parse', '--abbrev-ref', 'HEAD', check=False).stdout.strip() or 'HEAD'
     default_br = None
@@ -89,8 +96,7 @@ def _detect_branches(primary):
             if run_git(primary, 'rev-parse', '--verify', '--quiet', f'refs/heads/{cand}', check=False).returncode == 0:
                 default_br = cand
                 break
-    dirty = len([l for l in run_git(primary, 'status', '--porcelain', check=False).stdout.splitlines() if l.strip()])
-    return default_br or (cur if cur != 'HEAD' else 'main'), cur, dirty
+    return default_br or (cur if cur != 'HEAD' else 'main'), cur, _dirty_count(primary)
 
 
 def _inspect_worktrees(primary):
@@ -105,7 +111,7 @@ def _inspect_worktrees(primary):
             rel = os.path.relpath(ep, primary_real).replace('\\', '/')
         except ValueError:
             rel = ep
-        dirty = len([l for l in run_git(ep, 'status', '--porcelain', check=False).stdout.splitlines() if l.strip()]) if os.path.isdir(ep) else -1
+        dirty = _dirty_count(ep) if os.path.isdir(ep) else -1
         wts.append({
             'path': ep, 'relpath': '.' if is_p else rel,
             'branch': (e.get('branch') or 'detached').replace('refs/heads/', ''),
@@ -297,6 +303,44 @@ def _discover_stacks(primary):
     }
 
 
+def _missing_required_keys(config):
+    checks = config.get('checks') if isinstance(config, dict) else None
+    if not isinstance(checks, dict):
+        checks = {}
+    missing = []
+    count_regex = checks.get('gate_count_regex')
+    if count_regex is None or (isinstance(count_regex, str) and not count_regex.strip()):
+        missing.append('checks.gate_count_regex')
+    if not str(checks.get('gate_cmd') or '').strip() and not checks.get('gate_script'):
+        missing.append('checks.gate_cmd')
+    if checks.get('gate_at_submit') is False and not str(checks.get('fast_cmd') or '').strip():
+        missing.append('checks.fast_cmd')
+    return missing
+
+
+def _queue_info(ref_dir):
+    try:
+        with open(os.path.join(ref_dir, 'state', 'QUEUE.json'), encoding='utf-8') as f:
+            queue = json.load(f)
+    except FileNotFoundError:
+        return {'active_leases': []}
+    except OSError:
+        return {'queue_error': 'cannot read QUEUE.json'}
+    except (ValueError, RecursionError):
+        return {'queue_error': 'QUEUE.json is not readable UTF-8 JSON'}
+    if not isinstance(queue, dict) or not isinstance(queue.get('slots'), dict):
+        return {'queue_error': 'QUEUE.json has no slots map'}
+
+    active = []
+    for slot, lease in queue['slots'].items():
+        if not isinstance(lease, dict) or 'status' not in lease:
+            return {'queue_error': f'invalid lease for {slot!r} in QUEUE.json'}
+        if lease['status'] != 'IDLE':
+            active.append({'slot': slot, 'status': lease['status'],
+                           'ticket_id': lease.get('ticket_id'), 'task_id': lease.get('task_id')})
+    return {'active_leases': active}
+
+
 def discover(repo_path='.', explicit_primary=None):
     ver, ver_str = parse_git_version(repo_path)
     ident = resolve_repo_identity(repo_path, explicit_primary)
@@ -312,12 +356,24 @@ def discover(repo_path='.', explicit_primary=None):
     tracked_refinery = [l.strip() for l in run_git(primary, 'ls-files', '--', '.refinery', check=False).stdout.splitlines() if l.strip()]
 
     ref_dir = os.path.join(primary, '.refinery')
-    existing_cfg = None
+    existing_refinery = {
+        'exists': os.path.isdir(ref_dir),
+        'has_manifest': os.path.isfile(os.path.join(ref_dir, '.manifest.json')),
+        'has_state': os.path.isdir(os.path.join(ref_dir, 'state')),
+        'config': None,
+    }
+    existing_worktree_dir = {}
     if os.path.isfile(os.path.join(ref_dir, 'config.json')):
         try:
             existing_cfg = json.loads(read_text(os.path.join(ref_dir, 'config.json')))
         except ValueError:
-            existing_cfg = {'error': 'invalid JSON'}
+            existing_refinery['config'] = {'error': 'invalid JSON'}
+        else:
+            existing_refinery['config'] = existing_cfg
+            existing_refinery['missing_required_keys'] = _missing_required_keys(existing_cfg)
+            existing_refinery.update(_queue_info(ref_dir))
+            if isinstance(existing_cfg, dict) and 'worktrees_dir' in existing_cfg:
+                existing_worktree_dir['existing_worktrees_dir'] = existing_cfg['worktrees_dir']
 
     guidance = [fn for fn in ('AGENTS.md', 'CLAUDE.md', 'GEMINI.md') if os.path.isfile(os.path.join(primary, fn))]
     has_err_col = any(c['severity'] == 'error' for c in collisions)
@@ -329,20 +385,19 @@ def discover(repo_path='.', explicit_primary=None):
         rec_wt = '.refinery/worktrees'
         rec_reason = 'nested .refinery/worktrees inherits workspace trust with no scanner collisions.'
         extra_dir = False
+    if existing_worktree_dir:
+        value = existing_worktree_dir['existing_worktrees_dir']
+        rec_reason = f'The existing worktrees_dir {value!r} is in use. Changing it is a topology change. {rec_reason}'
 
     return {
         'git_version': ver_str, 'git_ok': bool(ver and ver >= MIN_GIT_VERSION),
         'repo_name': repo_name, **ident,
         'default_branch': default_br, 'current_branch': cur_br, 'dirty_count': dirty,
         'existing_worktrees': wts, 'tracked_refinery_files': tracked_refinery,
-        'existing_refinery': {
-            'exists': os.path.isdir(ref_dir),
-            'has_manifest': os.path.isfile(os.path.join(ref_dir, '.manifest.json')),
-            'has_state': os.path.isdir(os.path.join(ref_dir, 'state')),
-            'config': existing_cfg,
-        },
+        'existing_refinery': existing_refinery,
         'guidance_files': guidance, 'has_primary_node_modules': has_nm,
         'scanner_collisions': collisions,
+        **existing_worktree_dir,
         'recommended_worktrees_dir': rec_wt, 'worktree_recommendation_reason': rec_reason,
         'extra_dir_required': extra_dir, **stack_info,
     }
