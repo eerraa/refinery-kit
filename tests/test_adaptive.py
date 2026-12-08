@@ -114,6 +114,8 @@ class TestAdaptive(unittest.TestCase):
         r = self.refused(f'FAIL review: C1@{sha[:12]} is LANDED', 'release', stream='stdout', code=1)
         self.assertIn('REFUSED', r.stdout)
         self.refused('refused: C1 is LANDED; allowed: cover', 'stop', 'C1', '--reason', 'too late')
+        self.plan('C9')
+        self.refused('skipped C9: is PLANNED, not LANDED', 'cover', '--model', REVIEWER, 'C9')
 
         r = self.ok(self.cover('--model', REVIEWER))
         batch, batch_brief, line = r.stdout.splitlines()

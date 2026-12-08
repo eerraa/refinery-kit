@@ -1041,6 +1041,9 @@ def cmd_cover(a, primary, sdir):
         fail('refused: no change is LANDED and waiting for review')
     done, skipped = [], []
     for change in names:
+        if derive(rows, change)['state'] != 'LANDED':
+            skipped.append((change, f"is {derive(rows, change)['state'] or 'UNPLANNED'}, not LANDED"))
+            continue
         err = io.StringIO()
         try:
             with contextlib.redirect_stderr(err):
