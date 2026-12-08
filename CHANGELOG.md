@@ -6,6 +6,8 @@ Each change gets its own provisional release number on the way to `V1.0.0`.
 
 ## [Unreleased]
 
+- Report usable worker slots, lease branch mismatches, missing baseline gate receipts, and placeholder-shaped commands in preflight. Summarize unmanaged worktrees and list them in strict JSON output.
+
 - Preview kept customizations against current templates during update dry runs. Topology refusals show how to inspect and release leased slots. Successful updates print the commands to initialize slots and check the setup. Discovery reports missing update settings, active leases and the configured worktree directory.
 
 - On `--update`, keep text outside managed ignore markers. Preserve config formatting when a manifest is present and the merged JSON values stay the same. Updates without a manifest now keep existing config keys. Preview changed config keys and the manifest, and bind the plan hash to the content before and after each change. Updates inherit the repository name and saved local rule when omitted from answers, report retired config keys without removing them, and document answers keys in `render.py --help`.

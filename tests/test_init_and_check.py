@@ -11,6 +11,8 @@ import sys
 import tempfile
 import unittest
 
+from test_slots import baseline_warning
+
 
 def _rmtree_force(path):
     def _onerr(fn, p, _exc):
@@ -771,7 +773,7 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
                     self.assertEqual(len(report['errors']), int(diagnostic is not None), report)
                     if diagnostic:
                         self.assertIn(diagnostic, report['errors'][0])
-                    self.assertEqual(report['warnings'], [])
+                    self.assertEqual(report['warnings'], [baseline_warning(repo)] if flags == ('--strict',) else [])
         result = run_py(CHECK_PY, '--repo', repo, '--reconcile')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -1504,7 +1506,7 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
         ldata = json.loads(r_lstrict.stdout)
         self.assertTrue(ldata['ok'])
         self.assertEqual(ldata['errors'], [])
-        self.assertEqual(ldata['warnings'], [])
+        self.assertEqual(ldata['warnings'], [baseline_warning(legacy)])
 
         # Docs no longer mention scanner_excludes_verified and scanner-collisions.md keeps exclusions
         init_dir = os.path.join(REPO_ROOT, 'skills', 'refinery-init')
@@ -1532,13 +1534,14 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
                         out[os.path.relpath(path, sdir)] = (os.stat(path).st_mtime_ns, f.read())
             return out
 
-        def assert_report(r, mode, code, errors, stderr=''):
+        def assert_report(r, mode, code, errors, stderr='', warnings=()):
             self.assertEqual((r.returncode, r.stderr), (code, stderr), r.stdout + r.stderr)
             lines = r.stdout.splitlines()
             first = lines[0] if lines else ''
             self.assertTrue(first.startswith(f'[check:{mode}] {"FAIL" if errors else "PASS"} primary='), r.stdout)
-            self.assertTrue(first.endswith(f' errors={len(errors)} warnings=0'), r.stdout)
-            self.assertEqual(lines[1:], [f'  ERR:  {e}' for e in errors])
+            suffix = ' usable_slots=2' if mode == 'strict' else ''
+            self.assertTrue(first.endswith(f' errors={len(errors)} warnings={len(warnings)}{suffix}'), r.stdout)
+            self.assertEqual(lines[1:], [f'  WARN: {w}' for w in warnings] + [f'  ERR:  {e}' for e in errors])
 
         def make_repo(mode):
             name = f'nowrite-{mode}'
@@ -1580,7 +1583,8 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
         for mode, (repo, sdir, _) in repos.items():
             before = snap(sdir)
             for flag in ('--strict', '--bootstrap'):
-                assert_report(run_py(CHECK_PY, '--repo', repo, flag), flag[2:], 0, [])
+                warnings = [baseline_warning(repo)] if flag == '--strict' else []
+                assert_report(run_py(CHECK_PY, '--repo', repo, flag), flag[2:], 0, [], warnings=warnings)
                 self.assertEqual(snap(sdir), before, f'{mode} {flag}')
         # Match the integration tree under the trusted hook and gate-script digests, without restaging either.
         team, sdir, trusted = repos['team']
@@ -1616,7 +1620,7 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
             report = json.loads(result.stdout)
             self.assertEqual(report['errors'], [missing])
-            self.assertEqual(report['warnings'], [])
+            self.assertEqual(report['warnings'], [baseline_warning(team, head)])
             self.assertEqual(snap(sdir), before)
         with open(receipt_path, 'w', encoding='utf-8') as f:
             json.dump(receipt, f)
@@ -1631,13 +1635,14 @@ class TestDiscoverRenderAndCheck(unittest.TestCase):
         with open(trusted, 'w', encoding='utf-8') as f:
             f.write('not a directory\n')
         before = snap(sdir)
-        assert_report(run_py(CHECK_PY, '--repo', priv, '--strict'), 'strict', 0, [])
+        assert_report(run_py(CHECK_PY, '--repo', priv, '--strict'), 'strict', 0, [], warnings=[baseline_warning(priv)])
         self.assertEqual(snap(sdir), before)
         jpath = os.path.join(sdir, '.promote.journal.json')
         with open(jpath, 'w', encoding='utf-8') as f:
             json.dump({}, f)
         before = snap(sdir)
-        assert_report(run_py(CHECK_PY, '--repo', priv, '--strict'), 'strict', 2, ['unresolved .promote.journal.json present; run check.py --reconcile'])
+        assert_report(run_py(CHECK_PY, '--repo', priv, '--strict'), 'strict', 2,
+                      ['unresolved .promote.journal.json present; run check.py --reconcile'], warnings=[baseline_warning(priv)])
         self.assertEqual(snap(sdir), before)
         os.remove(jpath)
         os.remove(trusted)

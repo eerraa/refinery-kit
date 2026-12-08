@@ -2,7 +2,9 @@
 """Unit tests for slots.py and check.py (prepare, isolated gate, CAS promote, waves, reconcile, lock)."""
 import json
 import os
+from pathlib import Path
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -51,6 +53,20 @@ def git(cwd, *args):
     if p.returncode != 0:
         raise AssertionError(f"git {' '.join(args)} failed: {p.stderr or p.stdout}")
     return p.stdout.strip()
+
+
+def repo_argument(repo):
+    primary = os.path.realpath(repo)
+    return f'"{primary}"' if os.name == 'nt' else shlex.quote(primary)
+
+
+def baseline_warning(repo, head=None):
+    head = head or git(repo, 'rev-parse', 'HEAD')
+    return ("No passing gate receipt for the integration head's tree under the current settings. "
+            'The settings may have changed or the integration branch may have moved outside the kit since the last gate, '
+            'or the tree may never have been gated. Review briefs will give the base test count as unknown for this tree. '
+            f'The Lead decides whether to run `slots.py --repo {repo_argument(repo)} gate '
+            f'--candidate {head} --base {head} --ticket BASELINE`.')
 
 
 def make_team_repo(parent_dir, name='demo', integration_branch='main', gate_cmd=None, gate_regex=None,
@@ -115,6 +131,166 @@ class TestSlotsAndPromotion(unittest.TestCase):
         r = run_py(CHECK_PY, '--repo', repo, '--strict')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return sdir
+
+    def test_check_reports_usable_slots_and_compares_leases_with_git(self):
+        repo = os.path.realpath(make_team_repo(self.tmp, name='repo with spaces'))
+        sdir = self._bootstrap_and_start(repo)
+        w1, w2 = (os.path.join(repo, '.refinery', 'worktrees', slot) for slot in ('w1', 'w2'))
+
+        def check(code=0):
+            result = run_py(CHECK_PY, '--repo', repo, '--strict', '--json')
+            self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+            return json.loads(result.stdout)
+
+        initial = check()
+        self.assertEqual(initial['usable_slots'], ['w1', 'w2'])
+        self.assertEqual(initial['warnings'], [baseline_warning(repo)])
+        summary = run_py(CHECK_PY, '--repo', repo, '--strict')
+        self.assertEqual(summary.returncode, 0, summary.stdout + summary.stderr)
+        self.assertTrue(summary.stdout.splitlines()[0].endswith(' errors=0 warnings=1 usable_slots=2'))
+
+        reserved = run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', 'main', '--ticket', 'first', '--reserve')
+        self.assertEqual(reserved.returncode, 0, reserved.stdout + reserved.stderr)
+        queue_path = Path(sdir, 'QUEUE.json')
+        queue = self._read_queue(sdir)
+        queue['slots']['w2'] = {'status': 'PINNED', 'ticket_id': 'second'}
+        queue_path.write_text(json.dumps(queue), encoding='utf-8')
+        blocked = check()
+        self.assertEqual(blocked['usable_slots'], [])
+        capacity, receipt = blocked['warnings']
+        self.assertEqual(receipt, baseline_warning(repo))
+        for part in (
+            "w1 (status='IN_PROGRESS', ticket='first')", "w2 (status='PINNED', ticket='second')",
+            'No change can start until a slot is free', "confirm that the slot's work is finished",
+            'look at the commits it holds', f'slots.py --repo {repo_argument(repo)} release <slot> --reason TEXT',
+        ):
+            self.assertIn(part, capacity)
+
+        released = run_py(SLOTS_PY, '--repo', repo, 'release', 'w2', '--reason', 'fixture')
+        self.assertEqual(released.returncode, 0, released.stdout + released.stderr)
+        reserved = run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w2', '--base', 'main', '--ticket', 'second', '--reserve')
+        self.assertEqual(reserved.returncode, 0, reserved.stdout + reserved.stderr)
+        git(w1, 'checkout', '--detach')
+        git(repo, 'branch', '-D', 'slot/w1')
+        git(w2, 'switch', '-c', 'switched')
+        missing_branch, wrong_branch, still_blocked, receipt = check()['warnings']
+        self.assertIn("leases branch 'slot/w1', which does not exist in Git", missing_branch)
+        self.assertIn("checked out 'switched' instead of the leased branch 'slot/w2'", wrong_branch)
+        expected_capacity = capacity.replace("w2 (status='PINNED'", "w2 (status='IN_PROGRESS'")
+        self.assertEqual((still_blocked, receipt), (expected_capacity, baseline_warning(repo)))
+
+        git(w2, 'checkout', '--detach')
+        self.assertIn("has a detached HEAD instead of the leased branch 'slot/w2'", check()['warnings'][1])
+        os.rename(w2, w2 + '-moved')
+        unavailable = check(2)
+        self.assertEqual(unavailable['errors'], [f"configured slot 'w2' missing or unregistered at {w2}; run slots.py init"])
+        self.assertEqual(unavailable['warnings'], [missing_branch, expected_capacity, baseline_warning(repo)])
+
+    def test_check_warns_when_integration_head_has_no_gate_receipt(self):
+        repo = make_team_repo(self.tmp, name='baseline with spaces')
+        init = run_py(SLOTS_PY, '--repo', repo, 'init')
+        self.assertEqual(init.returncode, 0, init.stdout + init.stderr)
+        state = Path(repo, '.refinery', 'state')
+        head = git(repo, 'rev-parse', 'HEAD')
+
+        def snapshot():
+            return {path.relative_to(state): path.read_bytes() if path.is_file() else None
+                    for path in state.rglob('*') if path != state / '.cp.lock'}
+
+        def warnings():
+            before = snapshot()
+            result = run_py(CHECK_PY, '--repo', repo, '--strict', '--json')
+            self.assertEqual((result.returncode, result.stderr), (0, ''), result.stdout + result.stderr)
+            self.assertEqual(snapshot(), before)
+            return json.loads(result.stdout)['warnings']
+
+        self.assertEqual(warnings(), [baseline_warning(repo, head)])
+        gate = run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', head, '--base', head, '--ticket', 'BASELINE')
+        self.assertEqual(gate.returncode, 0, gate.stdout + gate.stderr)
+        self.assertEqual(warnings(), [])
+        git(repo, 'commit', '--allow-empty', '-m', 'Reuse the gated tree')
+        self.assertEqual(warnings(), [])
+
+        cfg_path = Path(repo, '.refinery', 'config.json')
+        cfg = json.loads(cfg_path.read_bytes())
+        cfg['checks']['fast_cmd'] += ' -q'
+        cfg_path.write_text(json.dumps(cfg), encoding='utf-8')
+        git(repo, 'commit', '-am', 'Change the trusted config')
+        self.assertEqual(warnings(), [baseline_warning(repo)])
+
+    def test_check_warns_on_placeholder_commands_and_summarizes_unmanaged_worktrees(self):
+        repo = make_team_repo(self.tmp)
+        init = run_py(SLOTS_PY, '--repo', repo, 'init')
+        self.assertEqual(init.returncode, 0, init.stdout + init.stderr)
+        cfg_path = Path(repo, '.refinery', 'config.json')
+        cfg = json.loads(cfg_path.read_bytes())
+        cfg['checks'].update(fast_cmd='make <check-id> <check-id> <1skip>', gate_cmd=['make', '<gate_2>', '<\uac80\uc0ac>'])
+        cfg_path.write_text(json.dumps(cfg), encoding='utf-8')
+        git(repo, 'commit', '-am', 'Set placeholder-shaped commands')
+
+        detached = os.path.realpath(os.path.join(self.tmp, 'external detached'))
+        named = os.path.realpath(os.path.join(self.tmp, 'external named'))
+        git(repo, 'worktree', 'add', '--detach', detached)
+        git(repo, 'worktree', 'add', '-b', 'external', named)
+        for mode in ('--strict', '--bootstrap'):
+            with self.subTest(mode=mode):
+                result = run_py(CHECK_PY, '--repo', repo, mode, '--json')
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                report = json.loads(result.stdout)
+                placeholders = [w for w in report['warnings'] if 'substitutes nothing' in w]
+                self.assertEqual(len(placeholders), 3, report)
+                for key, word in (('fast_cmd', '<check-id>'), ('gate_cmd', '<gate_2>'), ('gate_cmd', '<\uac80\uc0ac>')):
+                    self.assertTrue(any(f'checks.{key}' in w and word in w and 'as written' in w
+                                        for w in placeholders), placeholders)
+                if mode == '--strict':
+                    self.assertEqual([w for w in report['warnings'] if w not in placeholders],
+                                     ['2 unmanaged worktrees detected. The kit leaves them alone. Use --json to list them.',
+                                      baseline_warning(repo)])
+                    self.assertCountEqual(report['unmanaged_worktrees'],
+                                          [{'path': detached, 'branch': 'detached'}, {'path': named, 'branch': 'external'}])
+                else:
+                    self.assertEqual(report['warnings'], placeholders)
+
+    def test_check_handles_absent_runtime_and_queue_slots(self):
+        repo = os.path.realpath(make_team_repo(self.tmp))
+        state = Path(repo, '.refinery', 'state')
+        result = run_py(CHECK_PY, '--repo', repo, '--strict', '--json')
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        uninitialized = json.loads(result.stdout)
+        self.assertIn(f'missing runtime {state / "QUEUE.json"}; run slots.py init', uninitialized['errors'])
+        self.assertEqual(uninitialized['warnings'], [])
+        self.assertEqual(uninitialized['usable_slots'], [])
+        self.assertFalse(state.exists())
+
+        sdir = self._bootstrap_and_start(repo)
+        queue_path = Path(sdir, 'QUEUE.json')
+        queue = self._read_queue(sdir)
+        del queue['slots']['w2']
+        queue['slots']['outside'] = {'status': 'IDLE', 'branch': 'does-not-exist'}
+        queue_path.write_text(json.dumps(queue), encoding='utf-8')
+        result = run_py(CHECK_PY, '--repo', repo, '--strict', '--json')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report['usable_slots'], ['w1', 'w2'])
+        self.assertEqual(report['warnings'], [baseline_warning(repo)])
+
+        contract_path = Path(self.tmp, 'start.json')
+        contract_path.write_text(json.dumps({
+            'change': 'T1', 'goal': 'Update the module.', 'scope': ['app.py'], 'tests': [],
+            'criteria': [{'id': 'R1', 'by': 'review', 'text': 'Review the change.'}],
+        }), encoding='utf-8')
+        plan = run_py(FLOW_PY, '--repo', repo, 'plan', str(contract_path))
+        self.assertEqual(plan.returncode, 0, plan.stdout + plan.stderr)
+        queue['slots']['W1'] = queue['slots'].pop('w1')
+        queue_path.write_text(json.dumps(queue), encoding='utf-8')
+        result = run_py(CHECK_PY, '--repo', repo, '--strict', '--json')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)['usable_slots'], ['w2'])
+        for slot, refusal in (('outside', 'not in configured worker slots'), ('w1', 'case-colliding slot'), ('w2', None)):
+            start = run_py(FLOW_PY, '--repo', repo, 'start', 'T1', '--slot', slot, '--base', 'main', '--self')
+            self.assertEqual(start.returncode, 2 if refusal else 0, start.stdout + start.stderr)
+            if refusal:
+                self.assertIn(refusal, start.stderr)
 
     def test_promote_refuses_unreviewed_base_commits(self):
         repo = make_team_repo(self.tmp)
@@ -195,7 +371,7 @@ class TestSlotsAndPromotion(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_drop_staging_slot_init_check_and_legacy_compat(self):
-        # 1) Fresh repository: slots.py init creates only worker_slots, no staging worktree or lease, and check --strict passes cleanly.
+        # 1) Fresh repository: slots.py init creates only worker_slots, no staging worktree or lease, and check --strict passes with a baseline warning.
         repo = make_team_repo(self.tmp, name='freshdemo')
         with open(os.path.join(repo, '.refinery', 'config.json'), encoding='utf-8') as f:
             cfg = json.load(f)
@@ -223,7 +399,7 @@ class TestSlotsAndPromotion(unittest.TestCase):
         chk = json.loads(r_chk.stdout)
         self.assertTrue(chk['ok'])
         self.assertEqual(chk['errors'], [])
-        self.assertEqual(chk['warnings'], [])
+        self.assertEqual(chk['warnings'], [baseline_warning(repo)])
 
         base = git(repo, 'rev-parse', 'HEAD')
         for cmd in (
@@ -236,7 +412,7 @@ class TestSlotsAndPromotion(unittest.TestCase):
             self.assertIn('not in configured slots', r_ref.stderr)
 
         # 2) Legacy 2.0.x / 3.0.0 repo with staging_slot in config.json AND an existing staging worktree:
-        #    slots.py init leaves the staging worktree untouched and does not lease it; check.py --strict passes (at most a hands-off warning).
+        #    slots.py init leaves the staging worktree untouched and does not lease it; check.py --strict passes with unmanaged-worktree and baseline warnings.
         legacy = make_team_repo(self.tmp, name='legacystaging')
         lcfg_path = os.path.join(legacy, '.refinery', 'config.json')
         with open(lcfg_path, encoding='utf-8') as f:
@@ -277,9 +453,11 @@ class TestSlotsAndPromotion(unittest.TestCase):
         lchk = json.loads(r_lchk.stdout)
         self.assertTrue(lchk['ok'])
         self.assertEqual(lchk['errors'], [])
-        self.assertEqual(len(lchk['warnings']), 1)
-        self.assertIn('hands-off', lchk['warnings'][0])
-        self.assertIn('staging', lchk['warnings'][0])
+        self.assertEqual(lchk['warnings'], [
+            '1 unmanaged worktree detected. The kit leaves them alone. Use --json to list them.',
+            baseline_warning(legacy),
+        ])
+        self.assertEqual(lchk['unmanaged_worktrees'], [{'path': os.path.realpath(stg_dir), 'branch': 'slot/staging'}])
         self.assertEqual(git(stg_dir, 'rev-parse', 'HEAD'), stg_head_before)
         with open(untracked, encoding='utf-8') as f:
             self.assertEqual(f.read(), 'keep untouched\n')
@@ -1682,12 +1860,12 @@ class TestSlotsAndPromotion(unittest.TestCase):
         q['tickets'] = [{'id': 'T1', 'status': 'APPROVED', 'approved_sha': unreviewed}]
         with open(os.path.join(sdir, 'QUEUE.json'), 'w', encoding='utf-8') as f:
             json.dump(q, f, indent=2)
-        self.assertEqual(strict(), (True, [], []))
+        self.assertEqual(strict(), (True, [], [baseline_warning(repo)]))
 
         # The ledger is not read either: an unreadable one changes nothing.
         with open(os.path.join(sdir, 'MERGE_LEDGER.jsonl'), 'w', encoding='utf-8') as f:
             f.write('{corrupt-json\n')
-        self.assertEqual(strict(), (True, [], []))
+        self.assertEqual(strict(), (True, [], [baseline_warning(repo)]))
 
     def _read_queue(self, sdir):
         with open(os.path.join(sdir, 'QUEUE.json'), encoding='utf-8') as f:
@@ -2637,7 +2815,7 @@ class TestSlotsAndPromotion(unittest.TestCase):
         self.assertEqual(git(repo, 'rev-parse', 'refs/heads/main'), c1_sha)
         self.assertNotIn('integration_head', self._read_queue(sdir))
 
-        # 4) Moving the integration branch outside the kit produces no warning in check.py --strict.
+        # 4) Moving the integration branch outside the kit produces a baseline receipt warning in check.py --strict.
         with open(os.path.join(repo, 'outside.txt'), 'w', encoding='utf-8') as f:
             f.write('out-of-band commit\n')
         git(repo, 'add', 'outside.txt')
@@ -2647,10 +2825,10 @@ class TestSlotsAndPromotion(unittest.TestCase):
         self.assertEqual(r_chk.returncode, 0, r_chk.stdout + r_chk.stderr)
         res = json.loads(r_chk.stdout)
         self.assertTrue(res['ok'])
-        self.assertEqual(res['warnings'], [])
+        self.assertEqual(res['warnings'], [baseline_warning(repo, outside_sha)])
 
         # 5) An earlier-version QUEUE.json that has integration_head is accepted by every command,
-        #    cp.py show prints no integration_head line, and check.py --strict still emits no warning.
+        #    cp.py show omits integration_head, and check.py --strict reports the same baseline receipt warning.
         q_legacy = self._read_queue(sdir)
         q_legacy['integration_head'] = base
         with open(os.path.join(sdir, 'QUEUE.json'), 'w', encoding='utf-8') as f:
@@ -2660,7 +2838,7 @@ class TestSlotsAndPromotion(unittest.TestCase):
         self.assertNotIn('integration_head', r_show2.stdout)
         r_chk2 = run_py(CHECK_PY, '--repo', repo, '--strict', '--json')
         self.assertEqual(r_chk2.returncode, 0, r_chk2.stdout + r_chk2.stderr)
-        self.assertEqual(json.loads(r_chk2.stdout)['warnings'], [])
+        self.assertEqual(json.loads(r_chk2.stdout)['warnings'], [baseline_warning(repo, outside_sha)])
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'init').returncode, 0)
         self.assertEqual(run_py(SLOTS_PY, '--repo', repo, 'prepare', 'w1', '--base', outside_sha, '--ticket', 'T2', '--reserve').returncode, 0)
         self.assertEqual(run_py(CP_PY, sdir, 'event', 'DECISION', 'what=accept legacy queue').returncode, 0)

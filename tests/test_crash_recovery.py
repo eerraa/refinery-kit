@@ -13,6 +13,7 @@ from unittest import mock
 
 from _roster_fixture import use_roster
 from test_flow import CHECK_PY, CP_PY, FLOW_PY, REF_SCRIPTS, SLOTS_PY, WRITER, _load, git, make_repo, run_py
+from test_slots import baseline_warning
 
 
 class TestCrashRecovery(unittest.TestCase):
@@ -220,7 +221,7 @@ flow.cmd_plan(Namespace(file=source), repo, sdir)
         self.assertEqual(self.ledger.read_bytes(), prior)
         self.assertFalse(path.exists())
         self.assertNotIn('C1 state=', self.ok(self.flow('next')))
-        self.assertIn('warnings=0', self.ok(self.check('--strict')))
+        self.assertIn('warnings=1', self.ok(self.check('--strict')))
         self.assertNotIn('restored contract', self.ok(self.check('--reconcile')))
         self.assertFalse(path.exists())
 
@@ -258,14 +259,14 @@ flow.cmd_plan(Namespace(file=source), repo, sdir)
         self.assertFalse(completion_revision.exists())
         self.assertEqual(path.read_bytes(), first.read_bytes())
         self.assertEqual(self.ledger.read_bytes(), prior)
-        self.assertIn('warnings=0', self.ok(self.check('--strict')))
+        self.assertIn('warnings=1', self.ok(self.check('--strict')))
         self.assertNotIn('restored contract', self.ok(self.check('--reconcile')))
 
         self.interrupt_plan(completed, path, 'new revision')
         self.assertEqual(completion_revision.read_bytes(), completed.read_bytes())
         self.assertEqual(path.read_bytes(), first.read_bytes())
         self.assertEqual(self.ledger.read_bytes(), prior)
-        self.assertIn('warnings=0', self.ok(self.check('--strict')))
+        self.assertIn('warnings=1', self.ok(self.check('--strict')))
         self.assertNotIn('restored contract', self.ok(self.check('--reconcile')))
 
         self.interrupt_plan(completed, path, 'decision')
@@ -299,7 +300,7 @@ flow.cmd_plan(Namespace(file=source), repo, sdir)
         self.assertEqual(r.stderr, '')
         self.assertEqual((path.stat().st_mtime_ns, revision.stat().st_mtime_ns), saved)
         self.assertEqual(self.ledger.read_bytes(), ledger)
-        self.assertIn('warnings=0', self.ok(self.check('--strict')))
+        self.assertIn('warnings=1', self.ok(self.check('--strict')))
 
     def test_reconcile_backfills_legacy_contract_and_rejects_unverified_revision(self):
         source = self.contract_input('legacy', 'C1')
@@ -321,7 +322,7 @@ flow.cmd_plan(Namespace(file=source), repo, sdir)
         self.assertIn('run check.py --reconcile', self.flow(*start).stderr)
         revision.write_bytes(b'unverified')
         out = self.ok(self.check('--strict'))
-        self.assertIn('errors=0 warnings=1', out)
+        self.assertIn('errors=0 warnings=2', out)
         self.assertIn('contract for C1', out)
         r = self.check('--reconcile')
         self.assertEqual(self.ok(r), '[reconcile] OK no pending promotion journal\n')
@@ -360,7 +361,7 @@ flow.cmd_plan(Namespace(file=source), repo, sdir)
         self.assertEqual(self.ledger.read_bytes(), interior)
         self.assertFalse(path.exists())
         r = self.check('--strict')
-        self.assertIn('errors=0 warnings=0', self.ok(r))
+        self.assertIn('errors=0 warnings=1', self.ok(r))
         self.assertEqual(r.stderr, '')
         self.ledger.write_bytes(valid)
         r = self.check('--strict')
@@ -379,14 +380,16 @@ flow.cmd_plan(Namespace(file=source), repo, sdir)
         with _gate.gate_lock(str(self.sdir)):
             report = json.loads(self.ok(self.check('--strict', '--json')))
         warnings = report['warnings']
-        self.assertEqual(len(warnings), 3, warnings)
+        self.assertEqual(len(warnings), 4, warnings)
         for path in (stale, orphan):
             matching = [w for w in warnings if path.name in w]
             self.assertEqual(len(matching), 1, warnings)
             self.assertIn('gate worktree', matching[0])
             self.assertIn('unless a gate is running', matching[0])
             self.assertIn('check.py --reconcile', matching[0])
-        self.assertTrue(any(external.name in w and 'unmanaged/external' in w for w in warnings))
+        self.assertIn('1 unmanaged worktree detected. The kit leaves them alone. Use --json to list them.', warnings)
+        self.assertIn(baseline_warning(self.repo, self.base), warnings)
+        self.assertEqual(report['unmanaged_worktrees'], [{'path': os.path.realpath(external), 'branch': 'detached'}])
 
         monotonic = _gate.time.monotonic
 
