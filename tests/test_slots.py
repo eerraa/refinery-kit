@@ -116,6 +116,49 @@ class TestSlotsAndPromotion(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return sdir
 
+    def test_promote_refuses_unreviewed_base_commits(self):
+        repo = make_team_repo(self.tmp)
+        sdir = self._bootstrap_and_start(repo)
+        head = git(repo, 'rev-parse', 'HEAD')
+        tree = git(repo, 'rev-parse', 'HEAD^{tree}')
+        outside = []
+        for i in range(6):
+            parent = outside[-1] if outside else head
+            outside.append(git(repo, 'commit-tree', tree, '-p', parent, '-m', f'unowned {i + 1}'))
+        sha = self._approve_t1(repo, sdir, outside[-1])
+        merge_tree = git(repo, 'merge-tree', '--write-tree', head, sha)
+        merge = git(repo, 'commit-tree', merge_tree, '-p', head, '-p', sha, '-m', 'merge T1')
+        gate = run_py(SLOTS_PY, '--repo', repo, 'gate', '--candidate', sha, '--base', head, '--ticket', 'T1')
+        self.assertEqual(gate.returncode, 0, gate.stdout + gate.stderr)
+
+        # A later flow start using the same ticket cannot move the base of the earlier approval.
+        cpath = os.path.join(self.tmp, 't1.json')
+        with open(cpath, 'w', encoding='utf-8') as f:
+            json.dump({'change': 'T1', 'goal': 'Update the module.', 'scope': ['mod1.py'], 'tests': [],
+                       'criteria': [{'id': 'R1', 'by': 'review', 'text': 'mod1.py is updated.'}]}, f)
+        for args in (('plan', cpath), ('start', 'T1', '--slot', 'w2', '--base', head, '--model', 'm21')):
+            r = run_py(FLOW_PY, '--repo', repo, *args)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+        refs = git(repo, 'for-each-ref', '--format=%(refname) %(objectname)')
+        cases = ((merge, ('--tickets', f'T1={sha}', '--dry-run')), (sha, ('--ticket', 'T1')))
+        for candidate, args in cases:
+            with self.subTest(candidate=candidate):
+                r = run_py(SLOTS_PY, '--repo', repo, 'promote', '--candidate', candidate,
+                           '--expected-head', head, *args)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                total = 7 if candidate == merge else 6
+                self.assertIn(f'{total} commits outside every named reviewed range,', r.stderr)
+                match = re.search(r'including 6 unverified wave commits \(([^)]+)\)', r.stderr)
+                self.assertIsNotNone(match, r.stderr)
+                shown = match.group(1).split(', ')
+                self.assertEqual(len(set(shown)), 5)
+                self.assertTrue(set(shown).issubset({commit[:12] for commit in outside}), shown)
+                self.assertIn('Name the changes they belong to in the same land, or land those first.', r.stderr)
+                self.assertEqual(git(repo, 'for-each-ref', '--format=%(refname) %(objectname)'), refs)
+                self.assertEqual(git(repo, 'rev-parse', 'HEAD'), head)
+                self.assertTrue(set(outside).isdisjoint(git(repo, 'rev-list', 'main').splitlines()))
+
     def test_prepare_reserve_guards_and_hook(self):
         repo = make_team_repo(self.tmp, post_prepare='.refinery/hooks/post_prepare.py')
         sdir = self._bootstrap_and_start(repo)

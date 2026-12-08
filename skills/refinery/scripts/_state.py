@@ -302,6 +302,8 @@ def append_event_unlocked(state_dir, event, fields, _internal=False, *, dispatch
                     fail(f"slot {cname!r} already bound to task_id {prev_tid!r}; release before re-dispatch")
                 lease['task_id'] = rec['task_id']
                 lease['dispatch_state'] = 'DISPATCHED'
+                if role_kind(eff_role) == 'writer' and is_full_sha(lease.get('base_sha')):
+                    rec['base_sha'] = lease['base_sha']
                 q_dirty = True
 
     elif ev == 'RECEIPT':

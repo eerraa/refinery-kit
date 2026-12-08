@@ -42,6 +42,7 @@ from _git import (  # noqa: E402
     run_git_bytes,
 )
 from _proc import build_command_argv, run_managed_process, sanitize_gate_env  # noqa: E402
+from _promote import audit_promotion_commits  # noqa: E402
 from _review import (  # noqa: E402
     POS_DECISIONS, active_run_slice, is_full_sha, resolve_review, role_kind, run_is_cross_family, sha_eq,
     writer_families, writer_models,
@@ -1291,6 +1292,7 @@ def cmd_land(a, primary, sdir):
         if len(shas) > 1 or not git_ok(primary, 'merge-base', '--is-ancestor', head, cand):
             cand = merge_all(primary, head, shas)
         try:
+            audit_promotion_commits(primary, cand, head, shas, rows)
             if not gate_kept(primary, sdir, cand):
                 slots.run_gate(argparse.Namespace(repo=a.repo, primary=a.primary, candidate=cand, base=head, ticket=None, tickets=tickets))
             slots.run_promote(pargs(a.dry_run))

@@ -16,9 +16,10 @@ from _git import (
     resolve_repo_context,
     run_git,
 )
-from _review import has_user_decision, resolve_review
+from _review import has_user_decision, is_full_sha, latest_review_index, resolve_review, role_kind
 from _state import (
     append_event_unlocked,
+    is_readonly_slot,
     iter_ledger_unlocked,
     load_queue_unlocked,
     locked,
@@ -91,12 +92,56 @@ def reconcile_journal_unlocked(primary):
     return 0
 
 
-def _audit_wave_extra_commits(primary, cand_sha, expected_head, ticket_shas):
-    rev_args = ['rev-list', cand_sha, f'^{expected_head}'] + [f'^{sha}' for sha in ticket_shas.values()]
-    extras = [l.strip() for l in run_git(primary, *rev_args).stdout.splitlines() if l.strip()]
+def _recorded_start_base(rows, ticket, approved_sha):
+    review = latest_review_index(rows, ticket, approved_sha)
+    if review is None:
+        return None
+    rows = rows[:review]
+    writers = [
+        (i, row) for i, row in enumerate(rows)
+        if row.get('ticket') == ticket and row.get('event') == 'DISPATCH'
+        and role_kind(row.get('role')) == 'writer' and not row.get('read_only')
+        and (row.get('flow') == 'start' or not is_readonly_slot(row.get('slot')))
+    ]
+    start = next((row for _, row in writers if row.get('flow') == 'start'), None)
+    if start is not None:
+        return start.get('base_sha')
+    if not writers:
+        return None
+
+    # Older manual dispatches can have the prepared base in their slots.py receipt.
+    index, first = writers[0]
+    if 'base_sha' in first:
+        return first['base_sha']
+    task = first.get('task_id')
+    for row in rows[index + 1:]:
+        if row.get('ticket') == ticket and row.get('task_id') == task:
+            if row.get('event') == 'DISPATCH':
+                break
+            if row.get('event') == 'RECEIPT' and is_full_sha(row.get('worker_sha')):
+                return row.get('base_sha')
+    return None
+
+
+def audit_promotion_commits(primary, cand_sha, expected_head, ticket_shas, rows):
+    """Require reviewed history or a verified merge for each commit new to the target."""
+    reviewed = set()
+    for tid, sha in ticket_shas.items():
+        base = _recorded_start_base(rows, tid, sha)
+        if not is_full_sha(base):
+            fail(f'refused promote: {tid} has no recorded start base')
+        # Subtract each base only from its own ticket's range. A base can be reviewed by another ticket.
+        reviewed.update(run_git(primary, 'rev-list', sha, f'^{base.strip().lower()}^{{commit}}',
+                                f'^{expected_head}').stdout.splitlines())
+
+    # With ancestor tickets, the old wave audit found no extra commits if the candidate itself
+    # was a ticket tip or the expected head. Keep refusing that shape for multiple tickets.
+    if len(ticket_shas) > 1 and (cand_sha == expected_head or cand_sha in ticket_shas.values()):
+        fail('refused promote: unverified wave commit (linear-multi-ticket). Multiple tickets require a wave candidate.')
+
+    incoming = run_git(primary, 'rev-list', cand_sha, f'^{expected_head}').stdout.splitlines()
+    extras = [c for c in incoming if c not in reviewed]
     unverified = []
-    if len(ticket_shas) > 1 and not extras:
-        unverified.append('linear-multi-ticket')
     for c in extras:
         parents = run_git(primary, 'rev-list', '--parents', '-n', '1', c).stdout.strip().split()[1:]
         if len(parents) == 2:
@@ -107,7 +152,12 @@ def _audit_wave_extra_commits(primary, cand_sha, expected_head, ticket_shas):
                     continue
         unverified.append(c[:12])
     if unverified:
-        fail(f"refused promote: wave commit {cand_sha[:12]} has unverified wave commit(s) {','.join(unverified)}; every extra commit must be a merge commit whose tree equals git merge-tree --write-tree of its two parents")
+        outside_label = 'commit' if len(extras) == 1 else 'commits'
+        unverified_label = 'commit' if len(unverified) == 1 else 'commits'
+        sample = ', '.join(unverified[:5])
+        fail(f'refused promote: {len(extras)} {outside_label} outside every named reviewed range, '
+             f'including {len(unverified)} unverified wave {unverified_label} ({sample}). '
+             'Name the changes they belong to in the same land, or land those first.')
 
 
 def run_promote(args):
@@ -164,10 +214,6 @@ def run_promote(args):
             if not has_user_decision(rows, cand_sha, action='governance-change'):
                 fail(f'refused promote: --allow-governance-change requires USER_DECISION decision=APPROVE action=governance-change candidate_sha={cand_sha}')
 
-        _, gate_err = check_gate_receipt(sdir, cand_tree, cfg_sha, expected_cmd_sha)
-        if gate_err:
-            fail(f'refused promote: {gate_err}')
-
         all_indep = True
         for tid, tsha in ticket_shas.items():
             if run_git(primary, 'merge-base', '--is-ancestor', tsha, cand_sha, check=False).returncode != 0:
@@ -177,8 +223,11 @@ def run_promote(args):
                 fail(f'refused promote: review validation failed for {tid}@{tsha[:12]}: {err}')
             all_indep = all_indep and bool(chain['family_independent'])
 
-        if len(ticket_shas) > 1 or list(ticket_shas.values()) != [cand_sha]:
-            _audit_wave_extra_commits(primary, cand_sha, expected_sha, ticket_shas)
+        audit_promotion_commits(primary, cand_sha, expected_sha, ticket_shas, rows)
+
+        _, gate_err = check_gate_receipt(sdir, cand_tree, cfg_sha, expected_cmd_sha)
+        if gate_err:
+            fail(f'refused promote: {gate_err}')
 
         target_wt = find_checked_out_worktree_for_branch(primary, target_branch)
         if target_wt:
