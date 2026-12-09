@@ -219,6 +219,16 @@ class TestOutage(unittest.TestCase):
             '[verdict] C1 REWORK -> REWORK failed=R2',
             'C1 has fewer ids open than after its first review: one more fix round, then a last review.'])
         self.assertEqual(self.fields(), ('REWORK', '2', '2'))
+        # The verdict itself records the further round. A ledger written before this rule holds no such record, and its
+        # second review still stops the change.
+        sys.path.insert(0, tf.REF_SCRIPTS)
+        import flow
+        rows = self.rows()
+        self.assertIs(rows[-1]['progress'], True)
+        self.assertEqual(flow.derive(rows, 'C1')['state'], 'REWORK')
+        old = rows[:-1] + [{k: v for k, v in rows[-1].items() if k != 'progress'}]
+        s = flow.derive(old, 'C1')
+        self.assertEqual((s['state'], s['stop_reason']), ('STOPPED', 'second review did not approve'))
         sha3 = self.fix(dict(NEG, **{'app.py': tf.APP_SUB + '\n'}))
         self.assertEqual(self.fields(), ('SUBMITTED', '3', '2'))
         self.ok(self.flow('review', 'C1', '--model', REVIEWER))

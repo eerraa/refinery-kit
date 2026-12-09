@@ -326,7 +326,6 @@ def derive(rows, change):
                 s['first_review_sha'] = r.get('review_sha')
             s['review'], s['reviews'], new = r, s['reviews'] + 1, 'REVIEWING' if st == 'SUBMITTED' else 'CHECKING'
         elif (ev, verb) == ('REVIEW', 'verdict') and st in ('REVIEWING', 'CHECKING') and r.get('task_id') == s['review'].get('task_id'):
-            was_open = len(s['failed']) + len(s['findings'])
             s['failed'], s['findings'] = list(r.get('failed') or []), list(r.get('findings') or [])
             s['found'] += len(s['findings']) + len(r.get('dismissed') or [])  # F ids stay unique within the change
             s['verdicts'].append(i)
@@ -337,8 +336,9 @@ def derive(rows, change):
                 new = 'PROMOTED' if r.get('verdict') == 'APPROVED' else 'FLAGGED'
             elif r.get('verdict') == 'APPROVED':
                 new = 'READY'
-            elif s['reviews'] == 1 or (s['reviews'] == 2 and len(s['failed']) + len(s['findings']) < was_open):
-                # One fix round, and one more when the second review leaves fewer ids open than the first.
+            elif s['reviews'] == 1 or (s['reviews'] == 2 and r.get('progress') is True):
+                # One fix round, and one more when the second review left fewer ids open than the first. The verdict
+                # records that itself, so a second review recorded before this rule existed still stops its change.
                 new = 'REWORK'
             else:
                 new = 'STOPPED'
@@ -1339,7 +1339,9 @@ def cmd_verdict(a, primary, sdir):
         rcpt = [('ticket', a.change), ('task_id', task), ('status', verdict), ('review_sha', sha), ('flow', 'verdict')]
         rev = [('ticket', a.change), ('task_id', task), ('candidate_sha', sha), ('verdict', verdict), ('flow', 'verdict'),
                ('failed', failed), ('findings', blocking), ('dismissed', [i for i in ids if i in dismiss]),
-               ('verdict_sha256', sha256_bytes(raw))]
+               ('verdict_sha256', sha256_bytes(raw)),
+               *([('progress', True)] if verdict == 'REWORK' and s['state'] == 'REVIEWING' and s['reviews'] == 2
+                 and len(failed) + len(blocking) < len(s['failed']) + len(s['findings']) else [])]
         with_receipt = rows + [dict(rcpt, event='RECEIPT')]
         review_row = dict(rev, event='REVIEW')
         _, err = resolve_review(with_receipt, a.change, sha, pending_review=review_row)
