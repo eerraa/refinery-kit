@@ -4,14 +4,15 @@
   flow.py [--repo R] [--primary P] plan FILE
   flow.py [--repo R] [--primary P] start CHANGE --slot S --base REF (--model M | --self) [--task-id T]
   flow.py [--repo R] [--primary P] submit CHANGE --sha SHA [--strict]
-  flow.py [--repo R] [--primary P] review CHANGE --model M [--task-id T]
+  flow.py [--repo R] [--primary P] review CHANGE --model M [--task-id T] [--replace] [--fallback REASON]
   flow.py [--repo R] [--primary P] verdict CHANGE --file F [--rule ID=pass:REASON | --rule ID=fail:REASON ...] [--dismiss Fn:REASON ...] [--dry-run]
   flow.py [--repo R] [--primary P] fix CHANGE --slot S (--model M | --self) [--task-id T]
+  flow.py [--repo R] [--primary P] handover CHANGE --model M --reason TEXT [--task-id T]
   flow.py [--repo R] [--primary P] stop CHANGE --reason TEXT
   flow.py [--repo R] [--primary P] charter FILE
   flow.py [--repo R] [--primary P] rule TEXT [--change CHANGE]
   flow.py [--repo R] [--primary P] land CHANGE [CHANGE ...] [--target BRANCH] [--dry-run] [--allow-governance-change]
-  flow.py [--repo R] [--primary P] cover --model M [CHANGE ...]
+  flow.py [--repo R] [--primary P] cover --model M [--fallback REASON] [CHANGE ...]
   flow.py [--repo R] [--primary P] release [--dry-run]
   flow.py [--repo R] [--primary P] next [CHANGE] [--all] [--direction]
   flow.py [--repo R] [--primary P] report
@@ -287,7 +288,8 @@ def allowed(s, every=False):
     if every and s['state'] in ('LANDED', 'FLAGGED'):
         return 'cover or review' if s['state'] == 'LANDED' else 'plan a repair change (flow.py rule "repairs ...")'
     if every and s['state'] in OUTAGE:
-        return OUTAGE[s['state']]
+        own = s['state'] in ('BUILDING', 'FIXING') and (s['writer'] or {}).get('self') is True
+        return ALLOWED[s['state']] if own else OUTAGE[s['state']]
     return ALLOWED[s['state']]
 
 
@@ -744,6 +746,8 @@ def cmd_handover(a, primary, sdir):
                     if dirty else ''),
                  'You answer for the whole change. Read those commits against the contract, keep what is right, and correct '
                  'or finish the rest with new commits on top. Do not rewrite or drop existing commits.',
+                 'Where the worker envelope has you confirm that HEAD equals the base commit, confirm instead that HEAD is the '
+                 'commit named above and that the base commit is its ancestor.',
                  *(fix_lines(sdir, s, c) if fixing else [])]
         brief = write_brief(
             sdir, task,
@@ -817,6 +821,8 @@ def cmd_submit(a, primary, sdir):
     if not fails:
         # The diff from start's base routes the change. A lane the Lead raised stays raised in later rounds.
         lane, why = lane_of(primary, cfg, base, sha, forced=getattr(a, 'strict', False) or s['raised'])
+        if lane == 'light' and s['lane'] == 'strict':
+            lane, why = 'strict', 'an earlier round of this change was strict'
         full_gate = full_gate and lane != 'light'
         if full_gate:
             gate_res = execute_gate(a.repo, a.primary, sha, base, ticket=a.change)
@@ -985,6 +991,12 @@ def review_brief(primary, sdir, cpath, change, task, sha, base, prev, asked, fpa
             '  "consequence": "<what goes wrong>"}], "notes": ["<text>"]}']
 
 
+def verdict_file(primary, task):
+    """Where the reviewer of this task is asked to leave its verdict: outside the checkout, one file per task."""
+    key = sha256_bytes(os.fsencode(primary))[:16]
+    return str(Path(tempfile.gettempdir()) / 'refinery-verdicts' / key / f'{task}.json')
+
+
 def prepare_verdict_path(primary, task):
     worktrees = run_git_bytes(primary, 'worktree', 'list', '--porcelain', '-z', check=False)
     if worktrees.returncode:
@@ -993,10 +1005,8 @@ def prepare_verdict_path(primary, task):
     roots.update(Path(os.fsdecode(field.removeprefix(b'worktree '))).resolve()
                  for field in worktrees.stdout.split(b'\0') if field.startswith(b'worktree '))
 
-    temp = Path(tempfile.gettempdir())
-    key = sha256_bytes(os.fsencode(primary))[:16]
-    folder = temp / 'refinery-verdicts' / key
-    path = folder / f'{task}.json'
+    path = Path(verdict_file(primary, task))
+    folder, temp = path.parent, Path(tempfile.gettempdir())
     verdict_path = str(path)
     if verdict_path.splitlines() != [verdict_path]:
         raise ValueError('verdict path contains a line break')
@@ -1038,6 +1048,9 @@ def dispatch_review(change, model, task_id, primary, sdir, replace=False, fallba
         rows = iter_ledger_unlocked(sdir)
         s = expect(rows, a.change, ('REVIEWING', 'CHECKING') if replace else ('SUBMITTED', 'LANDED'))
         cpath, c = load_contract(sdir, a.change, s)
+        if replace and text(a.model) and a.model.strip() == str(s['review'].get('model') or '').strip():
+            fail(f"refused: {a.model.strip()} holds the recorded review; retry it under the same record instead "
+                 '(references/escalation.md, restart)')
         if replace:
             taken = {str(r.get('task_id')).lower() for r in rows if r.get('event') == 'DISPATCH'}
             stem = f"{a.change}-r{s['reviews']}"
@@ -1059,7 +1072,10 @@ def dispatch_review(change, model, task_id, primary, sdir, replace=False, fallba
                 if fam == 'unknown':
                     message += f"\n{unknown_family_hint(a.model, path)}"
                 fail(message)
-            if fallback is not None and fam != 'unknown' and fam not in writers:
+            if fallback is not None and fam == 'unknown':
+                fail("refused: --fallback admits a reviewer of a writer's family, and this reviewer's family is unknown\n"
+                     f'{unknown_family_hint(a.model, path)}')
+            if fallback is not None and fam not in writers:
                 fail(f"refused: {a.model.strip()} ({fam}) is independent of every writer; dispatch it without --fallback")
         elif fallback is not None:
             fail('refused: --fallback applies to a cross-family run; this run already reviews within one family')
@@ -1442,11 +1458,13 @@ def outage_notes(rows, change):
 
 
 def fallback_promoted(rows, since=0):
-    """PROMOTED changes whose last verdict, recorded after ledger index `since`, came from a fallback review."""
+    """PROMOTED changes approved by a fallback review whose approval or promotion was recorded after ledger index `since`."""
+    arrived = {t for i, r in enumerate(rows) if i >= since and r.get('event') == 'PROMOTE' and isinstance(r.get('tickets'), dict)
+               for t in r['tickets']}
     out = []
     for change in sorted(recorded_changes(rows)):
         s = derive(rows, change)
-        if s['state'] == 'PROMOTED' and s['fallback'] and s['verdicts'] and s['verdicts'][-1] >= since:
+        if s['state'] == 'PROMOTED' and s['fallback'] and (change in arrived or s['verdicts'][-1] >= since):
             out.append(change)
     return out
 
@@ -1475,7 +1493,7 @@ def charter_revision_path(sdir, digest):
     return None
 
 
-def direction(sdir, rows, changes):
+def direction(sdir, rows, changes, primary=None):
     """List verdict paths in review DISPATCH append order, even before the REVIEW row is recorded."""
     path = os.path.join(sdir, 'charter.md')
     charter = next((r for r in reversed(rows) if (r.get('event'), r.get('flow')) == ('DECISION', 'charter')), None)
@@ -1507,6 +1525,10 @@ def direction(sdir, rows, changes):
                 path = stored(sdir, 'verdicts', r['task_id'])
                 if os.path.isfile(path):
                     out.append(f'  verdict: {path}')
+        if s['state'] in ('REVIEWING', 'CHECKING') and primary is not None:
+            waiting = verdict_file(primary, s['review'].get('task_id'))
+            if os.path.isfile(waiting):
+                out.append(f'  verdict file not yet recorded: {waiting}')
     print(*out, sep='\n')
 
 
@@ -1524,7 +1546,7 @@ def cmd_next(a, primary, sdir):
         if not settled or a.change or a.all:
             changes[n] = s
     if a.direction:
-        direction(sdir, rows, changes)
+        direction(sdir, rows, changes, primary)
     now = datetime.datetime.now().astimezone()
 
     def mins(ts):
@@ -1575,8 +1597,9 @@ def cmd_rule(a, primary, sdir):
              f'{len(ruling)} characters)')
     with locked(sdir):
         if a.change:
-            # A repair is linked to the change it repairs before or after it lands.
-            expect(iter_ledger_unlocked(sdir), a.change, LIVE + ('READY', 'LANDED', 'CHECKING'))
+            # A repair is linked to the change it repairs before or after it lands, also once it is promoted.
+            linking = ('PROMOTED',) if ruling.startswith('repairs ') else ()
+            expect(iter_ledger_unlocked(sdir), a.change, LIVE + ('READY', 'LANDED', 'CHECKING') + linking)
         # Global rulings omit ticket; change rulings record it in the same DECISION type.
         append_event_unlocked(sdir, 'DECISION', [*([('ticket', a.change)] if a.change else []), ('what', 'flow rule'), ('flow', 'rule'),
                                                  ('ruling', ruling)])
@@ -1701,7 +1724,9 @@ def cmd_land(a, primary, sdir):
                 append_event_unlocked(sdir, 'DECISION', [('ticket', ch), ('what', f'flow land {ch}'), ('flow', 'land'),
                                                          *mark, ('candidate_sha', cand), ('target_branch', target)])
     word = 'dry-run PASS' if a.dry_run else 'LANDED' if len(early) == len(shas) else 'PROMOTED'
-    print(f"[land] {','.join(shas)} {word} target={target} candidate={cand}" + (f" unreviewed={','.join(early)}" if early else ''))
+    fell_back = [ch for ch in shas if ch not in early and derive(rows, ch)['fallback']]
+    print(f"[land] {','.join(shas)} {word} target={target} candidate={cand}" + (f" unreviewed={','.join(early)}" if early else '')
+          + (f" fallback_review={','.join(fell_back)}" if fell_back else ''))
     return 0
 
 

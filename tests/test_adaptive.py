@@ -191,6 +191,23 @@ class TestAdaptive(unittest.TestCase):
         self.ok(self.verdict('C1', fixed, [('R2', 'fail', 'still no negative result')]))
         self.assertEqual(self.state('C1'), 'STOPPED')
 
+    def test_a_fix_that_shrinks_the_diff_keeps_the_strict_lane(self):
+        self.policy(light_max_lines=2)
+        self.plan(scope=['**'], tests=[])
+        self.ok(self.flow('start', 'C1', '--slot', 'w1', '--base', 'main', '--model', WRITER))
+        sha = self.commit({'notes.md': 'one\ntwo\nthree\n'})
+        r = self.ok(self.flow('submit', 'C1', '--sha', sha))
+        self.assertTrue(r.stdout.rstrip().endswith('lane=strict'), r.stdout)
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+        self.ok(self.verdict('C1', sha, [('R1', 'fail', 'too long'), ('R2', 'pass', ''), ('R3', 'pass', '')]))
+        self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER))
+        fixed = self.commit({'notes.md': 'one\n'})
+        r = self.ok(self.flow('submit', 'C1', '--sha', fixed))
+        self.assertTrue(r.stdout.rstrip().endswith('lane=strict'), r.stdout)
+        receipt = self.rows()[-1]
+        self.assertEqual((receipt['lane'], receipt['lane_reason']), ('strict', 'an earlier round of this change was strict'))
+        self.assertIn('gate', receipt)
+
     def test_routing_rules_and_policy_validation(self):
         sys.path.insert(0, tf.REF_SCRIPTS)
         import _trust
@@ -292,6 +309,25 @@ class TestAdaptive(unittest.TestCase):
         self.refused(f'FAIL review: C2@{light[:12]} is LANDED', 'release', stream='stdout', code=1)
 
     # 5. A change the review rejects after landing.
+
+    def test_a_repair_is_linked_after_it_was_promoted(self):
+        self.policy()
+        sha, _ = self.build('C1', SUB)
+        self.ok(self.flow('land', 'C1'))
+        self.ok(self.cover('--model', REVIEWER))
+        self.ok(self.verdict('C1', sha, [('R1', 'pass', ''), ('R2', 'fail', 'test_app.py: no negative result'), ('R3', 'pass', '')]))
+        # The repair takes the reviewed path and is promoted before anyone links it.
+        self.plan('C2', goal='Cover a negative result.', tests=['def test_sub_negative'])
+        self.ok(self.flow('start', 'C2', '--slot', 'w1', '--base', 'main', '--model', WRITER))
+        repair = self.commit(NEG)
+        self.ok(self.flow('submit', 'C2', '--sha', repair, '--strict'))
+        self.ok(self.flow('review', 'C2', '--model', REVIEWER))
+        self.ok(self.verdict('C2', repair, PASS3))
+        self.ok(self.flow('land', 'C2'))
+        self.assertEqual(self.state('C2'), 'PROMOTED')
+        self.refused(f'FAIL review: C1@{sha[:12]} is FLAGGED', 'release', stream='stdout', code=1)
+        self.ok(self.flow('rule', 'repairs C1: R2 the test of a negative result', '--change', 'C2'))
+        self.assertIn(f'[release] main {repair} PASS', self.ok(self.flow('release')).stdout)
 
     def test_a_flagged_change_holds_the_release_until_a_reviewed_change_repairs_it(self):
         self.policy()

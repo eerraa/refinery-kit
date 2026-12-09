@@ -18,9 +18,9 @@ The submitted commit's verdict file is `{"review_sha", "answers": [{"id", "answe
 - Give evidence for fail and uncertain answers. A fail stands. Give exactly one `--rule ID=pass|fail:REASON` per uncertain answer. Rulings on other answers are refused.
 - Findings get successive ids F1, F2, ... in file order across reviews. `--dismiss Fn:REASON` names a finding in this verdict file. Ruling and dismissal reasons need a non-space character.
 
-A verdict records APPROVED and gives READY when every asked id passes after rulings and all findings are dismissed. Otherwise it records REWORK. A first review then gives REWORK. A second review gives REWORK once more when it leaves fewer failed ids and blocking findings open than the first, and STOPPED otherwise. A third review gives STOPPED. `verdict --dry-run` validates the verdict, queue and review provenance and shows the resulting state and same marks without writing.
+A verdict records APPROVED and gives READY when every asked id passes after rulings and all findings are dismissed. Otherwise it records REWORK. A first review then gives REWORK. A second review gives REWORK once more when it leaves fewer failed ids and blocking findings open than the first, and STOPPED otherwise. A third review that does not approve gives STOPPED. `verdict --dry-run` validates the verdict, queue and review provenance and shows the resulting state and same marks without writing.
 
-## 3. One review, one fix round
+## 3. Reviews and fix rounds
 
 Before preparing or reusing a slot or dispatching, read the [slot checks and handle-recording command](escalation.md#4-restart).
 
@@ -46,7 +46,7 @@ Merge commits matching `git merge-tree --write-tree` need no review. See [land c
 
 ## 6. Test evidence
 
-Both review briefs show reviewed and original base tree test counts from passing receipts under the current trusted config and gate command. A tree displays as `unknown` without a matching passing receipt containing a positive integer count. Each test-change list shows up to 50 entries, and Git failures can leave it incomplete.
+Review briefs show reviewed and original base tree test counts from passing receipts under the current trusted config and gate command. A tree displays as `unknown` without a matching passing receipt containing a positive integer count. Each test-change list shows up to 50 entries, and Git failures can leave it incomplete.
 
 - **Removed test files** are deleted paths in a `test/` or `tests/` directory, with a basename starting with `test`, or with a stem ending in `_test`, `.test` or `.spec` before the extension.
 - **Changed test and build definitions** are added, modified or deleted paths matching `gate_definition_globs` under contract scope's pattern rules.

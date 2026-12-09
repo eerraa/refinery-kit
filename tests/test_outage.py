@@ -41,6 +41,7 @@ class TestOutage(unittest.TestCase):
         self.plan()
         self.refused('refused: C1 is PLANNED; allowed: start', 'handover', 'C1', '--model', SECOND, '--reason', 'x')
         self.start()
+        self.refused('refused: C1 is BUILDING; allowed: submit or handover', 'fix', 'C1', '--slot', 'w1', '--model', WRITER)
         first = self.rows()[-1]['task_id']
         part = self.commit({'app.py': tf.APP_SUB})
         self.refused(f'refused: {WRITER} is the recorded writer; retry it under the same record',
@@ -60,6 +61,7 @@ class TestOutage(unittest.TestCase):
         self.assertIn(f'You take this round over from {WRITER}, which ended without an answer. '
                       f'The slot holds 1 commit(s) of this round on top of the base commit; its HEAD is {part}.', text)
         self.assertIn('Do not rewrite or drop existing commits.', text)
+        self.assertIn('confirm instead that HEAD is the commit named above and that the base commit is its ancestor.', text)
         self.assertIn(f'Base commit: {self.base}', text)
         self.assertEqual(self.fields(), ('BUILDING', '1', '0'))
 
@@ -77,6 +79,9 @@ class TestOutage(unittest.TestCase):
         report = self.ok(self.flow('report')).stdout
         self.assertIn(f'  handover {first} ({WRITER}) -> {task} ({SECOND}): the provider ended the task at capacity', report)
         self.assertIn('model_runs=3 ', report)
+        # A promoted change still takes the ruling that links it as a repair, and no other ruling.
+        self.refused('refused: C1 is PROMOTED; allowed: next', 'rule', 'a late note', '--change', 'C1')
+        self.ok(self.flow('rule', 'repairs C0: what it repairs', '--change', 'C1'))
 
     def test_a_fix_round_changes_hands_with_its_fix_lines(self):
         sha = self.submitted()
@@ -98,6 +103,7 @@ class TestOutage(unittest.TestCase):
         self.plan()
         self.ok(self.flow('start', 'C1', '--slot', 'w1', '--base', 'main', '--self'))
         self.refused('refused: the Lead builds C1 itself (--self)', 'handover', 'C1', '--model', SECOND, '--reason', 'x')
+        self.refused('refused: C1 is BUILDING; allowed: submit\n', 'fix', 'C1', '--slot', 'w1', '--self')
 
     # 2. A review that ended without a verdict.
 
@@ -108,9 +114,17 @@ class TestOutage(unittest.TestCase):
         self.refused('refused: C1 is REVIEWING; allowed: verdict or review --replace', 'review', 'C1', '--model', THIRD)
         self.refused("must be known and differ from every writer's (fernal)",
                      'review', 'C1', '--model', SAME_FAMILY, '--replace')
+        self.refused(f'refused: {REVIEWER} holds the recorded review; retry it under the same record',
+                     'review', 'C1', '--model', REVIEWER, '--replace')
         r = self.ok(self.flow('review', 'C1', '--model', THIRD, '--replace'))
-        task = r.stdout.splitlines()[0]
+        task, _, verdict_path = r.stdout.splitlines()
         self.assertEqual(task, 'C1-r1.2')
+        env = dict(os.environ, TMPDIR=self.tmp, TEMP=self.tmp, TMP=self.tmp)
+        self.assertNotIn('not yet recorded', self.ok(self.flow('next', '--direction', 'C1', env=env)).stdout)
+        with open(verdict_path, 'w', encoding='utf-8') as f:
+            f.write('{}')
+        self.assertIn(f'  verdict file not yet recorded: {verdict_path}',
+                      self.ok(self.flow('next', '--direction', 'C1', env=env)).stdout)
         row = self.rows()[-1]
         self.assertEqual((row['model'], row['replaces'], row['asked'], row['review_sha']),
                          (THIRD, 'C1-r1', ['R1', 'R2', 'R3'], sha))
@@ -145,6 +159,8 @@ class TestOutage(unittest.TestCase):
         self.refused('refused: --fallback needs the reason', 'review', 'C1', '--model', SAME_FAMILY, '--fallback', ' ')
         self.refused(f'refused: {REVIEWER} (azurel) is independent of every writer; dispatch it without --fallback',
                      'review', 'C1', '--model', REVIEWER, '--fallback', 'not needed')
+        self.refused("refused: --fallback admits a reviewer of a writer's family, and this reviewer's family is unknown",
+                     'review', 'C1', '--model', 'zz-unlisted', '--fallback', 'no other family')
         reason = 'the only other subscription is at its limit'
         self.ok(self.flow('review', 'C1', '--model', SAME_FAMILY, '--fallback', reason))
         row = self.rows()[-1]
@@ -153,8 +169,11 @@ class TestOutage(unittest.TestCase):
         self.assertIn('C1 APPROVED -> READY', r.stdout)
         review = self.rows()[-1]
         self.assertEqual((review['event'], review['family_independent'], review['reviewer_family']), ('REVIEW', False, 'fernal'))
+        # A release between the approval and the landing does not hide the fallback from the next release.
+        self.assertNotIn('fallback', self.ok(self.flow('release')).stdout)
         r = self.ok(self.flow('land', 'C1'))
         self.assertIn('family_independent=False', r.stdout)
+        self.assertEqual(r.stdout.splitlines()[-1], f'[land] C1 PROMOTED target=main candidate={sha} fallback_review=C1')
         self.assertFalse([x for x in self.rows() if x['event'] == 'PROMOTE'][-1]['family_independent'])
         self.assertEqual(self.fields()[0], 'PROMOTED')
         report = self.ok(self.flow('report')).stdout

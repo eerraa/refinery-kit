@@ -15,14 +15,12 @@ Read this when a writer or reviewer ends without an answer, a provider refuses o
 
 ## 3. Another reviewer
 
-`review C --model M --replace` dispatches again a REVIEWING or CHECKING review that has no verdict. It counts no review round and asks the same ids. A verdict under the earlier record is no longer accepted. The [reviewer rules](review.md#4-independence) apply to M.
+`review C --model M --replace` dispatches again a REVIEWING or CHECKING review that has no verdict. It counts no review round and asks the same ids. M must differ from the recorded reviewer. The earlier reviewer's verdict file and any late answer are void: pass only the new task's file to `verdict`. The [reviewer rules](review.md#4-independence) apply to M.
 
 ## 4. No other family can run
 
-In a cross-family run, when every reviewer of a family that wrote none of C has failed or is missing from the host, add `--fallback "REASON"` to `review` (with or without `--replace`) or to `cover`. It admits a reviewer of a writer's family in a fresh context. Prefer a model that wrote none of C. Name in REASON the reviewers that failed. The review is recorded with `family_independent=false`. Promotion accepts it, and `land`, `report` and `release` name it. `--fallback` is refused for a reviewer that is independent. Use it for an outage, never to save time, and name it in the closing report.
+In a cross-family run, when every reviewer of a family that wrote none of C has failed or is missing from the host, add `--fallback "REASON"` to `review` (with or without `--replace`) or to `cover`. It admits a reviewer of a writer's known family in a fresh context. When the roster lists a model of that family that wrote none of C, the script requires it: if that model cannot run either, wait or ask the owner. Name in REASON the reviewers that failed. The review is recorded with `family_independent=false`. Promotion accepts it, and `land` (`fallback_review=`), `report` and `release` name the change. `--fallback` is refused for a reviewer that is independent. Use it for an outage, never to save time, and name it in the closing report.
 
 An owner with one provider needs none of this: a roster whose `families` table has one label gives a one-family run from the start.
 
-## 5. Before the first start
-
-Check that the host offers every roster model you may dispatch, with its options. Report a missing one to the owner before the first `start`: a reviewer that cannot run protects nothing.
+The [check at the start of a run](../SKILL.md#3-start-of-a-run) exists for this: a reviewer that cannot run protects nothing.

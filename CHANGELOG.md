@@ -12,7 +12,7 @@ Each change gets its own provisional release number on the way to `V1.0.0`.
 
 - `policy.light_paths` lists globs whose changes ignore `policy.light_max_lines`, so a large change confined to tests or documents can take the light lane. Strict paths still win.
 
-- The start of a run checks that the host offers every roster model. Changes that must land together have their contracts checked as a set before the first start. A refused ruling states its length.
+- The start of a run checks that the host can run each roster entry. Changes that must land together have their contracts checked as a set before the first start. A refused ruling states its length. A `repairs` ruling can name a repair that is already promoted. A change that an earlier submit routed strict stays strict in later rounds. `next --direction` shows a verdict file that waits to be recorded.
 
 ## [0.1.1] - 2026-12-09
 

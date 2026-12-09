@@ -48,7 +48,7 @@ READING_PATHS = (
     ('Review', ('refinery/references/review.md',), 1045, 'Dispatching review, recording a verdict or starting a fix'),
     ('Escalation', ('refinery/references/escalation.md',), 1470, 'Handling an incident'),
     ('Adaptive path', ('refinery/references/adaptive.md',), 660, 'The trusted config has a policy'),
-    ('Outage', ('refinery/references/outage.md',), 440, 'A model cannot run or only one family can'),
+    ('Outage', ('refinery/references/outage.md',), 460, 'A model cannot run or only one family can'),
     ('Setup', ('refinery-init/SKILL.md',), 850, 'Invoking refinery-init'),
     ('Setup interview', ('refinery-init/references/interview-guide.md',), 950,
      'Clarifying interview answers and configuring gate evidence'),

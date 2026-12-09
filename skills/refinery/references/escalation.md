@@ -2,11 +2,11 @@
 
 ## 1. What stops a change
 
-- A second review that does not approve stops the change unless it [leaves fewer ids open](review.md#3-one-review-one-fix-round) than the first. On any host, run `flow.py stop C --reason TEXT` for writer `BLOCKED`, wrong contracts, land conflicts or no eligible reviewer. The command records BLOCKED and releases the change's IN_PROGRESS slot leases.
+- A second review that does not approve stops the change unless it [leaves fewer ids open](review.md#3-reviews-and-fix-rounds) than the first. On any host, run `flow.py stop C --reason TEXT` for writer `BLOCKED`, wrong contracts, land conflicts or no eligible reviewer. The command records BLOCKED and releases the change's IN_PROGRESS slot leases.
 - Cross-family runs need a known-family roster reviewer (`families`) independent of every writer family. Follow [allocation](#3-allocation-and-limits) for both modes. Await temporarily unavailable eligible reviewers or follow [outage.md](outage.md).
 - Never dispatch another model under a recorded `start`, `fix` or `review`. When its model cannot run, [outage.md](outage.md) gives the round to another model under a new record.
 - Retry failed `submit` or `land` once after recording the cause and remedy (`flow.py rule`). If a retry is unjustified or fails, stop the change and ask the owner before continuing.
-- [Re-plan after any stop](../SKILL.md#4-the-loop) only if a recorded change addresses the stop reason. Use the target's new head after land conflicts. `plan` refuses the stopped id without creating a successor. If the successor stops or no re-plan is justified, ask the owner before continuing. Count attempts across IDs and Lead sessions. The [review limit](review.md#3-one-review-one-fix-round) still applies.
+- [Re-plan after any stop](../SKILL.md#4-the-loop) only if a recorded change addresses the stop reason. Use the target's new head after land conflicts. `plan` refuses the stopped id without creating a successor. If the successor stops or no re-plan is justified, ask the owner before continuing. Count attempts across IDs and Lead sessions. The [review limit](review.md#3-reviews-and-fix-rounds) still applies.
 
 ## 2. What goes to the owner
 

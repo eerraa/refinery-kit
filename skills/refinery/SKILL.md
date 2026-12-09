@@ -45,7 +45,7 @@ The first matching row wins; never fall back. Read only the matched adapter. `RU
 1. Preflight: `slots.py --repo "<repo>" init`, then `check.py --repo "<repo>" --strict`; fix errors (torn ledger line, leftover gate worktree or pending journal: `check.py --reconcile`).
 2. Before the first change: `cp.py "<state>" event RUN_START harness=<harness> lead_model="<model>" goal="<goal>"`. Full hosts run one-family with a usable one-label `families` table, cross-family otherwise. Degraded hosts always run one-family.
 3. Record the run's charter (goal, limits, priorities; at most 16 KB): `flow.py charter FILE`. Start with standing decisions and active and superseded requirements. Record it again when they change.
-4. Check that the host offers every roster model you may dispatch. Report missing ones before the first `start`.
+4. Report roster entries the host cannot run before the first `start`. A model missing only from a shortened list stays unconfirmed until dispatched.
 
 ## 4. The loop
 Run `next` for each change's allowed verb and `next --direction` at session start, after compaction and at handover.
@@ -54,7 +54,7 @@ Run `next` for each change's allowed verb and `next --direction` at session star
 - `submit C --sha SHA`: check slot, scope, tests and gate (`checks.fast_cmd` if `checks.gate_at_submit` is `false`). Submit READY commits; stop on a BLOCKED answer. Plan any returned criteria or test changes before the first `submit`. A failed submit leaves the ledger and lease unchanged.
 - `review C --model M [--replace] [--fallback REASON]` ([review.md](references/review.md)): write brief; dispatch fresh read-only reviewer (brief and writer concerns).
 - `verdict C --file F [--rule ID=pass|fail:REASON]... [--dismiss Fn:REASON]... [--dry-run]`: record reviewer JSON, rulings and dismissals ([review.md](references/review.md#2-answers-findings-and-rulings)).
-- `fix C --slot S (--model M | --self)`: a fix round in start's slot and mode ([review.md](references/review.md#3-one-review-one-fix-round)).
+- `fix C --slot S (--model M | --self)`: a fix round in start's slot and mode ([review.md](references/review.md#3-reviews-and-fix-rounds)).
 - `handover C --model M --reason TEXT`: another model continues a writer round ([outage.md](references/outage.md)).
 - `land C... [--target B] [--dry-run] [--allow-governance-change]`: promote READY changes in merge order to an allowed target. Reuse matching tree receipts or gate the candidate tree. `--dry-run` gates if needed without promoting.
 - With a `policy`, read [adaptive.md](references/adaptive.md) first.
