@@ -33,21 +33,22 @@ SKILLS_DIR = os.path.join(REPO_ROOT, 'skills')
 REFINERY_ENTRY = 'refinery/SKILL.md'
 READING_PATHS = (
     # Name, files relative to skills/, word limit, reason to read
-    ('T3 Code', (REFINERY_ENTRY,), 1050, 'Every refinery run on T3 Code'),
-    ('Paseo', (REFINERY_ENTRY, 'refinery/references/adapters/paseo.md'), 1350,
+    ('T3 Code', (REFINERY_ENTRY,), 1100, 'Every refinery run on T3 Code'),
+    ('Paseo', (REFINERY_ENTRY, 'refinery/references/adapters/paseo.md'), 1400,
      'Every refinery run on Paseo'),
-    ('Claude Code', (REFINERY_ENTRY, 'refinery/references/adapters/claude-code.md'), 1350,
+    ('Claude Code', (REFINERY_ENTRY, 'refinery/references/adapters/claude-code.md'), 1400,
      'Every refinery run on Claude Code'),
-    ('Codex CLI', (REFINERY_ENTRY, 'refinery/references/adapters/codex-cli.md'), 1350,
+    ('Codex CLI', (REFINERY_ENTRY, 'refinery/references/adapters/codex-cli.md'), 1400,
      'Every refinery run on Codex CLI'),
-    ('Antigravity', (REFINERY_ENTRY, 'refinery/references/adapters/antigravity.md'), 1350,
+    ('Antigravity', (REFINERY_ENTRY, 'refinery/references/adapters/antigravity.md'), 1400,
      'Every refinery run on Antigravity'),
     ('T3 Code adapter', ('refinery/references/adapters/t3-code.md',), 148,
      'Roster or role arrays missing, or MCP tools absent'),
-    ('Contract', ('refinery/references/contract.md',), 1050, 'Planning or starting a change'),
-    ('Review', ('refinery/references/review.md',), 993, 'Dispatching review, recording a verdict or starting a fix'),
-    ('Escalation', ('refinery/references/escalation.md',), 1427, 'Handling an incident'),
-    ('Adaptive path', ('refinery/references/adaptive.md',), 640, 'The trusted config has a policy'),
+    ('Contract', ('refinery/references/contract.md',), 1110, 'Planning or starting a change'),
+    ('Review', ('refinery/references/review.md',), 1045, 'Dispatching review, recording a verdict or starting a fix'),
+    ('Escalation', ('refinery/references/escalation.md',), 1470, 'Handling an incident'),
+    ('Adaptive path', ('refinery/references/adaptive.md',), 660, 'The trusted config has a policy'),
+    ('Outage', ('refinery/references/outage.md',), 460, 'A model cannot run or only one family can'),
     ('Setup', ('refinery-init/SKILL.md',), 850, 'Invoking refinery-init'),
     ('Setup interview', ('refinery-init/references/interview-guide.md',), 950,
      'Clarifying interview answers and configuring gate evidence'),
@@ -428,12 +429,12 @@ class TestPackagingAndTriggers(unittest.TestCase):
             headings = headings[1:]
         self.assertGreaterEqual(len(headings), 6, 'CHANGELOG.md needs at least six release headings')
         self.assertEqual(headings[:6], [
+            '## [0.2.0] - 2026-12-10',
             '## [0.1.1] - 2026-12-09',
             '## [0.1.0] - 2026-12-09',
             '## [0.0.1] - 2026-12-08',
             '## [4.0.1] - 2026-12-07',
             '## [4.0.0] - 2026-12-07',
-            '## [3.0.0] - 2026-12-06',
         ])
         for heading in headings:
             m = re.fullmatch(r'## \[\d+\.\d+\.\d+\] - (\d{4}-\d{2}-\d{2})', heading)
@@ -717,7 +718,8 @@ class TestPackagingAndTriggers(unittest.TestCase):
         }
         phrases = {
             'stop': (
-                'a non-approving second review stops the change',
+                'a second review that does not approve stops the change unless it',
+                'leaves fewer ids open',
                 'on any host, run `flow.py stop c --reason text`',
                 'or no eligible reviewer',
                 'known-family roster reviewer',
@@ -726,8 +728,7 @@ class TestPackagingAndTriggers(unittest.TestCase):
                 '[allocation](#3-allocation-and-limits)',
                 'await temporarily unavailable eligible reviewers',
                 'recorded `start`, `fix` or `review`',
-                'cannot run and cannot be awaited',
-                'after confirmed end or cancellation',
+                'when its model cannot run, [outage.md](outage.md) gives the round to another model under a new record',
                 'never dispatch another model',
                 '[re-plan after any stop](../skill.md#4-the-loop)',
                 '`plan` refuses the stopped id',

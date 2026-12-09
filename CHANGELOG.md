@@ -4,6 +4,16 @@ All notable changes to `refinery-kit` are documented in this file.
 
 Each change gets its own provisional release number on the way to `V1.0.0`.
 
+## [0.2.0] - 2026-12-10
+
+- A round whose model cannot run no longer stops the change. `flow.py handover C --model M --reason TEXT` gives a BUILDING or FIXING round to another model in the same slot, on the commits already there, and records both models as writers. `flow.py review C --model M --replace` dispatches again a review that has no verdict, to any eligible reviewer, without counting a review round. In a cross-family run, `--fallback "REASON"` on `review` or `cover` admits a reviewer of a writer's family when no other family can run: the review is recorded with `family_independent=false`, promotion accepts it, and `land`, `report` and `release` name it. Read `skills/refinery/references/outage.md`. One provider is enough to finish a run.
+
+- A second review that does not approve no longer always stops the change. When it leaves fewer failed ids and blocking findings open than the first review, the change returns to REWORK for one more fix round and a third, last review. Otherwise it stops as before.
+
+- `policy.light_paths` lists globs whose changes ignore `policy.light_max_lines`, so a large change confined to tests or documents can take the light lane. Strict paths still win.
+
+- The start of a run checks that the host can run each roster entry. Changes that must land together have their contracts checked as a set before the first start. A refused ruling states its length. A `repairs` ruling can name a repair that is already promoted. A change that an earlier submit routed strict stays strict in later rounds. `next --direction` shows a verdict file that waits to be recorded.
+
 ## [0.1.1] - 2026-12-09
 
 - `flow.py release` reuses a gate receipt for the integration head only when that gate ran from the release base, and otherwise runs the gate from that base. Before, a receipt for the same tree from a land or from a zero-diff baseline run let a release pass without the checks a diff-selecting gate would choose for the whole range. The preflight hint about a baseline gate now says that a run with one commit as candidate and base checks little for such a gate.

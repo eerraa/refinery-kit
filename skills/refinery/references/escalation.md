@@ -2,11 +2,11 @@
 
 ## 1. What stops a change
 
-- A non-approving second review stops the change. On any host, run `flow.py stop C --reason TEXT` for writer `BLOCKED`, wrong contracts, land conflicts or no eligible reviewer. The command records BLOCKED and releases the change's IN_PROGRESS slot leases.
-- Cross-family runs need a known-family roster reviewer (`families`) independent of every writer family. Follow [allocation](#3-allocation-and-limits) for both modes. Await temporarily unavailable eligible reviewers.
-- Never dispatch another model under a recorded `start`, `fix` or `review`. If its model cannot run and cannot be awaited, run `stop` after confirmed end or cancellation (§4).
+- A second review that does not approve stops the change unless it [leaves fewer ids open](review.md#3-reviews-and-fix-rounds) than the first. On any host, run `flow.py stop C --reason TEXT` for writer `BLOCKED`, wrong contracts, land conflicts or no eligible reviewer. The command records BLOCKED and releases the change's IN_PROGRESS slot leases.
+- Cross-family runs need a known-family roster reviewer (`families`) independent of every writer family. Follow [allocation](#3-allocation-and-limits) for both modes. Await temporarily unavailable eligible reviewers or follow [outage.md](outage.md).
+- Never dispatch another model under a recorded `start`, `fix` or `review`. When its model cannot run, [outage.md](outage.md) gives the round to another model under a new record.
 - Retry failed `submit` or `land` once after recording the cause and remedy (`flow.py rule`). If a retry is unjustified or fails, stop the change and ask the owner before continuing.
-- [Re-plan after any stop](../SKILL.md#4-the-loop) only if a recorded change addresses the stop reason. Use the target's new head after land conflicts. `plan` refuses the stopped id without creating a successor. If the successor stops or no re-plan is justified, ask the owner before continuing. Count attempts across IDs and Lead sessions. The [one-fix, two-review limit](review.md#3-one-review-one-fix-round) still applies.
+- [Re-plan after any stop](../SKILL.md#4-the-loop) only if a recorded change addresses the stop reason. Use the target's new head after land conflicts. `plan` refuses the stopped id without creating a successor. If the successor stops or no re-plan is justified, ask the owner before continuing. Count attempts across IDs and Lead sessions. The [review limit](review.md#3-reviews-and-fix-rounds) still applies.
 
 ## 2. What goes to the owner
 
@@ -22,9 +22,9 @@ Use `cp.py "<state>" event USER_DECISION decision=APPROVE action=<action> <field
 - **Roster**: Use checked reviewers in both modes.
 - **Cross-family allocation**: Stop if the host has only one configured family and report the lack of a cross-family reviewer. Keep at least two reviewer families, exclude unmapped models and follow roster priority. Take the first available known-family `workers` entry leaving an eligible reviewer. A `--self` start needs a known recorded Lead family.
 - **Cross-family review**: In `SUBMITTED`, take the first available [eligible reviewer](#1-what-stops-a-change) from `reviewers`. Check every writer family. When the first reviewer cannot run, route changes whose writer families all differ from the next reviewer's there. Other changes wait in `SUBMITTED`.
-- **One-family review**: In `SUBMITTED`, use the first roster reviewer for this host whose model differs from every writer model of the change. Compare trimmed, case-sensitive strings across rounds, including `--self` builds. Await that reviewer if temporarily unavailable. If no listed reviewer qualifies, a writer's model may review in a fresh context. The same rule governs second reviews.
-- **Recorded review**: In `REVIEWING`, recover, await or retry the recorded review and model (§4).
-- **Writer unavailable**: Follow §4 before stopping. Draft from the stopped contract without partial code. [Re-plan](#1-what-stops-a-change) for the next writer in roster order.
+- **One-family review**: In `SUBMITTED`, use the first roster reviewer for this host whose model differs from every writer model of the change. Compare trimmed, case-sensitive strings across rounds, including `--self` builds. Await that reviewer if temporarily unavailable. If no listed reviewer qualifies, a writer's model may review in a fresh context. The same rule governs later reviews.
+- **Recorded review**: In `REVIEWING`, recover, await or retry the recorded review and model (§4), or [replace it](outage.md#3-another-reviewer).
+- **Writer unavailable**: Follow §4, then [hand the round over](outage.md#2-another-writer). After a stop, draft from the stopped contract without partial code and [re-plan](#1-what-stops-a-change) for the next writer in roster order.
 - **Fix**: Keep start's slot and mode. Before recording `fix`, optionally use the next available same-family writer in roster order. In a cross-family run another family requires a reviewer independent of both writer families. Wait if neither is available (e.g., the other of two families reviews). Keep the recorded `fix` model. A `--self` writer never switches.
 - **Handover**: The Lead hands over to a new session (`RUN_START`) when unable to continue. Resume via §4 after usage limits or provider errors. Retry once available.
 

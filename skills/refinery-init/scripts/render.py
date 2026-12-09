@@ -53,6 +53,7 @@ Answers JSON keys (updates inherit existing settings where available):
                           default_lane      "light" (default) or "strict".
                           strict_paths      List of globs that send a change to the strict lane. Defaults to [].
                           light_max_lines   Positive integer; more changed lines send a change to strict. Defaults to null.
+                          light_paths       List of globs; a change within them ignores light_max_lines. Defaults to [].
                           max_unreviewed    Positive integer cap on changes landed before review. Defaults to 8.
                           targets_minutes   {"light": n, "strict": n} for the report. Defaults to {}.
   extra_never           Repository rule. Defaults to the manifest value on update, otherwise empty.
@@ -109,7 +110,7 @@ def _validate_command(key, command):
              'Use checks.gate_script for a several-step gate (a .py wrapper also runs on Windows).')
 
 
-POLICY_KEYS = ('default_lane', 'strict_paths', 'light_max_lines', 'max_unreviewed', 'targets_minutes')
+POLICY_KEYS = ('default_lane', 'strict_paths', 'light_paths', 'light_max_lines', 'max_unreviewed', 'targets_minutes')
 
 
 def _normalize_policy(policy, fast_cmd):
@@ -126,6 +127,9 @@ def _normalize_policy(policy, fast_cmd):
         fail('policy.default_lane must be light or strict')
     if not isinstance(paths, list) or not all(isinstance(g, str) and g.strip() for g in paths):
         fail('policy.strict_paths must be a list of non-empty globs')
+    light_paths = policy.get('light_paths', [])
+    if not isinstance(light_paths, list) or not all(isinstance(g, str) and g.strip() for g in light_paths):
+        fail('policy.light_paths must be a list of non-empty globs')
     if policy.get('light_max_lines') is not None and not positive(policy['light_max_lines']):
         fail('policy.light_max_lines must be a positive integer or null')
     if 'max_unreviewed' in policy and not positive(policy['max_unreviewed']):
