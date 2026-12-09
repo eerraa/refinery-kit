@@ -193,7 +193,9 @@ def check_baseline_receipt(primary, sdir, integration_branch, cfg, cfg_sha, gov_
                     'The settings may have changed or the integration branch may have moved outside the kit since the last gate, '
                     'or the tree may never have been gated. Review briefs will give the base test count as unknown for this tree. '
                     f'The Lead decides whether to run `slots.py --repo {repo_argument(primary)} gate '
-                    f'--candidate {sha} --base {sha} --ticket BASELINE`.')
+                    f'--candidate {sha} --base {sha} --ticket BASELINE`. '
+                    'If the gate selects its checks from the base..candidate diff, a run with one commit as both checks little: '
+                    'name a base that covers what must be checked.')
 
 
 def run_checks(repo, explicit_primary, bootstrap=False):

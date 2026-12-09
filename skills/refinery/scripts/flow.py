@@ -39,7 +39,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import slots  # noqa: E402
 from _fs import fail, file_lock, sha256_bytes, warn, write_bytes, write_json  # noqa: E402
-from _gate import check_gate_receipt, execute_gate, find_gate_receipt  # noqa: E402
+from _gate import execute_gate, find_gate_receipt, read_gate_receipt  # noqa: E402
 from _git import (  # noqa: E402
     git_diff_changed_lines,
     git_diff_names_no_renames,
@@ -1484,14 +1484,18 @@ def merge_all(primary, head, shas):
     return cand
 
 
-def gate_kept(primary, sdir, cand):
-    """True when a passing gate receipt already exists for cand's tree under the current trusted config and gate command."""
+def gate_kept(primary, sdir, cand, base=None):
+    """True when a passing gate receipt already exists for cand's tree under the current trusted config and gate command.
+
+    With base, the receipt must also come from a gate run on that base. Release asks for it: a gate that selects its
+    checks from the base..candidate diff proves only that range, and the receipt key holds no base.
+    """
     cfg, cfg_sha, gov_ref = load_trusted_governance(primary, allow_uncommitted_team=False)
     _, pp_sha, _, gs_sha = load_trusted_hooks(primary, cfg, gov_ref, sdir)
     cmd_sha = compute_gate_cmd_sha(cfg, pp_sha, gs_sha)
     tree_sha = run_git(primary, 'rev-parse', '--verify', f'{cand}^{{tree}}').stdout.strip()
-    _, err = check_gate_receipt(sdir, tree_sha, cfg_sha, cmd_sha)
-    return err is None
+    _, receipt, err = read_gate_receipt(sdir, tree_sha, cfg_sha, cmd_sha)
+    return err is None and (base is None or sha_eq(receipt.get('base_sha'), base))
 
 
 def cmd_land(a, primary, sdir):
@@ -1636,13 +1640,14 @@ def cmd_release(a, primary, sdir):
         print(*problems, sep='\n')
         print(f'[release] {target} {head} REFUSED: run flow.py cover, record the verdicts and repair flagged changes')
         return 1
-    if not gate_kept(primary, sdir, head):
-        # The base gives a diff-aware gate the whole range since the last release, never an empty one.
-        prior = next((r['released_sha'] for r in reversed(rows) if (r.get('event'), r.get('flow')) == ('DECISION', 'release')
-                      and on_head(r.get('released_sha')) and not sha_eq(r['released_sha'], head)), None)
-        prior = prior or next((r['expected_head'] for r in rows if r.get('event') == 'PROMOTE' and r.get('target_branch') == target
-                               and on_head(r.get('expected_head')) and not sha_eq(r['expected_head'], head)), None)
-        prior = prior or (run_git(primary, 'rev-list', '--max-parents=0', head).stdout.split() or [head])[-1]
+    # The base gives a diff-aware gate the whole range since the last release, never an empty one.
+    prior = next((r['released_sha'] for r in reversed(rows) if (r.get('event'), r.get('flow')) == ('DECISION', 'release')
+                  and on_head(r.get('released_sha')) and not sha_eq(r['released_sha'], head)), None)
+    prior = prior or next((r['expected_head'] for r in rows if r.get('event') == 'PROMOTE' and r.get('target_branch') == target
+                           and on_head(r.get('expected_head')) and not sha_eq(r['expected_head'], head)), None)
+    prior = prior or (run_git(primary, 'rev-list', '--max-parents=0', head).stdout.split() or [head])[-1]
+    # A receipt for this tree from another base (a land, or a zero-diff baseline run) does not stand in for it.
+    if not gate_kept(primary, sdir, head, prior):
         slots.run_gate(argparse.Namespace(repo=a.repo, primary=a.primary, candidate=head, base=prior, ticket='RELEASE', tickets=None))
     if not a.dry_run:
         with locked(sdir):

@@ -362,6 +362,29 @@ class TestAdaptive(unittest.TestCase):
 
     # 7. Release without the light lane is the gate on the branch head.
 
+    def test_release_reuses_only_a_receipt_from_its_own_base(self):
+        self.policy()
+        sha, _ = self.build('C1', SUB)
+        self.ok(self.flow('land', 'C1'))
+        self.ok(self.cover('--model', REVIEWER))
+        self.ok(self.verdict('C1', sha, PASS3))
+        # A zero-diff run leaves a passing receipt for the head's tree. A gate that picks checks from the diff ran none of them.
+        self.ok(tf.run_py(tf.SLOTS_PY, '--repo', self.repo, 'gate', '--candidate', sha, '--base', sha, '--ticket', 'BASELINE'))
+        gates = os.path.join(self.sdir, 'gates')
+        (name,) = os.listdir(gates)
+
+        def receipt_base():
+            with open(os.path.join(gates, name), encoding='utf-8') as f:
+                return json.load(f)['base_sha']
+        self.assertEqual(receipt_base(), sha)
+        before = self.head()
+        r = self.ok(self.flow('release'))
+        self.assertIn('[gate] PASS', r.stdout)
+        policy_commit = tf.git(self.repo, 'rev-parse', f'{sha}^')
+        self.assertEqual(receipt_base(), policy_commit)
+        self.assertEqual(self.head(), before)
+        self.assertNotIn('[gate]', self.ok(self.flow('release')).stdout)
+
     def test_release_gates_the_head_once(self):
         r = self.ok(self.flow('release'))
         self.assertIn('[gate] PASS', r.stdout)
