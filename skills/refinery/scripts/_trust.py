@@ -59,7 +59,8 @@ def gate_at_submit_enabled(cfg):
 
 
 LANES = ('light', 'strict')
-POLICY_KEYS = frozenset(('default_lane', 'strict_paths', 'light_max_lines', 'max_unreviewed', 'targets_minutes'))
+POLICY_KEYS = frozenset(('default_lane', 'strict_paths', 'light_paths', 'light_max_lines', 'max_unreviewed',
+                         'targets_minutes'))
 DEFAULT_MAX_UNREVIEWED = 8
 
 
@@ -85,6 +86,9 @@ def policy_of(cfg):
     paths = policy.get('strict_paths', [])
     if not isinstance(paths, list) or not all(isinstance(g, str) and g.strip() for g in paths):
         bad('strict_paths must be a list of non-empty globs')
+    light_paths = policy.get('light_paths', [])
+    if not isinstance(light_paths, list) or not all(isinstance(g, str) and g.strip() for g in light_paths):
+        bad('light_paths must be a list of non-empty globs')
     max_lines = policy.get('light_max_lines')
     if max_lines is not None and (type(max_lines) is not int or max_lines < 1):
         bad('light_max_lines must be a positive integer or null')
@@ -94,8 +98,8 @@ def policy_of(cfg):
     targets = policy.get('targets_minutes', {})
     if not isinstance(targets, dict) or any(k not in LANES or type(v) is not int or v < 1 for k, v in targets.items()):
         bad('targets_minutes must map light and strict to positive integers')
-    return {'default_lane': lane, 'strict_paths': list(paths), 'light_max_lines': max_lines,
-            'max_unreviewed': max_unreviewed, 'targets_minutes': dict(targets)}
+    return {'default_lane': lane, 'strict_paths': list(paths), 'light_paths': list(light_paths),
+            'light_max_lines': max_lines, 'max_unreviewed': max_unreviewed, 'targets_minutes': dict(targets)}
 
 
 def strict_path_of(primary, cfg, policy, base, sha):
@@ -128,6 +132,10 @@ def lane_of(primary, cfg, base, sha, forced=False):
     if hit is not None:
         return 'strict', hit
     cap = policy['light_max_lines']
+    # A change that stays within light_paths (tests or documents, say) is light whatever its size. Strict paths won above.
+    if cap is not None and policy['light_paths'] and all(
+            any(glob_match(path, g) for g in policy['light_paths']) for path in git_diff_names_no_renames(primary, base, sha)):
+        cap = None
     if cap is not None:
         stat = run_git(primary, 'diff', '--no-renames', '--ignore-submodules=none', '--numstat', f'{base}..{sha}', check=False)
         if stat.returncode:
