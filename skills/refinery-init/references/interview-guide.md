@@ -10,7 +10,7 @@ Keep the interview to **one concise message** covering only unresolved decisions
 | 2 | No `has_primary_node_modules` and zero unproven `scanner_collisions` and `team` mode | `../<repo>-refinery-worktrees` when `<primary>/node_modules` exists or a scanner collision cannot be excluded; otherwise `.refinery/worktrees` |
 | 3 | User specified branch or `--update` keeps current topology | `<default_branch>` for simple repos; dedicated `dev`/`integration` branch for multi-stage milestone repos |
 | 4 | User specified count or `--update` keeps current slots | `["w1", "w2"]` |
-| 5 | User confirmed commands and test evidence | Use a discovered gate command and confirm how it counts tests. A fast command is optional while the gate runs at submit; a light `policy` requires it (`render.py --help` lists its keys). |
+| 5 | User confirmed commands and test evidence | Use a discovered gate command and confirm how it counts tests. A fast command is optional while the gate runs at submit; a light `policy` requires it (`render.py --help`). |
 | 6 | Small pure-software repo with fast isolated tests (confirm `null` alongside Q5) | `null` (or `"heavy"` for single-GPU, heavy native compiler, or hardware bench) |
 | 7 | No setup script or env template discovered | `null` (only configure if fresh worktrees need deterministic bootstrap; ignore linked symlinks/junctions in `.gitignore` without a trailing `/`) |
 
