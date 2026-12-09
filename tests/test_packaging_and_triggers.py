@@ -718,7 +718,8 @@ class TestPackagingAndTriggers(unittest.TestCase):
         }
         phrases = {
             'stop': (
-                'a non-approving second review stops the change',
+                'a second review that does not approve stops the change unless it',
+                'leaves fewer ids open',
                 'on any host, run `flow.py stop c --reason text`',
                 'or no eligible reviewer',
                 'known-family roster reviewer',
@@ -727,8 +728,7 @@ class TestPackagingAndTriggers(unittest.TestCase):
                 '[allocation](#3-allocation-and-limits)',
                 'await temporarily unavailable eligible reviewers',
                 'recorded `start`, `fix` or `review`',
-                'cannot run and cannot be awaited',
-                'after confirmed end or cancellation',
+                'when its model cannot run, [outage.md](outage.md) gives the round to another model under a new record',
                 'never dispatch another model',
                 '[re-plan after any stop](../skill.md#4-the-loop)',
                 '`plan` refuses the stopped id',

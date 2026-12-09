@@ -54,6 +54,8 @@ class TestOutage(unittest.TestCase):
         self.assertEqual((row['event'], row['flow'], row['model'], row['replaces'], row['base_sha'], row['family']),
                          ('DISPATCH', 'handover', SECOND, first, self.base, 'brinel'))
         self.assertEqual(self.queue()['slots']['w1']['task_id'], task)
+        check = tf.run_py(tf.CHECK_PY, '--repo', self.repo, '--strict')
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
         text = self.read(brief)
         self.assertIn(f'You take this round over from {WRITER}, which ended without an answer. '
                       f'The slot holds 1 commit(s) of this round on top of the base commit; its HEAD is {part}.', text)
