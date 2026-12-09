@@ -109,7 +109,7 @@ class TestAdaptive(unittest.TestCase):
         self.assertEqual((promote['tickets'], promote['unreviewed'], promote['family_independent']), ({'C1': sha}, ['C1'], False))
         fields = self.next_fields('C1')
         self.assertEqual((fields['state'], fields['next']), ('LANDED', 'cover'))
-        self.assertIn('unreviewed on the integration branch: 1 (C1)', self.ok(self.flow('next')).stdout)
+        self.assertIn('unreviewed or flagged on the integration branch: 1 (C1)', self.ok(self.flow('next')).stdout)
 
         # The branch may not leave while a change on it is unreviewed, and a stop no longer applies to it.
         r = self.refused(f'FAIL review: C1@{sha[:12]} is LANDED', 'release', stream='stdout', code=1)
@@ -143,7 +143,7 @@ class TestAdaptive(unittest.TestCase):
         self.assertIn('model_runs=2 ', report)
         self.assertIn('approved_at_first_review=1', report)
         self.assertIn('lane light: changes=1 median_to_integration=', report)
-        self.assertIn('unreviewed on the integration branch: 0', report)
+        self.assertIn('unreviewed or flagged on the integration branch: 0', report)
 
     # 3. What sends a change to the strict lane.
 
@@ -302,11 +302,12 @@ class TestAdaptive(unittest.TestCase):
         # The repair is a change of its own on top of the branch. The link alone repairs nothing.
         self.plan('C2', goal='Cover a negative result.', tests=['def test_sub_negative'])
         self.ok(self.flow('start', 'C2', '--slot', 'w1', '--base', 'main', '--model', WRITER))
-        self.ok(self.flow('rule', 'repairs C1: R2 the test of a negative result', '--change', 'C2'))
         repair = self.commit(NEG)
         self.ok(self.flow('submit', 'C2', '--sha', repair))
         self.ok(self.flow('land', 'C2'))
+        self.ok(self.flow('rule', 'repairs C1: R2 the test of a negative result', '--change', 'C2'))
         self.assertEqual(self.next_fields('C1')['next'], 'repair')
+        self.assertIn('  flagged: failed=R2 findings=-', self.ok(self.flow('report')).stdout)
         r = self.refused(f'FAIL review: C1@{sha[:12]} is FLAGGED', 'release', stream='stdout', code=1)
         self.assertIn(f'FAIL review: C2@{repair[:12]} is LANDED', r.stdout)
 

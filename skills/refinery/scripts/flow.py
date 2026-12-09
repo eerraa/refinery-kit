@@ -1326,6 +1326,8 @@ def lead_rulings(rows):
 def change_notes(s, rulings):
     if s['state'] == 'STOPPED':
         yield f"  stopped: {flat(s['stop_reason'])}"
+    if s['state'] == 'FLAGGED':
+        yield f"  flagged: failed={','.join(s['failed']) or '-'} findings={','.join(s['findings']) or '-'}"
     yield from rulings
 
 
@@ -1412,7 +1414,7 @@ def cmd_next(a, primary, sdir):
     if not a.change:
         waiting = unreviewed_changes(rows)
         if waiting:
-            print(f"unreviewed on the integration branch: {len(waiting)} ({', '.join(waiting)})")
+            print(f"unreviewed or flagged on the integration branch: {len(waiting)} ({', '.join(waiting)})")
     return 0
 
 
@@ -1444,7 +1446,8 @@ def cmd_rule(a, primary, sdir):
         fail('a ruling must be one non-empty line of at most 300 characters')
     with locked(sdir):
         if a.change:
-            expect(iter_ledger_unlocked(sdir), a.change, LIVE + ('READY',))
+            # A repair is linked to the change it repairs before or after it lands.
+            expect(iter_ledger_unlocked(sdir), a.change, LIVE + ('READY', 'LANDED', 'CHECKING'))
         # Global rulings omit ticket; change rulings record it in the same DECISION type.
         append_event_unlocked(sdir, 'DECISION', [*([('ticket', a.change)] if a.change else []), ('what', 'flow rule'), ('flow', 'rule'),
                                                  ('ruling', ruling)])
@@ -1687,7 +1690,7 @@ def cmd_report(a, primary, sdir):
         to = {k: '-' if v is None else f'{v}m' for k, v in m.items()}
         on_branch = m['LANDED'] if m['LANDED'] is not None else m['PROMOTED']
         if s['lane'] and on_branch is not None:
-            reached['light' if m['LANDED'] is not None else 'strict'].append(on_branch)
+            reached[s['lane']].append(on_branch)
         route = f" lane={s['lane']} to_landed={to['LANDED']}" if s['lane'] else ''
         print(f"{n} to_ready={to['READY']} to_promoted={to['PROMOTED']} builds={s['builds']} reviews={s['reviews']} "
               f"fix_round={'yes' if s['builds'] > 1 else 'no'} state={s['state'] or 'UNPLANNED'}{route}")
@@ -1740,7 +1743,7 @@ def cmd_report(a, primary, sdir):
                 over = f' target={target}m over_target={sum(1 for v in minutes if v > target)}' if target else ''
                 print(f'lane {lane}: changes={len(minutes)} median_to_integration={statistics.median(minutes):g}m{over}')
         waiting = unreviewed_changes(rows)
-        print(f"unreviewed on the integration branch: {len(waiting)}" + (f" ({', '.join(waiting)})" if waiting else ''))
+        print(f"unreviewed or flagged on the integration branch: {len(waiting)}" + (f" ({', '.join(waiting)})" if waiting else ''))
     return 0
 
 

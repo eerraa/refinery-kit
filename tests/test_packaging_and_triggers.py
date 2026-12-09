@@ -47,7 +47,7 @@ READING_PATHS = (
     ('Contract', ('refinery/references/contract.md',), 1050, 'Planning or starting a change'),
     ('Review', ('refinery/references/review.md',), 993, 'Dispatching review, recording a verdict or starting a fix'),
     ('Escalation', ('refinery/references/escalation.md',), 1427, 'Handling an incident'),
-    ('Adaptive path', ('refinery/references/adaptive.md',), 580, 'The trusted config has a policy'),
+    ('Adaptive path', ('refinery/references/adaptive.md',), 620, 'The trusted config has a policy'),
     ('Setup', ('refinery-init/SKILL.md',), 850, 'Invoking refinery-init'),
     ('Setup interview', ('refinery-init/references/interview-guide.md',), 950,
      'Clarifying interview answers and configuring gate evidence'),
