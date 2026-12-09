@@ -1107,7 +1107,7 @@ def dispatch_review(change, model, task_id, primary, sdir, replace=False, fallba
 
 def cmd_review(a, primary, sdir):
     task, brief, verdict_path = dispatch_review(a.change, a.model, a.task_id, primary, sdir,
-                                                replace=a.replace, fallback=a.fallback)
+                                                replace=getattr(a, 'replace', False), fallback=getattr(a, 'fallback', None))
     print(task, brief, sep='\n')
     if verdict_path is not None:
         print(verdict_path)
@@ -1153,7 +1153,7 @@ def cmd_cover(a, primary, sdir):
         err = io.StringIO()
         try:
             with contextlib.redirect_stderr(err):
-                done.append((change, *dispatch_review(change, a.model, None, primary, sdir, fallback=a.fallback)))
+                done.append((change, *dispatch_review(change, a.model, None, primary, sdir, fallback=getattr(a, 'fallback', None))))
             sys.stderr.write(err.getvalue())
         except SystemExit:
             skipped.append((change, flat(err.getvalue())))

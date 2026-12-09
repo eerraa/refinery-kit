@@ -53,7 +53,7 @@ VERDICT_HANDOFF = [
 REVIEW_ANSWERS = [
     'Answer each listed id exactly once, judging each on its own. Unlisted ids are refused.',
     'Answer fail only for a demonstrated violation of what the id asks. Show a criterion the reviewed commit breaks '
-    'or, on second review, a carried criterion still broken or a carried finding still open.',
+    'or, on a later review, a carried criterion still broken or a carried finding still open.',
     'For fail, name the clause by kind and id (criterion R2, requirement Q1, invariant I2), the trigger (input or steps), '
     "and the expected and observed outcomes. For a regression, also give the base commit's outcome. "
     'That evidence suffices. Give a source location (file:line) when there is one.',
@@ -986,7 +986,8 @@ class TestFlow(unittest.TestCase):
         r = self.flow('review', 'C1', '--model', 'm52')
         self.assertEqual(r.returncode, 2)
         self.assertEqual(r.stderr, "refinery: refused: on a Full host the reviewer's family (fernal) must be known "
-                                   "and differ from every writer's (fernal)\n")
+                                   "and differ from every writer's (fernal). If no reviewer of another family can run, "
+                                   'pass --fallback "<reason>" (references/outage.md)\n')
         model = r'm9"4\z'
         r = self.flow('review', 'C1', '--model', model, '--task-id', 'C1-w1')
         self.assertEqual(r.returncode, 2)
@@ -1600,7 +1601,7 @@ class TestFlow(unittest.TestCase):
         sha2 = self.commit({'test_app.py': TESTS + SUB_TEST + NEG_TEST})
         self.ok(self.flow('submit', 'C1', '--sha', sha2))
         self.ok(self.flow('review', 'C1', '--model', REVIEWER))
-        r = self.ok(self.verdict('C1', sha2, [('R1', 'fail', 'app.py:5 still ignores b'), ('R3', 'pass', '')]))
+        r = self.ok(self.verdict('C1', sha2, [('R1', 'fail', 'app.py:5 still ignores b'), ('R3', 'fail', 'still no test')]))
         self.assertIn('REWORK -> STOPPED', r.stdout)
         fields = self.next_fields('C1')
         self.assertEqual((fields['state'], fields['next'], fields['builds'], fields['reviews']), ('STOPPED', 'none', '2', '2'))
@@ -1674,7 +1675,7 @@ class TestFlow(unittest.TestCase):
         text2 = self.read(self.ok(self.flow('review', 'C1', '--model', REVIEWER)).stdout.splitlines()[1])
         self.assertEqual(self.rows()[-1]['asked'], ['R2', 'F1'])
         self.assertLessEqual(len(text2.splitlines()), 37)
-        for needle in ('Ids to answer: R2, F1', f'The first review read {sha}', f'diff {sha} {sha2}', stored):
+        for needle in ('Ids to answer: R2, F1', f'The previous review read {sha}', f'diff {sha} {sha2}', stored):
             self.assertIn(needle, text2)
         closed = [{'id': 'R2', 'answer': 'pass', 'evidence': ''}, {'id': 'F1', 'answer': 'pass', 'evidence': ''}]
         before = self.snap()
@@ -1685,9 +1686,10 @@ class TestFlow(unittest.TestCase):
             self.assertIn(needle, r.stderr)
             self.assertEqual(self.snap(), before)
 
-        # A new finding of the second review is numbered after the first review's and, not dismissed, stops the change.
+        # A new finding of the second review is numbered after the first review's and, not dismissed, blocks. One id is
+        # open where the first review left two, so the change gets one more fix round instead of stopping.
         r = self.ok(self.flow('verdict', 'C1', '--file', vfile(closed, [f2], sha2)))
-        self.assertIn('REWORK -> STOPPED findings=F3', r.stdout)
+        self.assertIn('REWORK -> REWORK findings=F3', r.stdout)
         rv = self.rows()[-1]
         self.assertEqual((rv['verdict'], rv['failed'], rv['findings'], rv['dismissed']), ('REWORK', [], ['F3'], []))
 
@@ -1760,7 +1762,7 @@ class TestFlow(unittest.TestCase):
         sha = self.commit({'app.py': APP_SUB, 'test_app.py': TESTS + SUB_TEST})
         self.ok(self.flow('submit', 'C1', '--sha', sha))
         first_lines = brief('C1', invariants, requirements)
-        self.assertFalse(any(line.startswith('The first review read') for line in first_lines))
+        self.assertFalse(any(line.startswith('The previous review read') for line in first_lines))
         finding = {'location': 'app.py:5', 'trigger': 'sub(1, True)', 'consequence': 'returns 0 instead of refusing a bool'}
         path = self.json_file({'review_sha': sha, 'notes': [], 'findings': [finding],
                                'answers': [{'id': 'R1', 'answer': 'pass', 'evidence': ''},
@@ -1773,11 +1775,11 @@ class TestFlow(unittest.TestCase):
         lines = brief('C1', invariants, requirements)
         self.assertIn('Ids to answer: R2, F1', lines)
         self.assertEqual(lines[6],
-                         f'The first review read {sha} and failed it. Read the difference between the two commits. '
+                         f'The previous review read {sha} and failed it. Read the difference between the two commits. '
                          'Answer a carried criterion id for the whole criterion in the contract in force. If that id is absent, '
                          'answer pass and cite its removal. A carried F id passes when its recorded defect no longer exists '
                          'in the reviewed commit, wherever it was fixed.')
-        self.assertEqual(len([ln for ln in lines if ln.startswith((f'The first review read {sha}', 'F ids are blocking findings'))]), 2)
+        self.assertEqual(len([ln for ln in lines if ln.startswith((f'The previous review read {sha}', 'F ids are blocking findings'))]), 2)
 
         # Without invariants, the key absent (C2) or the list empty (C3), the brief says none are stated.
         w2 = os.path.realpath(os.path.join(self.repo, '.refinery', 'worktrees', 'w2'))
