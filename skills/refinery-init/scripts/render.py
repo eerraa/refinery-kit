@@ -208,6 +208,7 @@ def _normalize_answers(answers, primary, existing_cfg=None):
         'gate_definition_globs': list(answers.get('gate_definition_globs') if 'gate_definition_globs' in answers else ex.get('gate_definition_globs', ['package.json', 'pyproject.toml', 'Makefile'])),
         'post_prepare': post_prepare,
         'policy': _normalize_policy(answers.get('policy') if 'policy' in answers else ex.get('policy'), fast_cmd),
+        'policy_cleared': 'policy' in answers and answers['policy'] is None,
         'extra_never': str(answers.get('extra_never') or '').strip(),
         'guidance_files': list(answers.get('guidance_files') or []),
         'stacks': list(answers.get('stacks') or ['generic']),
@@ -478,6 +479,8 @@ def _build_plan(primary, exclude_path, answers, is_update, replace_files):
                     merged[k] = sub
                 else:
                     merged[k] = v
+            if cfg.get('policy_cleared'):
+                merged.pop('policy', None)
             if manifest is not None:
                 config_changes = list(_config_changes(existing_cfg, merged))
                 if not config_changes:

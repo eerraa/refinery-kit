@@ -139,6 +139,8 @@ class TestAdaptive(unittest.TestCase):
         self.assertEqual(self.rows()[-1]['released_sha'], sha)
         report = self.ok(self.flow('report')).stdout
         self.assertIn('lane=light to_landed=', report)
+        self.assertIn('model_runs=2 ', report)
+        self.assertIn('approved_at_first_review=1', report)
         self.assertIn('lane light: changes=1 median_to_integration=', report)
         self.assertIn('unreviewed on the integration branch: 0', report)
 
@@ -171,6 +173,22 @@ class TestAdaptive(unittest.TestCase):
         fixed = self.commit(NEG)
         r = self.ok(self.flow('submit', 'C1', '--sha', fixed))
         self.assertTrue(r.stdout.rstrip().endswith('lane=strict'), r.stdout)
+
+    def test_a_change_reviewed_before_landing_keeps_its_fix_round(self):
+        self.policy()
+        sha, _ = self.build('C1', SUB)
+        self.ok(self.flow('review', 'C1', '--model', REVIEWER))
+        self.ok(self.verdict('C1', sha, [('R1', 'pass', ''), ('R2', 'fail', 'no negative result'), ('R3', 'pass', '')]))
+        self.ok(self.flow('fix', 'C1', '--slot', 'w1', '--model', WRITER))
+        fixed = self.commit(NEG)
+        r = self.ok(self.flow('submit', 'C1', '--sha', fixed))
+        self.assertTrue(r.stdout.rstrip().endswith('lane=light'), r.stdout)
+        fields = self.next_fields('C1')
+        self.assertEqual((fields['state'], fields['next']), ('SUBMITTED', 'review'))
+        self.refused('refused: C1 is SUBMITTED; allowed: review', 'land', 'C1')
+        self.ok(self.flow('review', 'C1', '--model', 'm02'))
+        self.ok(self.verdict('C1', fixed, [('R2', 'fail', 'still no negative result')]))
+        self.assertEqual(self.state('C1'), 'STOPPED')
 
     def test_routing_rules_and_policy_validation(self):
         sys.path.insert(0, tf.REF_SCRIPTS)
@@ -297,6 +315,29 @@ class TestAdaptive(unittest.TestCase):
         self.assertNotIn('C1', self.ok(self.flow('next')).stdout)
         self.assertIn(f'[release] main {repair} PASS', self.ok(self.flow('release')).stdout)
 
+    def test_release_needs_the_review_itself_and_a_recorded_history(self):
+        self.policy()
+        sha, _ = self.build('C1', SUB)
+        self.ok(self.flow('land', 'C1'))
+        # A repair of a change no review has rejected stands in for nothing.
+        self.plan('C2', goal='Cover a negative result.', tests=['def test_sub_negative'])
+        self.ok(self.flow('start', 'C2', '--slot', 'w1', '--base', 'main', '--model', WRITER))
+        self.ok(self.flow('rule', 'repairs C1: everything', '--change', 'C2'))
+        repair = self.commit(NEG)
+        self.ok(self.flow('submit', 'C2', '--sha', repair))
+        self.ok(self.flow('land', 'C2'))
+        self.ok(self.cover('--model', REVIEWER, 'C2'))
+        self.ok(self.verdict('C2', repair, PASS3))
+        r = self.refused(f'FAIL review: C1@{sha[:12]} is LANDED', 'release', stream='stdout', code=1)
+        self.assertNotIn('C2@', r.stdout)
+        self.ok(self.cover('--model', REVIEWER, 'C1'))
+        self.ok(self.verdict('C1', sha, PASS3))
+        self.ok(self.flow('release', '--dry-run'))
+        # A commit made on the branch outside land is not covered by any record.
+        tf.git(self.repo, 'commit', '--allow-empty', '-m', 'chore: by hand')
+        self.refused(f'FAIL history: 1 commit(s) after the last recorded promotion {repair[:12]} did not come through flow.py land',
+                     'release', stream='stdout', code=1)
+
     # 6. The Lead writes a small change without ending its session.
 
     def test_self_build_leaves_the_run_free_under_a_policy(self):
@@ -367,6 +408,9 @@ class TestAdaptive(unittest.TestCase):
         self.assertEqual(config()['policy'], policy)
         render({})
         self.assertEqual(config()['policy'], policy)
+        render({'policy': None})
+        self.assertNotIn('policy', config())
+        render({'policy': policy})
         r = render({'policy': {'lanes': 2}})
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('policy must be an object with keys from: default_lane', r.stderr)

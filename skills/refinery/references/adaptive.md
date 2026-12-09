@@ -14,15 +14,15 @@ A change is strict when the diff touches `.refinery/`, a `gate_definition_globs`
 2. `land C...` puts SUBMITTED light changes on the integration branch before review (LANDED). It refuses other targets, a protected integration branch, and more than `policy.max_unreviewed` (default 8) unreviewed changes. Landing light changes alone runs no gate. A land that includes a READY change gates the candidate.
 3. `cover --model M [C...]` records one review per LANDED change (CHECKING). It prints a batch brief, then one line per change with its task, brief and verdict file. Dispatch one fresh read-only reviewer with the batch brief and record its handle for each task. Without names it takes every LANDED change the model may review and reports the others as skipped. [Reviewer independence](review.md#4-independence) is unchanged.
 4. Run `verdict C --file F` for each change. Approval gives PROMOTED. Any other verdict gives FLAGGED. A flagged change stays on the branch and gets no fix round. Plan a repair change, start it from the integration branch and link it with `flow.py rule "repairs C: <ids>" --change <repair>`. The repair takes its own lane and review. Once the repair is PROMOTED, the flagged change is settled. If the repair is flagged too, ask the owner.
-5. `review C --model M` before landing stays allowed. The change then follows the reviewed path.
+5. `review C --model M` before landing stays allowed. The change then keeps the reviewed path, with its fix round and stop.
 
 ## 3. Release
 
-`release [--dry-run]` checks the integration head before the branch leaves by the project's own route (a pull request, or protected promotion of reviewed changes). It refuses while a change that landed before review has neither an approved review nor a reviewed, PROMOTED repair on the branch. It then requires a passing gate receipt for the head's tree and runs the gate when none matches. Run it before every hand-off of the branch.
+`release [--dry-run]` checks the integration head before the branch leaves by the project's own route (a pull request, or protected promotion of reviewed changes). It refuses while a change that landed before review has neither an approved review nor, after a rejection, a reviewed and PROMOTED repair on the branch. It refuses commits made on the branch after the last recorded promotion and a pending promotion journal. It then requires a passing gate receipt for the head's tree and runs the gate when none matches. Run it before every hand-off of the branch.
 
 ## 4. Lead builds
 
-With a policy, `start --self` leaves the run free for other changes. Self-build only small light changes and keep no detail of them afterwards. A reviewer of the Lead's family cannot cover them in a cross-family run. Leave rulings on your own change to the owner.
+With a policy whose `default_lane` is `light`, `start --self` leaves the run free for other changes. Self-build only small light changes and keep no detail of them afterwards. A reviewer of the Lead's family cannot cover them in a cross-family run. Leave rulings on your own change to the owner.
 
 ## 5. Pace
 

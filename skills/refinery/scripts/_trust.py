@@ -98,6 +98,21 @@ def policy_of(cfg):
             'max_unreviewed': max_unreviewed, 'targets_minutes': dict(targets)}
 
 
+def strict_path_of(primary, cfg, policy, base, sha):
+    """Return why a path changed in base..sha belongs to the strict lane, or None."""
+    globs = cfg.get('gate_definition_globs')
+    globs = [g for g in globs if isinstance(g, str)] if isinstance(globs, list) else []
+    globs += policy['strict_paths']
+    for path in git_diff_names_no_renames(primary, base, sha):
+        shown = path if path.isprintable() else repr(path)
+        if path.replace('\\', '/').lstrip('/').lower().startswith('.refinery/'):
+            return f'{shown} is under .refinery/'
+        hit = next((g for g in globs if glob_match(path, g)), None)
+        if hit is not None:
+            return f'{shown} matches {hit}'
+    return None
+
+
 def lane_of(primary, cfg, base, sha, forced=False):
     """Return (lane, reason) for the commits base..sha. The trusted policy decides from the diff alone.
 
@@ -109,16 +124,9 @@ def lane_of(primary, cfg, base, sha, forced=False):
         return 'strict', 'the trusted config has no policy'
     if forced:
         return 'strict', 'raised by the Lead'
-    globs = cfg.get('gate_definition_globs')
-    globs = [g for g in globs if isinstance(g, str)] if isinstance(globs, list) else []
-    globs += policy['strict_paths']
-    for path in git_diff_names_no_renames(primary, base, sha):
-        shown = path if path.isprintable() else repr(path)
-        if path.replace('\\', '/').lstrip('/').lower().startswith('.refinery/'):
-            return 'strict', f'{shown} is under .refinery/'
-        hit = next((g for g in globs if glob_match(path, g)), None)
-        if hit is not None:
-            return 'strict', f'{shown} matches {hit}'
+    hit = strict_path_of(primary, cfg, policy, base, sha)
+    if hit is not None:
+        return 'strict', hit
     cap = policy['light_max_lines']
     if cap is not None:
         stat = run_git(primary, 'diff', '--no-renames', '--ignore-submodules=none', '--numstat', f'{base}..{sha}', check=False)

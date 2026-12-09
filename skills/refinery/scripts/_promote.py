@@ -32,6 +32,7 @@ from _trust import (
     load_trusted_hooks,
     policy_of,
     state_dir_of,
+    strict_path_of,
     validate_protected_branches,
 )
 
@@ -217,6 +218,8 @@ def run_promote(args):
             if target_branch != integ_br or target_branch.lower() in protected_lower:
                 fail(f'refused promote: a change lands before its review only on the unprotected integration branch '
                      f'(target {target_branch!r})')
+            if run_git(primary, 'symbolic-ref', '-q', target_ref, check=False).returncode == 0:
+                fail(f'refused promote: {target_ref} is a symbolic ref; a change lands before its review only on a direct branch')
 
         _, pp_sha, _, gs_sha = load_trusted_hooks(primary, cfg, gov_ref, sdir)
         expected_cmd_sha = compute_gate_cmd_sha(cfg, pp_sha, gs_sha)
@@ -249,6 +252,11 @@ def run_promote(args):
                 base, receipt = submitted_start(rows, tid, tsha)
                 if base is None:
                     fail(f'refused promote: {tid}@{tsha[:12]} has no flow.py start and submit records')
+                if run_git(primary, 'merge-base', '--is-ancestor', base, tsha, check=False).returncode != 0:
+                    fail(f'refused promote: {tid}@{tsha[:12]} does not descend from its recorded start base')
+                # Once a review has started before landing, the change keeps the reviewed path and its fix round.
+                if any(r.get('event') == 'DISPATCH' and r.get('ticket') == tid and role_kind(r.get('role')) == 'review' for r in rows):
+                    fail(f'refused promote: a review of {tid} has started; it lands after approval')
                 lane, why = lane_of(primary, cfg, base, tsha, forced=receipt.get('lane_reason') == 'raised by the Lead')
                 if lane == 'light' and receipt.get('lane') != 'light':
                     lane, why = 'strict', 'submit recorded the strict lane'
@@ -259,6 +267,12 @@ def run_promote(args):
             if err:
                 fail(f'refused promote: review validation failed for {tid}@{tsha[:12]}: {err}')
             all_indep = all_indep and bool(chain['family_independent'])
+
+        if unreviewed and unreviewed == set(ticket_shas):
+            # A clean merge can carry an edit into a strict path that the change's own diff never named.
+            hit = strict_path_of(primary, cfg, policy_of(cfg), expected_sha, cand_sha)
+            if hit is not None:
+                fail(f'refused promote: the merged result reaches the strict lane ({hit}); review these changes first')
 
         audit_promotion_commits(primary, cand_sha, expected_sha, ticket_shas, rows, unreviewed)
 

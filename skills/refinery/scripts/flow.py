@@ -52,7 +52,7 @@ from _git import (  # noqa: E402
 from _proc import build_command_argv, run_managed_process, sanitize_gate_env  # noqa: E402
 from _promote import audit_promotion_commits  # noqa: E402
 from _review import (  # noqa: E402
-    POS_DECISIONS, active_run_slice, is_full_sha, resolve_review, role_kind, run_is_cross_family, sha_eq,
+    POS_DECISIONS, active_run_slice, is_full_sha, latest_review_index, resolve_review, role_kind, run_is_cross_family, sha_eq,
     writer_families, writer_models,
 )
 from _roster import model_family, reviewer_models, roster_path  # noqa: E402
@@ -63,6 +63,7 @@ from _state import (  # noqa: E402
     locked,
 )
 from _trust import (  # noqa: E402
+    JOURNAL_FILENAME,
     compile_check_regex,
     compute_gate_cmd_sha,
     configured_slots,
@@ -274,8 +275,8 @@ def load_contract(sdir, change, s):
 
 
 def allowed(s):
-    """The next verb of a change. A light-lane change lands before its review."""
-    if s['state'] == 'SUBMITTED' and s.get('lane') == 'light':
+    """The next verb of a change. A light-lane change lands before its review, unless a review of it has started."""
+    if s['state'] == 'SUBMITTED' and s.get('lane') == 'light' and not s['reviews']:
         return 'land'
     return ALLOWED[s['state']]
 
@@ -621,7 +622,8 @@ def writer_round(a, primary, sdir, verb):
         run, run_rows = active_run_slice(rows)
         if run is None:
             fail(f'refused: record RUN_START first: cp.py "{sdir}" event RUN_START harness=<host> lead_model=<model>')
-        model = writer_model(a, verb, s, run, run_rows, bind=policy_of(cfg) is None)
+        policy = policy_of(cfg)
+        model = writer_model(a, verb, s, run, run_rows, bind=policy is None or policy['default_lane'] == 'strict')
         if not text(model):
             fail('refused: --model must be non-empty')
         slot_names = configured_slots(cfg)
@@ -1493,16 +1495,23 @@ def cmd_land(a, primary, sdir):
         fail('refused: a change is named more than once')
     with locked(sdir):
         rows = iter_ledger_unlocked(sdir)
-        shas, early = {}, {}
+        shas, early, settled = {}, {}, []
         for ch in a.changes:
             cur = derive(rows, ch)
-            if policy is not None and cur['state'] == 'SUBMITTED':
+            if cur['state'] in ON_TARGET + ('PROMOTED',) and len(a.changes) > 1:
+                settled.append(ch)  # recorded by an earlier, interrupted land of this batch
+                continue
+            if policy is not None and cur['state'] == 'SUBMITTED' and not cur['reviews']:
                 early[ch] = cur  # a candidate for landing before its review, decided below
             else:
                 cur = expect(rows, ch, ('READY',))
             shas[ch] = cur['sha']
-        waiting = unreviewed_changes(rows) if early else []
+    if not shas:
+        fail(f"refused: {', '.join(settled)} already on the target; nothing to land")
     if early:
+        head_now = run_git(primary, 'rev-parse', '--verify', f'refs/heads/{integration}^{{commit}}').stdout.strip()
+        # Counted from promotion records, so a land interrupted before its rows still counts.
+        waiting = [w for w in open_unreviewed(primary, rows, integration, head_now) if w[0] not in early]
         if target != integration or target.lower() in {b.lower() for b in validate_protected_branches(cfg)}:
             fail(f"refused: {', '.join(early)} not reviewed; a change lands before its review only on the unprotected "
                  f'integration branch {integration!r}')
@@ -1514,7 +1523,7 @@ def cmd_land(a, primary, sdir):
             if lane != 'light':
                 fail(f'refused: {ch} is SUBMITTED on the strict lane ({why}); allowed: review')
         if len(waiting) + len(early) > policy['max_unreviewed']:
-            fail(f"refused: {len(waiting)} unreviewed change(s) are on {target} ({', '.join(waiting) or 'none'}) and "
+            fail(f"refused: {len(waiting)} unreviewed change(s) are on {target} ({', '.join(w[0] for w in waiting) or 'none'}) and "
                  f"policy.max_unreviewed is {policy['max_unreviewed']}; run flow.py cover and record the verdicts first")
     head = run_git(primary, 'rev-parse', '--verify', f'refs/heads/{target}^{{commit}}').stdout.strip()
     tickets, cand = ','.join(f'{ch}={sha}' for ch, sha in shas.items()), head
@@ -1555,8 +1564,29 @@ def cmd_land(a, primary, sdir):
     return 0
 
 
-def repaired_on(primary, rows, change, head):
-    """True when a reviewed change on head names this one in a `repairs <change>:` ruling."""
+def open_unreviewed(primary, rows, target, head):
+    """Changes that landed on target before review, are still in head and hold neither an approved review nor a repair.
+
+    Read from PROMOTE rows, which only promotion writes, and git ancestry. Derived states are not trusted here.
+    """
+    out = []
+    for row in rows:
+        if row.get('event') != 'PROMOTE' or row.get('target_branch') != target or not isinstance(row.get('unreviewed'), list):
+            continue
+        for change in row['unreviewed']:
+            sha = (row.get('tickets') or {}).get(change)
+            if not isinstance(change, str) or not is_full_sha(sha) or not git_ok(primary, 'merge-base', '--is-ancestor', sha, head):
+                continue  # no longer on the branch
+            if resolve_review(rows, change, sha)[1] is None or repaired_on(primary, rows, change, sha, head):
+                continue
+            out.append((change, sha))
+    return out
+
+
+def repaired_on(primary, rows, change, sha, head):
+    """True when a review rejected this change at sha and a reviewed change on head names it in a `repairs <change>:` ruling."""
+    if latest_review_index(rows, change, sha) is None:
+        return False  # never reviewed: a repair cannot stand in for the review itself
     prefix = f'repairs {change}:'
     for row in rows:
         follow, ruling = row.get('ticket'), row.get('ruling')
@@ -1578,27 +1608,33 @@ def cmd_release(a, primary, sdir):
     """
     cfg = trusted_cfg(primary, sdir)
     target = str(cfg.get('integration_branch') or cfg.get('default_branch') or 'main')
+    if os.path.exists(os.path.join(sdir, JOURNAL_FILENAME)):
+        fail(f'refused: a promotion was interrupted; run check.py --reconcile first')
     head = run_git(primary, 'rev-parse', '--verify', f'refs/heads/{target}^{{commit}}').stdout.strip()
     with locked(sdir):
         rows = iter_ledger_unlocked(sdir)
-    waiting = []
-    for row in rows:
-        if row.get('event') != 'PROMOTE' or row.get('target_branch') != target or not isinstance(row.get('unreviewed'), list):
-            continue
-        for change in row['unreviewed']:
-            sha = (row.get('tickets') or {}).get(change)
-            if not isinstance(change, str) or not is_full_sha(sha) or not git_ok(primary, 'merge-base', '--is-ancestor', sha, head):
-                continue  # no longer on the branch
-            if resolve_review(rows, change, sha)[1] is None or repaired_on(primary, rows, change, head):
-                continue
-            waiting.append(f"FAIL review: {change}@{sha[:12]} is {derive(rows, change)['state']}")
-    if waiting:
-        print(*waiting, sep='\n')
+
+    def on_head(sha):
+        return is_full_sha(sha) and git_ok(primary, 'merge-base', '--is-ancestor', sha, head)
+    problems = [f"FAIL review: {change}@{sha[:12]} is {derive(rows, change)['state']}"
+                for change, sha in open_unreviewed(primary, rows, target, head)]
+    # Commits after the last recorded promotion in this history did not come through land.
+    last = next((r['candidate_sha'] for r in reversed(rows) if r.get('event') == 'PROMOTE' and r.get('target_branch') == target
+                 and on_head(r.get('candidate_sha'))), None)
+    if last is not None and not sha_eq(last, head):
+        count = run_git(primary, 'rev-list', '--count', f'{last}..{head}').stdout.strip()
+        problems.append(f'FAIL history: {count} commit(s) after the last recorded promotion {last[:12]} did not come through flow.py land')
+    if problems:
+        print(*problems, sep='\n')
         print(f'[release] {target} {head} REFUSED: run flow.py cover, record the verdicts and repair flagged changes')
         return 1
     if not gate_kept(primary, sdir, head):
-        prior = next((r.get('released_sha') for r in reversed(rows) if (r.get('event'), r.get('flow')) == ('DECISION', 'release')
-                      and is_full_sha(r.get('released_sha')) and git_ok(primary, 'merge-base', '--is-ancestor', r['released_sha'], head)), head)
+        # The base gives a diff-aware gate the whole range since the last release, never an empty one.
+        prior = next((r['released_sha'] for r in reversed(rows) if (r.get('event'), r.get('flow')) == ('DECISION', 'release')
+                      and on_head(r.get('released_sha')) and not sha_eq(r['released_sha'], head)), None)
+        prior = prior or next((r['expected_head'] for r in rows if r.get('event') == 'PROMOTE' and r.get('target_branch') == target
+                               and on_head(r.get('expected_head')) and not sha_eq(r['expected_head'], head)), None)
+        prior = prior or (run_git(primary, 'rev-list', '--max-parents=0', head).stdout.split() or [head])[-1]
         slots.run_gate(argparse.Namespace(repo=a.repo, primary=a.primary, candidate=head, base=prior, ticket='RELEASE', tickets=None))
     if not a.dry_run:
         with locked(sdir):
@@ -1641,7 +1677,7 @@ def cmd_report(a, primary, sdir):
         m = {k: int((when(s['at'][k]) - when(t0)).total_seconds() // 60) if t0 and k in s['at'] else None
              for k in ('READY', 'PROMOTED', 'LANDED')}
         ready += [] if m['READY'] is None else [m['READY']]
-        first += m['READY'] is not None and s['reviews'] == 1
+        first += s['reviews'] == 1 and (m['READY'] is not None or (m['LANDED'] is not None and s['state'] == 'PROMOTED'))
         runs += s['builds'] - s['own'] + s['reviews']  # --self builds are no model runs
         to = {k: '-' if v is None else f'{v}m' for k, v in m.items()}
         on_branch = m['LANDED'] if m['LANDED'] is not None else m['PROMOTED']
@@ -1680,6 +1716,9 @@ def cmd_report(a, primary, sdir):
             print(line)
     for line in global_lines:
         print(line)
+    # One cover batch is one reviewer session, however many changes it reviews.
+    runs -= sum(len(r['changes']) - 1 for r in rows if (r.get('event'), r.get('flow')) == ('DECISION', 'cover')
+                and isinstance(r.get('changes'), list) and r['changes'])
     median = f'{statistics.median(ready):g}m' if ready else '-'
     mode_suffix = ' latest_review_mode=one-family' if one_family else ''
     print(f'total (whole ledger) changes={len(names)} model_runs={runs} median_to_ready={median} '
