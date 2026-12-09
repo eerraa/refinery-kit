@@ -1,6 +1,6 @@
 # Adaptive path (`refinery`)
 
-Read this when the trusted config has a `policy`. Without one, every change takes the reviewed path in SKILL.md.
+Read this when the trusted config has a `policy`. Without one, every change takes the reviewed path in SKILL.md. For light-lane changes this file overrides what SKILL.md, review.md and escalation.md say about the gate at `submit` and `land`, about READY and about `stop`.
 
 ## 1. Routing
 
@@ -11,9 +11,9 @@ A change is strict when the diff touches `.refinery/`, a `gate_definition_globs`
 ## 2. Light lane
 
 1. `submit` runs the slot, scope and tests checks and `checks.fast_cmd`, never the gate. The light lane needs `checks.fast_cmd`.
-2. `land C...` puts SUBMITTED light changes on the integration branch before review (LANDED). It refuses other targets, a protected integration branch, and more than `policy.max_unreviewed` (default 8) unreviewed changes. Landing light changes alone runs no gate. A land that includes a READY change gates the candidate.
+2. `land C...` puts SUBMITTED light changes on the integration branch before review (LANDED). It refuses other targets, a protected integration branch, and more than `policy.max_unreviewed` (default 8) unreviewed changes. Landing light changes alone runs no gate. A land that includes a READY change gates the candidate. A refused land leaves them SUBMITTED.
 3. `cover --model M [C...]` records one review per LANDED change (CHECKING). It prints a batch brief, then one line per change with its task, brief and verdict file. Dispatch one fresh read-only reviewer with the batch brief and record its handle for each task. Without names it takes every LANDED change the model may review and reports the others as skipped. [Reviewer independence](review.md#4-independence) is unchanged.
-4. Run `verdict C --file F` for each change. Approval gives PROMOTED. Any other verdict gives FLAGGED. A flagged change stays on the branch and gets no fix round. Plan a repair change, start it from the integration branch and link it with `flow.py rule "repairs C: <ids>" --change <repair>`. The repair takes its own lane and review. Once the repair is PROMOTED, the flagged change is settled. If the repair is flagged too, ask the owner.
+4. Run `verdict C --file F` for each change. Approval gives PROMOTED. Any other verdict gives FLAGGED. A LANDED or flagged change stays on the branch: `stop` and `fix` refuse it. If no reviewer can cover it or its contract is wrong, ask the owner. Plan a repair change, start it from the integration branch and link it with `flow.py rule "repairs C: <ids>" --change <repair>`. The repair takes its own lane and review. Once the repair is PROMOTED, the flagged change is settled. If the repair is flagged too, ask the owner.
 5. `review C --model M` before landing stays allowed. The change then keeps the reviewed path, with its fix round and stop.
 
 ## 3. Release

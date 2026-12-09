@@ -100,6 +100,7 @@ class TestAdaptive(unittest.TestCase):
         self.assertFalse(os.path.isdir(os.path.join(self.sdir, 'gates')) and os.listdir(os.path.join(self.sdir, 'gates')))
         fields = self.next_fields('C1')
         self.assertEqual((fields['state'], fields['next'], fields['lane']), ('SUBMITTED', 'land', 'light'))
+        self.refused('refused: C1 is SUBMITTED; allowed: land or review', 'fix', 'C1', '--slot', 'w1', '--model', WRITER)
 
         r = self.ok(self.flow('land', 'C1'))
         self.assertEqual(r.stdout.splitlines()[-1], f'[land] C1 LANDED target=main candidate={sha} unreviewed=C1')
@@ -113,7 +114,7 @@ class TestAdaptive(unittest.TestCase):
         # The branch may not leave while a change on it is unreviewed, and a stop no longer applies to it.
         r = self.refused(f'FAIL review: C1@{sha[:12]} is LANDED', 'release', stream='stdout', code=1)
         self.assertIn('REFUSED', r.stdout)
-        self.refused('refused: C1 is LANDED; allowed: cover', 'stop', 'C1', '--reason', 'too late')
+        self.refused('refused: C1 is LANDED; allowed: cover or review', 'stop', 'C1', '--reason', 'too late')
         self.plan('C9')
         self.refused('skipped C9: is PLANNED, not LANDED', 'cover', '--model', REVIEWER, 'C9')
 
@@ -295,7 +296,7 @@ class TestAdaptive(unittest.TestCase):
         self.assertIn('flow.py rule "repairs C1: <ids it repairs>" --change <repair id>', r.stdout)
         fields = self.next_fields('C1')
         self.assertEqual((fields['state'], fields['next']), ('FLAGGED', 'repair'))
-        self.refused('refused: C1 is FLAGGED; allowed: next', 'fix', 'C1', '--slot', 'w1', '--model', WRITER)
+        self.refused('refused: C1 is FLAGGED; allowed: plan a repair change (flow.py rule "repairs ...")', 'fix', 'C1', '--slot', 'w1', '--model', WRITER)
         self.refused(f'FAIL review: C1@{sha[:12]} is FLAGGED', 'release', stream='stdout', code=1)
 
         # The repair is a change of its own on top of the branch. The link alone repairs nothing.

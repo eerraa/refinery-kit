@@ -274,10 +274,15 @@ def load_contract(sdir, change, s):
     return path, check_contract(c, path)
 
 
-def allowed(s):
-    """The next verb of a change. A light-lane change lands before its review, unless a review of it has started."""
+def allowed(s, every=False):
+    """The next verb of a change. A light-lane change lands before its review, unless a review of it has started.
+
+    `every` names all that a refusal may offer: `next` prints one word, and a refusal says every way on.
+    """
     if s['state'] == 'SUBMITTED' and s.get('lane') == 'light' and not s['reviews']:
-        return 'land'
+        return 'land or review' if every else 'land'
+    if every and s['state'] in ('LANDED', 'FLAGGED'):
+        return 'cover or review' if s['state'] == 'LANDED' else 'plan a repair change (flow.py rule "repairs ...")'
     return ALLOWED[s['state']]
 
 
@@ -334,7 +339,7 @@ def derive(rows, change):
 def expect(rows, change, states):
     s = derive(rows, change)
     if s['state'] not in states:
-        fail(f"refused: {change} is {s['state'] or 'UNPLANNED'}; allowed: {allowed(s)}")
+        fail(f"refused: {change} is {s['state'] or 'UNPLANNED'}; allowed: {allowed(s, every=True)}")
     return s
 
 
@@ -866,7 +871,7 @@ def review_brief(primary, sdir, cpath, change, task, sha, base, prev, asked, fpa
             f'Commit to review: {sha}',
             f'Base: {base}',
             *(['This change is already on the integration branch: it landed before review. Judge it as any other change. '
-               'An answer other than pass flags it for a repair change.'] if landed else []),
+               'A verdict that is not approved flags it for a repair change.'] if landed else []),
             *([f'The first review read {prev} and failed it. Read the difference between the two commits. '
                'Answer a carried criterion id for the whole criterion in the contract in force. If that id is absent, answer pass '
                'and cite its removal. A carried F id passes when its recorded defect no longer exists in the reviewed commit, '
@@ -1068,7 +1073,7 @@ def cmd_cover(a, primary, sdir):
             *(f'- {change}: {path}' + (f' | verdict file: {verdict_path}' if verdict_path else '')
               for change, _, path, verdict_path in done),
             'When all are done, answer with one line per change: its id, then either that its verdict file is written '
-            'or its verdict JSON.'])
+            "or its verdict JSON. This answer form replaces the one in each change's brief."])
         append_event_unlocked(sdir, 'DECISION', [('what', f'flow cover {batch}'), ('flow', 'cover'), ('batch', batch),
                                                  ('model', a.model.strip()), ('changes', [d[0] for d in done])])
     print(batch, brief, sep='\n')

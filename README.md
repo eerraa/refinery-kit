@@ -4,10 +4,10 @@ A shareable, harness-agnostic [`agentskills.io`](https://agentskills.io) multi-s
 
 ## When to Use
 
-- A `/refinery` change takes at least one writer session, one reviewer session in a fresh context, and one full run of the configured gate command. The Lead session coordinates the work. A fix round adds a second review.
-- Use it when a change must be right on a branch others depend on and warrants independent review and a full gate before reaching the target branch. The repository's gate command should run tests that prove the change.
+- Without `policy`, a `/refinery` change takes at least one writer session, one reviewer session in a fresh context, and one full run of the configured gate command. The Lead session coordinates the work. A fix round adds a second review.
+- Use it when a change must be right on a branch others depend on and warrants independent review and a full gate before the target branch. The repository's gate command should run tests that prove the change.
 - Skip it for edits you can verify directly, goals still in flux, or repositories whose gate command runs no tests. `start` fixes the contract's goal, scope, and invariants. Changing them requires the owner's approval. The gate requires a positive test count.
-- Under `policy`, low-stakes changes land before review ([adaptive.md](skills/refinery/references/adaptive.md)).
+- `policy`: low-stakes changes land before review ([adaptive.md](skills/refinery/references/adaptive.md)).
 - Use `refinery-council` when the Lead edits directly with a committee debate or an advisor's check after the edit.
 - Weigh the added sessions and gate time per task. The kit enforces no token or spending cap.
 
@@ -23,7 +23,7 @@ Each skill under `skills/` is **100% self-contained** (zero cross-skill imports,
 | Skill | Pattern | Role |
 | :--- | :--- | :--- |
 | **[`refinery-init`](skills/refinery-init/SKILL.md)** | Inversion + Generator | Auto-discovers repo facts (`discover.py`), runs a ≤7-question interview, previews diffs (`render.py --dry-run`), and renders/safely updates `.refinery/` governance config only (never touches runtime state or worktrees). Explicit-only. |
-| **[`refinery`](skills/refinery/SKILL.md)** | Pipeline + Tool Wrapper + Reviewer | Initializes runtime `state/` + manual worktrees (`slots.py init`), carries each change from a fixed contract to the target branch (`flow.py` `plan`, `start`, `submit`, `review`, `verdict`, `fix`, `land`; `next` and `report` read the ledger), enforces v1 leases & review chains (`cp.py`), runs isolated detached gates (`slots.py gate`), and promotes via old-OID CAS (`slots.py promote`). Explicit-only. |
+| **[`refinery`](skills/refinery/SKILL.md)** | Pipeline + Tool Wrapper + Reviewer | Initializes runtime `state/` + manual worktrees (`slots.py init`), carries each change from a fixed contract to the target branch (`flow.py` `plan`, `start`, `submit`, `review`, `verdict`, `fix`, `land`, and with a `policy` `cover` and `release`; `next` and `report` read the ledger), enforces v1 leases & review chains (`cp.py`), runs isolated detached gates (`slots.py gate`), and promotes via old-OID CAS (`slots.py promote`). Explicit-only. |
 | **[`refinery-council`](skills/refinery-council/SKILL.md)** | Lightweight Council + Advisor | Markdown-only protocol for ordinary edits where the Lead writes code directly and uses peers for a 1–2 round committee debate or post-edit advisor verification (reads `~/.config/refinery/roster.json` read-only; zero `.refinery/` setup or scripts). Narrow implicit trigger by default. |
 
 ## Installation

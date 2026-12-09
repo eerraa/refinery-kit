@@ -48,8 +48,13 @@ Answers JSON keys (updates inherit existing settings where available):
   heavy_lock            Lock path. Defaults to null.
   gate_definition_globs List of gate definition globs. Defaults to ["package.json", "pyproject.toml", "Makefile"].
   post_prepare          Post-prepare hook under .refinery/hooks/. Defaults to null.
-  policy                Adaptive routing object. Absent keeps every change on the reviewed path. Keys: default_lane
-                        (light or strict), strict_paths (globs), light_max_lines, max_unreviewed, targets_minutes.
+  policy                Adaptive routing object. Absent keeps every change on the reviewed path; null on update removes it.
+                        Needs fast_cmd when default_lane is light. Keys, all optional:
+                          default_lane      "light" (default) or "strict".
+                          strict_paths      List of globs that send a change to the strict lane. Defaults to [].
+                          light_max_lines   Positive integer; more changed lines send a change to strict. Defaults to null.
+                          max_unreviewed    Positive integer cap on changes landed before review. Defaults to 8.
+                          targets_minutes   {"light": n, "strict": n} for the report. Defaults to {}.
   extra_never           Repository rule. Defaults to the manifest value on update, otherwise empty.
   guidance_files        List of guidance paths. Defaults to [].
   stacks                List of stack names. Defaults to ["generic"].

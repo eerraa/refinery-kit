@@ -55,17 +55,17 @@ Run `next` for each change's allowed verb and `next --direction` at session star
 - `verdict C --file F [--rule ID=pass|fail:REASON]... [--dismiss Fn:REASON]... [--dry-run]`: record reviewer JSON, rulings and dismissals ([review.md](references/review.md#2-answers-findings-and-rulings)).
 - `fix C --slot S (--model M | --self)`: one fix round in start's slot and mode ([review.md](references/review.md#3-one-review-one-fix-round)).
 - `land C... [--target B] [--dry-run] [--allow-governance-change]`: promote READY changes in merge order to an allowed target. Reuse matching tree receipts or gate the candidate tree. `--dry-run` gates if needed without promoting.
-- With a `policy`: [adaptive.md](references/adaptive.md) (`land` before review, `cover`, `release`).
-- `stop C --reason TEXT`: stop a live or READY change and free its slot.
+- With a `policy`, [adaptive.md](references/adaptive.md) overrides `submit`, `land`, `verdict` and adds `cover`, `release`.
+- `stop C --reason TEXT`: stop a live or READY change, freeing its slot.
 - `charter FILE`; `rule TEXT [--change C]`: record direction; a ruling (`mode=A:`, `repairs`).
-- `next [C] [--all] [--direction]`: print states. Without C, PROMOTED and STOPPED require `--all`.
+- `next [C] [--all] [--direction]`: print states. Without C, settled changes require `--all`.
 - `report`: see §5.
 
-If a gate can outlast the shell timeout, background `submit` or `land` and await completion. Read [escalation.md](references/escalation.md) when a step does not pass.
+If a gate can outlast the shell timeout, background `submit` or `land` and await completion. Read [escalation.md](references/escalation.md) when a step fails.
 
-PLANNED, BUILDING, SUBMITTED, REVIEWING, then READY or REWORK. A fix continues through FIXING, SUBMITTED and REVIEWING to READY or STOPPED. `stop` gives STOPPED; `land` makes READY PROMOTED. READY means the review chain is complete and the gate still decides promotion. Only rows these verbs write (marked `flow`) move a state. After any stop, re-plan under a new id only as allowed by [escalation](references/escalation.md#1-what-stops-a-change).
+PLANNED, BUILDING, SUBMITTED, REVIEWING, then READY or REWORK. A fix continues through FIXING, SUBMITTED and REVIEWING to READY or STOPPED. `stop` gives STOPPED; `land` makes READY PROMOTED. READY means the review chain is complete and the gate still decides promotion. Only rows these verbs write (`flow`) move a state. After any stop, re-plan under a new id only as allowed by [escalation](references/escalation.md#1-what-stops-a-change).
 
 Record only the owner's decisions as `USER_DECISION`.
 
 ## 5. Close
-Run `flow.py report` and report its totals, rulings and dismissals, each stopped change with its reason, and Lead or writer decision lines as risks (never as owner time).
+Run `flow.py report` and report its totals, rulings and dismissals, each stopped or flagged change with its reason, and Lead or writer decision lines as risks (never as owner time).
