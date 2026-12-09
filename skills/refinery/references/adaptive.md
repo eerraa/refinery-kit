@@ -18,7 +18,7 @@ A change is strict when the diff touches `.refinery/`, a `gate_definition_globs`
 
 ## 3. Release
 
-`release [--dry-run]` checks the integration head before the branch leaves by the project's own route, such as a pull request. `--dry-run` runs the same checks and the gate without recording the release. It refuses while a change that landed before review has neither an approved review nor, after a rejection, a reviewed and PROMOTED repair on the branch. It refuses commits made on the branch after the last recorded promotion and a pending promotion journal. It then requires a passing gate receipt for the head's tree and runs the gate when none matches. Run it before every hand-off of the branch.
+`release [--dry-run]` checks the integration head before the branch leaves by the project's own route, such as a pull request. `--dry-run` runs the same checks and the gate without recording the release. It refuses while a change that landed before review has neither an approved review nor, after a rejection, a reviewed and PROMOTED repair on the branch. It refuses commits made on the branch after the last recorded promotion and a pending promotion journal. It then requires a passing gate receipt for the head's tree made from the release base (the last release, else the head before the first recorded promotion, else the root commit) and runs the gate from that base when none matches. Run it before every hand-off of the branch.
 
 ## 4. Lead builds
 
