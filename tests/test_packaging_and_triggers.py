@@ -47,6 +47,7 @@ READING_PATHS = (
     ('Contract', ('refinery/references/contract.md',), 1050, 'Planning or starting a change'),
     ('Review', ('refinery/references/review.md',), 993, 'Dispatching review, recording a verdict or starting a fix'),
     ('Escalation', ('refinery/references/escalation.md',), 1427, 'Handling an incident'),
+    ('Adaptive path', ('refinery/references/adaptive.md',), 620, 'The trusted config has a policy'),
     ('Setup', ('refinery-init/SKILL.md',), 850, 'Invoking refinery-init'),
     ('Setup interview', ('refinery-init/references/interview-guide.md',), 950,
      'Clarifying interview answers and configuring gate evidence'),
@@ -425,8 +426,9 @@ class TestPackagingAndTriggers(unittest.TestCase):
             headings = [line for line in f.read().splitlines() if line.startswith('## [')]
         if headings[:1] == ['## [Unreleased]']:
             headings = headings[1:]
-        self.assertGreaterEqual(len(headings), 4, 'CHANGELOG.md needs at least four release headings')
-        self.assertEqual(headings[:4], [
+        self.assertGreaterEqual(len(headings), 5, 'CHANGELOG.md needs at least five release headings')
+        self.assertEqual(headings[:5], [
+            '## [0.1.0] - 2026-12-09',
             '## [0.0.1] - 2026-12-08',
             '## [4.0.1] - 2026-12-07',
             '## [4.0.0] - 2026-12-07',

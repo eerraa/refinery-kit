@@ -12,8 +12,8 @@ Run `<skill-dir>/scripts/*.py` with `python3` (`py -3` on Windows). `<state>` is
 
 ## Hard Invariants (NEVER)
 - **Child role guard**: If invoked as a delegated writer or reviewer, stop and never run `refinery` or start agents.
-- **Lead context**: A Lead session spanning several changes holds no per-change detail: never edit tracked files, author commits, or read multi-KB logs or diffs; read the charter, `flow.py next` and short receipts.
-- **Lead builds**: Self-build only with `flow.py start --self`, ending the session when promoted or stopped.
+- **Lead context**: A Lead session spanning several changes holds no per-change detail: outside a `--self` build, never edit tracked files, author commits, or read multi-KB logs or diffs; read the charter, `flow.py next` and short receipts.
+- **Lead builds**: Self-build only with `flow.py start --self`; without a light `policy` it ends the session when promoted or stopped.
 - **Promotion**: Promote only with `flow.py land` or `slots.py promote`, which load trusted governance (committed in team mode, primary disk in private mode). A protected target needs the owner's `USER_DECISION decision=APPROVE action=promote-protected candidate_sha=<sha>`; a `.refinery/` change needs `action=governance-change` and `--allow-governance-change`.
 - **Review**: One-family runs are supported (`family_independent=false`). State the mode at `RUN_START` and close. Both modes use a checked, fresh read-only subagent, never the Lead or a writer of the change. Follow [reviewer allocation](references/escalation.md#3-allocation-and-limits).
 - Never invoke `refinery-council` during a run or create harness-managed worktrees.
@@ -54,18 +54,18 @@ Run `next` for each change's allowed verb and `next --direction` at session star
 - `review C --model M` ([review.md](references/review.md)): write brief; dispatch fresh read-only reviewer (brief and writer concerns).
 - `verdict C --file F [--rule ID=pass|fail:REASON]... [--dismiss Fn:REASON]... [--dry-run]`: record reviewer JSON, rulings and dismissals ([review.md](references/review.md#2-answers-findings-and-rulings)).
 - `fix C --slot S (--model M | --self)`: one fix round in start's slot and mode ([review.md](references/review.md#3-one-review-one-fix-round)).
-- `land C... [--target B] [--dry-run] [--allow-governance-change]`: promote READY changes in merge order to an allowed target. Merge as needed. Reuse matching tree receipts or gate the candidate tree. `--dry-run` gates if needed without promoting.
-- `stop C --reason TEXT`: stop a live or READY change and free its slot.
-- `charter FILE`: record the run's direction.
-- `rule TEXT [--change C]`: record a ruling (`mode=A:`, `repairs`).
-- `next [C] [--all] [--direction]`: print states. Without C, PROMOTED and STOPPED require `--all`.
-- `report`: print times, builds, reviews, rulings and dismissals.
+- `land C... [--target B] [--dry-run] [--allow-governance-change]`: promote READY changes in merge order to an allowed target. Reuse matching tree receipts or gate the candidate tree. `--dry-run` gates if needed without promoting.
+- With a `policy`, read [adaptive.md](references/adaptive.md) first.
+- `stop C --reason TEXT`: stop a live or READY change, freeing its slot.
+- `charter FILE`; `rule TEXT [--change C]`: record direction; a ruling (`mode=A:`, `repairs`).
+- `next [C] [--all] [--direction]`: print states. Without C, settled changes require `--all`.
+- `report`: see §5.
 
-If a gate can outlast the shell timeout, run `submit` or `land` in the background and await completion. Read [escalation.md](references/escalation.md) when a step does not pass.
+If a gate can outlast the shell timeout, background `submit` or `land` and await completion. Read [escalation.md](references/escalation.md) when a step fails.
 
-PLANNED, BUILDING, SUBMITTED, REVIEWING, then READY or REWORK. A fix continues through FIXING, SUBMITTED and REVIEWING to READY or STOPPED. `stop` gives STOPPED; `land` makes READY PROMOTED. READY means the review chain is complete and the gate still decides promotion. Only rows these verbs write (marked `flow`) move a state. After any stop, re-plan under a new id only as allowed by [escalation](references/escalation.md#1-what-stops-a-change).
+PLANNED, BUILDING, SUBMITTED, REVIEWING, then READY or REWORK. A fix continues through FIXING, SUBMITTED and REVIEWING to READY or STOPPED. `stop` gives STOPPED; `land` makes READY PROMOTED. READY means the review chain is complete and the gate still decides promotion. Only rows these verbs write (`flow`) move a state. After any stop, re-plan under a new id only as allowed by [escalation](references/escalation.md#1-what-stops-a-change).
 
 Record only the owner's decisions as `USER_DECISION`.
 
 ## 5. Close
-Run `flow.py report` and report its totals, rulings and dismissals, each stopped change with its reason, and Lead or writer decision lines as risks (never as owner time).
+Run `flow.py report` and report its totals, rulings and dismissals, each stopped or flagged change with its reason, and Lead or writer decision lines as risks (never as owner time).

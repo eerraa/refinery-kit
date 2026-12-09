@@ -6,6 +6,7 @@
   check.py [--repo PATH] [--primary PATH] --reconcile
 """
 import argparse
+import contextlib
 import io
 import json
 import os
@@ -42,6 +43,7 @@ from _trust import (  # noqa: E402
     configured_slots,
     gate_at_submit_enabled,
     load_trusted_governance,
+    policy_of,
     read_gate_cmd_sha,
     resolve_worktrees_dir,
     state_dir_of,
@@ -241,6 +243,15 @@ def run_checks(repo, explicit_primary, bootstrap=False):
         missing_checks.append('checks.gate_cmd (or checks.gate_script)')
     if checks_cfg.get('gate_at_submit') is False and not checks_cfg.get('fast_cmd'):
         missing_checks.append('checks.fast_cmd when checks.gate_at_submit is false')
+    policy_err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(policy_err):
+            policy = policy_of(cfg)
+    except SystemExit:
+        policy = None
+        errors.append(policy_err.getvalue().strip().removeprefix('refinery: '))
+    if policy is not None and policy['default_lane'] == 'light' and not checks_cfg.get('fast_cmd'):
+        missing_checks.append('checks.fast_cmd when the policy allows the light lane')
     if missing_checks:
         errors.append(f"config.json requires {' and '.join(missing_checks)}")
     try:

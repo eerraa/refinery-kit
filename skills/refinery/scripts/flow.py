@@ -3,7 +3,7 @@
 
   flow.py [--repo R] [--primary P] plan FILE
   flow.py [--repo R] [--primary P] start CHANGE --slot S --base REF (--model M | --self) [--task-id T]
-  flow.py [--repo R] [--primary P] submit CHANGE --sha SHA
+  flow.py [--repo R] [--primary P] submit CHANGE --sha SHA [--strict]
   flow.py [--repo R] [--primary P] review CHANGE --model M [--task-id T]
   flow.py [--repo R] [--primary P] verdict CHANGE --file F [--rule ID=pass:REASON | --rule ID=fail:REASON ...] [--dismiss Fn:REASON ...] [--dry-run]
   flow.py [--repo R] [--primary P] fix CHANGE --slot S (--model M | --self) [--task-id T]
@@ -11,10 +11,16 @@
   flow.py [--repo R] [--primary P] charter FILE
   flow.py [--repo R] [--primary P] rule TEXT [--change CHANGE]
   flow.py [--repo R] [--primary P] land CHANGE [CHANGE ...] [--target BRANCH] [--dry-run] [--allow-governance-change]
+  flow.py [--repo R] [--primary P] cover --model M [CHANGE ...]
+  flow.py [--repo R] [--primary P] release [--dry-run]
   flow.py [--repo R] [--primary P] next [CHANGE] [--all] [--direction]
   flow.py [--repo R] [--primary P] report
 
 A change's state is derived only from the ledger rows these verbs append; each carries a `flow` field.
+
+With a `policy` in the trusted config, the diff routes each change at submit. A light-lane change passes the fast
+check, lands on the unprotected integration branch before its review (land), is reviewed there (cover, verdict)
+and is checked with the rest of the branch before it leaves (release). A strict-lane change keeps the path above.
 """
 import argparse
 import contextlib
@@ -46,7 +52,7 @@ from _git import (  # noqa: E402
 from _proc import build_command_argv, run_managed_process, sanitize_gate_env  # noqa: E402
 from _promote import audit_promotion_commits  # noqa: E402
 from _review import (  # noqa: E402
-    POS_DECISIONS, active_run_slice, is_full_sha, resolve_review, role_kind, run_is_cross_family, sha_eq,
+    POS_DECISIONS, active_run_slice, is_full_sha, latest_review_index, resolve_review, role_kind, run_is_cross_family, sha_eq,
     writer_families, writer_models,
 )
 from _roster import model_family, reviewer_models, roster_path  # noqa: E402
@@ -57,23 +63,31 @@ from _state import (  # noqa: E402
     locked,
 )
 from _trust import (  # noqa: E402
+    JOURNAL_FILENAME,
     compile_check_regex,
     compute_gate_cmd_sha,
     configured_slots,
     gate_at_submit_enabled,
     gate_timeout_seconds,
+    lane_of,
     load_trusted_governance,
     load_trusted_hooks,
+    policy_of,
     read_gate_cmd_sha,
     resolve_worktrees_dir,
     state_dir_of,
+    validate_protected_branches,
 )
 
 ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
 MAX_BYTES = 64 * 1024
 LIVE = ('PLANNED', 'BUILDING', 'SUBMITTED', 'REVIEWING', 'REWORK', 'FIXING')
+# A light-lane change is on the integration branch before its review: LANDED, then CHECKING, then PROMOTED or FLAGGED.
+ON_TARGET = ('LANDED', 'CHECKING', 'FLAGGED')
 ALLOWED = {None: 'plan', 'PLANNED': 'start', 'BUILDING': 'submit', 'SUBMITTED': 'review', 'REVIEWING': 'verdict',
-           'REWORK': 'fix', 'FIXING': 'submit', 'READY': 'land', 'STOPPED': 'next', 'PROMOTED': 'next'}
+           'REWORK': 'fix', 'FIXING': 'submit', 'READY': 'land', 'STOPPED': 'next', 'PROMOTED': 'next',
+           'LANDED': 'cover', 'CHECKING': 'verdict', 'FLAGGED': 'next'}
+RAISED = 'raised by the Lead'
 RELEASE_KEYS = ('ticket_id', 'task_id', 'dispatch_state', 'reservation_id', 'release_on', 'pinned_at', 'base_sha', 'branch')
 CHARTER_MAX = 16 * 1024
 
@@ -260,15 +274,31 @@ def load_contract(sdir, change, s):
     return path, check_contract(c, path)
 
 
+def allowed(s, every=False):
+    """The next verb of a change. A light-lane change lands before its review, unless a review of it has started.
+
+    `every` names all that a refusal may offer: `next` prints one word, and a refusal says every way on.
+    """
+    if s['state'] == 'SUBMITTED' and s.get('lane') == 'light' and not s['reviews']:
+        return 'land or review' if every else 'land'
+    if every and s['state'] in ('LANDED', 'FLAGGED'):
+        return 'cover or review' if s['state'] == 'LANDED' else 'plan a repair change (flow.py rule "repairs ...")'
+    return ALLOWED[s['state']]
+
+
 def derive(rows, change):
-    """Fold the change's rows written by flow.py into its state; rows without a `flow` field never move it."""
+    """Fold the change's rows written by flow.py into its state; rows without a `flow` field never move it.
+
+    `lane` is the route the latest submit recorded (None without a policy). Land and promote recompute it from the diff.
+    """
     s = dict(state=None, since=None, plan=None, first=None, writer=None, review=None, first_review_sha=None, sha=None,
-             failed=[], findings=[], found=0, builds=0, reviews=0, own=0, at={}, verdicts=[], stop_reason=None, stop_head=None)
+             failed=[], findings=[], found=0, builds=0, reviews=0, own=0, at={}, verdicts=[], stop_reason=None, stop_head=None,
+             lane=None, raised=False)
     for i, r in enumerate(rows):
         if r.get('ticket') != change or not isinstance(r.get('flow'), str):
             continue
         st, ev, verb, new = s['state'], r.get('event'), r['flow'], None
-        if (ev, verb) == ('DECISION', 'plan') and st not in ('READY', 'STOPPED', 'PROMOTED'):
+        if (ev, verb) == ('DECISION', 'plan') and st not in ('READY', 'STOPPED', 'PROMOTED') + ON_TARGET:
             s['plan'], new = r, st or 'PLANNED'
         elif ev == 'DISPATCH' and (verb, st) in (('start', 'PLANNED'), ('fix', 'REWORK')):
             s['writer'], s['first'], s['builds'] = r, s['first'] or r, s['builds'] + 1
@@ -276,22 +306,31 @@ def derive(rows, change):
             new = 'BUILDING' if verb == 'start' else 'FIXING'
         elif (ev, verb) == ('RECEIPT', 'submit') and st in ('BUILDING', 'FIXING') and r.get('task_id') == s['writer'].get('task_id'):
             s['sha'], new = r.get('worker_sha'), 'SUBMITTED'
-        elif (ev, verb, st) == ('DISPATCH', 'review', 'SUBMITTED'):
+            s['lane'] = r.get('lane') if r.get('lane') in ('light', 'strict') else None
+            s['raised'] = s['raised'] or r.get('lane_reason') == RAISED
+        elif (ev, verb) == ('DISPATCH', 'review') and st in ('SUBMITTED', 'LANDED'):
             if s['reviews'] == 0:
                 s['first_review_sha'] = r.get('review_sha')
-            s['review'], s['reviews'], new = r, s['reviews'] + 1, 'REVIEWING'
-        elif (ev, verb, st) == ('REVIEW', 'verdict', 'REVIEWING') and r.get('task_id') == s['review'].get('task_id'):
+            s['review'], s['reviews'], new = r, s['reviews'] + 1, 'REVIEWING' if st == 'SUBMITTED' else 'CHECKING'
+        elif (ev, verb) == ('REVIEW', 'verdict') and st in ('REVIEWING', 'CHECKING') and r.get('task_id') == s['review'].get('task_id'):
             s['failed'], s['findings'] = list(r.get('failed') or []), list(r.get('findings') or [])
             s['found'] += len(s['findings']) + len(r.get('dismissed') or [])  # F ids stay unique within the change
             s['verdicts'].append(i)
-            new = 'READY' if r.get('verdict') == 'APPROVED' else 'REWORK' if s['reviews'] == 1 else 'STOPPED'
-            if new == 'STOPPED':
-                s['stop_reason'] = 'second review did not approve'
+            if st == 'CHECKING':
+                # Already on the integration branch: approval completes the change, anything else flags it for a repair change.
+                new = 'PROMOTED' if r.get('verdict') == 'APPROVED' else 'FLAGGED'
+            else:
+                new = 'READY' if r.get('verdict') == 'APPROVED' else 'REWORK' if s['reviews'] == 1 else 'STOPPED'
+                if new == 'STOPPED':
+                    s['stop_reason'] = 'second review did not approve'
         elif (ev, verb) == ('BLOCKED', 'stop') and st in LIVE + ('READY',):
             s['stop_reason'], s['stop_head'] = r.get('reason'), r.get('head')
             new = 'STOPPED'
         elif (ev, verb, st) == ('DECISION', 'land', 'READY') and sha_eq(r.get('approved_sha'), s['sha']):
             new = 'PROMOTED'
+        elif ((ev, verb, st) == ('DECISION', 'land', 'SUBMITTED') and r.get('unreviewed') is True
+              and sha_eq(r.get('landed_sha'), s['sha'])):
+            new = 'LANDED'
         if new and new != st:
             s['state'], s['since'], s['at'][new] = new, r.get('ts'), r.get('ts')
     return s
@@ -300,7 +339,7 @@ def derive(rows, change):
 def expect(rows, change, states):
     s = derive(rows, change)
     if s['state'] not in states:
-        fail(f"refused: {change} is {s['state'] or 'UNPLANNED'}; allowed: {ALLOWED[s['state']]}")
+        fail(f"refused: {change} is {s['state'] or 'UNPLANNED'}; allowed: {allowed(s, every=True)}")
     return s
 
 
@@ -382,7 +421,7 @@ def cmd_plan(a, primary, sdir):
         rows = iter_ledger_unlocked(sdir)
         s = derive(rows, change)
         state = s['state']
-        if state in ('READY', 'STOPPED', 'PROMOTED'):
+        if state in ('READY', 'STOPPED', 'PROMOTED') + ON_TARGET:
             expect(rows, change, LIVE)
         if added_parts:
             check_plan_case(rows, change, path)
@@ -472,9 +511,11 @@ def source_lines(primary, sources, instruction):
 
 
 def writer_brief(primary, cpath, change, task, spath, lease, extra, scope, gate_at_submit=True,
-                 add_criteria=False, start_base=None, sources=()):
+                 add_criteria=False, start_base=None, sources=(), adaptive=False):
     env = os.path.join(primary, '.refinery', 'worker-envelope.md')
     check = 'the isolated gate' if gate_at_submit else 'checks.fast_cmd'
+    if adaptive:
+        check = 'checks.fast_cmd or the isolated gate (the trusted policy routes the change)'
     return [f'# Writer brief: change {change}, task {task}',
             f'Contract (read it in full for the complete statement of the change): {cpath}',
             *source_lines(primary, sources,
@@ -526,14 +567,18 @@ def fix_lines(sdir, s, c):
     return lines
 
 
-def writer_model(a, verb, s, run, run_rows):
-    """--self: the writer is the Lead of the current run. A --self round (start or fix) binds the run to its change."""
+def writer_model(a, verb, s, run, run_rows, bind=True):
+    """--self: the writer is the Lead of the current run. A --self round (start or fix) binds the run to its change.
+
+    With a policy in the trusted config (bind=False) the Lead writes small changes without ending its session.
+    Independence still counts the Lead as a writer of each change it built.
+    """
     mode = s['first'].get('self') is True if verb == 'fix' else a.self
     if a.self != mode:
         fail(f"refused: fix uses the mode of {a.change}'s start; pass {'--self' if mode else '--model M'}")
     others = sorted({str(r.get('ticket')) for r in run_rows if r.get('event') == 'DISPATCH' and r.get('flow') in ('start', 'fix')
                      and r.get('ticket') != a.change and (a.self or r.get('self') is True)})
-    if others:
+    if bind and others:
         why = 'a --self round binds the run to one change, and it holds a writer round of' if a.self else 'this run is bound by --self to'
         fail(f"refused: {why} {', '.join(others)}; record a new RUN_START in a fresh session to build another change")
     return run.get('lead_model') if a.self else a.model
@@ -582,7 +627,8 @@ def writer_round(a, primary, sdir, verb):
         run, run_rows = active_run_slice(rows)
         if run is None:
             fail(f'refused: record RUN_START first: cp.py "{sdir}" event RUN_START harness=<host> lead_model=<model>')
-        model = writer_model(a, verb, s, run, run_rows)
+        policy = policy_of(cfg)
+        model = writer_model(a, verb, s, run, run_rows, bind=policy is None or policy['default_lane'] == 'strict')
         if not text(model):
             fail('refused: --model must be non-empty')
         slot_names = configured_slots(cfg)
@@ -619,7 +665,8 @@ def writer_round(a, primary, sdir, verb):
             sdir, task,
             writer_brief(primary, cpath, a.change, task, spath, lease, extra, c['scope'],
                          gate_at_submit=gate_at_submit, add_criteria=(verb == 'start'),
-                         start_base=s['first']['base_sha'] if verb == 'fix' else None, sources=c.get('sources', ())),
+                         start_base=s['first']['base_sha'] if verb == 'fix' else None, sources=c.get('sources', ()),
+                         adaptive=policy_of(cfg) is not None),
         )
         append_event_unlocked(sdir, 'DISPATCH', [('ticket', a.change), ('task_id', task), ('role', 'implementation'),
                                                  ('model', model.strip()), ('slot', a.slot), ('flow', verb),
@@ -680,7 +727,9 @@ def cmd_submit(a, primary, sdir):
         c = load_contract(sdir, a.change, s)[1]
     plan_sha = (s['plan'] or {}).get('contract_sha256')
     cfg = trusted_cfg(primary, sdir)
-    gate_at_submit = gate_at_submit_enabled(cfg)
+    adaptive = policy_of(cfg) is not None
+    # Without a policy every change is strict, and gate_at_submit alone chooses between the gate and the fast check.
+    full_gate, lane, why = gate_at_submit_enabled(cfg), 'strict', ''
     task, slot, base, sha = s['writer']['task_id'], s['writer']['slot'], s['first']['base_sha'], a.sha.strip().lower()
     rargs = argparse.Namespace(repo=a.repo, primary=a.primary, slot=slot, task_id=task, worker_sha=a.sha)
     fails, log, err, gate_res = receipt_fails(rargs, lambda *_: 0), None, '', None
@@ -692,16 +741,22 @@ def cmd_submit(a, primary, sdir):
         if miss:
             fails.append(f"FAIL tests: not found in any file of {sha[:12]}: {'; '.join(miss)}")
     if not fails:
-        if gate_at_submit:
+        # The diff from start's base routes the change. A lane the Lead raised stays raised in later rounds.
+        lane, why = lane_of(primary, cfg, base, sha, forced=getattr(a, 'strict', False) or s['raised'])
+        full_gate = full_gate and lane != 'light'
+        if full_gate:
             gate_res = execute_gate(a.repo, a.primary, sha, base, ticket=a.change)
             if not gate_res['passed']:
                 fails.append(f"FAIL gate: {'; '.join(gate_res['reasons'])}")
         else:
             log, err = fast_check(cfg, sdir, primary, slot_path(primary, cfg, slot), sha, base, task)
             if err:
-                fails.append(f'FAIL fast_cmd: {err}')
+                hint = '; the light lane needs checks.fast_cmd (or submit --strict)' if lane == 'light' and log is None else ''
+                fails.append(f'FAIL fast_cmd: {err}{hint}')
     if not fails:
-        extra = [('gate', gate_res['result_path'])] if gate_at_submit else [('log', log)]
+        extra = [('gate', gate_res['result_path'])] if full_gate else [('log', log)]
+        if adaptive:
+            extra += [('lane', lane), ('lane_reason', why)]
 
         def record(rows, tid, base_sha, wsha):
             # Inside the receipt checks' hold of the state lock: the change must still wait for this writer task.
@@ -715,7 +770,7 @@ def cmd_submit(a, primary, sdir):
                                                     ('base_sha', base_sha), ('flow', 'submit'), *extra])
             return 0
         # For fast_cmd, the full checks passed before it ran so untracked files it leaves in the slot are allowed.
-        fails = receipt_fails(rargs, record, tracked_only=not gate_at_submit)
+        fails = receipt_fails(rargs, record, tracked_only=not full_gate)
     if fails:
         print(*fails, sep='\n')
         if gate_res is not None and not gate_res['passed']:
@@ -726,10 +781,11 @@ def cmd_submit(a, primary, sdir):
             with open(log, encoding='utf-8', errors='replace') as f:
                 print(f'log: {log}', *f.read().splitlines()[-20:], sep='\n')
         return 1
-    if gate_at_submit:
-        print(f"[submit] {a.change} SUBMITTED {sha} gate={gate_res['result_path']}")
+    route = f' lane={lane}' if adaptive else ''
+    if full_gate:
+        print(f"[submit] {a.change} SUBMITTED {sha} gate={gate_res['result_path']}{route}")
     else:
-        print(f'[submit] {a.change} SUBMITTED {sha} log={log}')
+        print(f'[submit] {a.change} SUBMITTED {sha} log={log}{route}')
     return 0
 
 
@@ -805,7 +861,7 @@ def review_gate_evidence(primary, sdir, base, sha):
 
 
 def review_brief(primary, sdir, cpath, change, task, sha, base, prev, asked, fpath, invariants,
-                 requirements=(), sources=(), *, verdict_path=None):
+                 requirements=(), sources=(), *, verdict_path=None, landed=False):
     checklist = os.path.join(primary, '.refinery', 'review-checklist.md')
     return [f'# Review brief: change {change}, task {task}',
             f'Contract (goal, scope, criteria): {cpath}',
@@ -814,6 +870,8 @@ def review_brief(primary, sdir, cpath, change, task, sha, base, prev, asked, fpa
             f'Repository: {primary}',
             f'Commit to review: {sha}',
             f'Base: {base}',
+            *(['This change is already on the integration branch: it landed before review. Judge it as any other change. '
+               'A verdict that is not approved flags it for a repair change.'] if landed else []),
             *([f'The first review read {prev} and failed it. Read the difference between the two commits. '
                'Answer a carried criterion id for the whole criterion in the contract in force. If that id is absent, answer pass '
                'and cite its removal. A carried F id passes when its recorded defect no longer exists in the reviewed commit, '
@@ -892,10 +950,12 @@ def prepare_verdict_path(primary, task):
     return verdict_path
 
 
-def cmd_review(a, primary, sdir):
+def dispatch_review(change, model, task_id, primary, sdir):
+    """Record one review DISPATCH and write its brief; return (task, brief path, verdict path or None)."""
+    a = argparse.Namespace(change=change, model=model, task_id=task_id)
     with locked(sdir):
         rows = iter_ledger_unlocked(sdir)
-        s = expect(rows, a.change, ('SUBMITTED',))
+        s = expect(rows, a.change, ('SUBMITTED', 'LANDED'))
         cpath, c = load_contract(sdir, a.change, s)
         task = new_task(rows, a.task_id or f"{a.change}-r{s['reviews'] + 1}")
         run, _ = active_run_slice(rows)
@@ -927,9 +987,10 @@ def cmd_review(a, primary, sdir):
         fpath = stored(sdir, 'findings', s['review']['task_id']) if s['findings'] else None
         brief_args = (primary, sdir, cpath, a.change, task, s['sha'], s['first']['base_sha'], prev, asked,
                       fpath, c.get('invariants', []), c.get('requirements', []), c.get('sources', ()))
+        landed = s['state'] == 'LANDED'
         try:
             verdict_path = prepare_verdict_path(primary, task)
-            brief = write_brief(sdir, task, review_brief(*brief_args, verdict_path=verdict_path))
+            brief = write_brief(sdir, task, review_brief(*brief_args, verdict_path=verdict_path, landed=landed))
         except Exception as e:
             verdict_path = None
             reason = str(e) or type(e).__name__
@@ -938,15 +999,87 @@ def cmd_review(a, primary, sdir):
             encoding = getattr(sys.stderr, 'encoding', None) or 'utf-8'
             reason = reason.encode(encoding, 'backslashreplace').decode(encoding)
             warn(f'no verdict file is offered for this review: {reason}')
-            brief = write_brief(sdir, task, review_brief(*brief_args))
+            brief = write_brief(sdir, task, review_brief(*brief_args, landed=landed))
         append_event_unlocked(sdir, 'DISPATCH', [('ticket', a.change), ('task_id', task), ('role', 'review'), ('model', a.model.strip()),
                                                  ('slot', f"{s['first']['slot']}-readonly"), ('review_sha', s['sha']),
                                                  ('read_only', True), ('flow', 'review'), ('asked', asked)],
                               dispatch_family=fam)
+    return task, brief, verdict_path
+
+
+def cmd_review(a, primary, sdir):
+    task, brief, verdict_path = dispatch_review(a.change, a.model, a.task_id, primary, sdir)
     print(task, brief, sep='\n')
     if verdict_path is not None:
         print(verdict_path)
     return 0
+
+
+def repaired(rows, change):
+    """True when a PROMOTED change names this one in a `repairs <change>:` ruling."""
+    prefix = f'repairs {change}:'
+    for row in rows:
+        follow, ruling = row.get('ticket'), row.get('ruling')
+        if ((row.get('event'), row.get('flow')) == ('DECISION', 'rule') and text(follow) and follow != change
+                and isinstance(ruling, str) and ruling.startswith(prefix) and derive(rows, follow)['state'] == 'PROMOTED'):
+            return True
+    return False
+
+
+def unreviewed_changes(rows):
+    """Changes on the integration branch that no review has approved and no PROMOTED change repairs."""
+    out = []
+    for change in sorted(recorded_changes(rows)):
+        state = derive(rows, change)['state']
+        if state in ('LANDED', 'CHECKING') or (state == 'FLAGGED' and not repaired(rows, change)):
+            out.append(change)
+    return out
+
+
+def cmd_cover(a, primary, sdir):
+    """Review changes that landed before review: a review record and brief per change, and one batch brief so that a
+    single fresh reviewer reads them all. Each verdict is recorded with `flow.py verdict CHANGE --file F`."""
+    if not text(a.model):
+        fail('refused: --model must be non-empty')
+    rows = iter_ledger_unlocked(sdir)
+    named = list(dict.fromkeys(a.changes))
+    names = named or [c for c in sorted(recorded_changes(rows)) if derive(rows, c)['state'] == 'LANDED']
+    if not names:
+        fail('refused: no change is LANDED and waiting for review')
+    done, skipped = [], []
+    for change in names:
+        if derive(rows, change)['state'] != 'LANDED':
+            skipped.append((change, f"is {derive(rows, change)['state'] or 'UNPLANNED'}, not LANDED"))
+            continue
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                done.append((change, *dispatch_review(change, a.model, None, primary, sdir)))
+            sys.stderr.write(err.getvalue())
+        except SystemExit:
+            skipped.append((change, flat(err.getvalue())))
+    for change, reason in skipped:
+        print(f'skipped {change}: {reason}', file=sys.stderr)
+    if not done:
+        fail('refused: no named or LANDED change can be reviewed by this model')
+    with locked(sdir):
+        count = sum(1 for r in iter_ledger_unlocked(sdir) if (r.get('event'), r.get('flow')) == ('DECISION', 'cover'))
+        batch = f'cover-batch-{count + 1}'
+        brief = write_brief(sdir, batch, [
+            f'# Review batch {batch}: {len(done)} change(s) already on the integration branch',
+            'Each change below landed before review. Review them one at a time, each by its own brief.',
+            'Each brief names its contract, commit, base, the ids to answer and where its verdict goes.',
+            'Give one verdict per change. A defect in one change never changes the answers of another.',
+            *(f'- {change}: {path}' + (f' | verdict file: {verdict_path}' if verdict_path else '')
+              for change, _, path, verdict_path in done),
+            'When all are done, answer with one line per change: its id, then either that its verdict file is written '
+            "or its verdict JSON. This answer form replaces the one in each change's brief."])
+        append_event_unlocked(sdir, 'DECISION', [('what', f'flow cover {batch}'), ('flow', 'cover'), ('batch', batch),
+                                                 ('model', a.model.strip()), ('changes', [d[0] for d in done])])
+    print(batch, brief, sep='\n')
+    for change, task, path, verdict_path in done:
+        print(change, task, path, verdict_path or '-')
+    return 1 if named and skipped else 0
 
 
 def parse_rules(items):
@@ -1093,7 +1226,7 @@ def require_dismissal_links(rows, change, marks, dismiss):
 def cmd_verdict(a, primary, sdir):
     with locked(sdir):
         rows = iter_ledger_unlocked(sdir)
-        s = expect(rows, a.change, ('REVIEWING',))
+        s = expect(rows, a.change, ('REVIEWING', 'CHECKING'))
         d, sha, rules = s['review'], s['sha'].lower(), parse_rules(a.rule)
         task = d['task_id']
         if not sha_eq(d.get('review_sha'), sha) or not d.get('asked'):
@@ -1132,6 +1265,9 @@ def cmd_verdict(a, primary, sdir):
           + (f" findings={','.join(blocking)}" if blocking else ''))
     for mark in marks:
         print(mark)
+    if state == 'FLAGGED':
+        print(f'{a.change} stays on the integration branch. Plan a repair change, then link it: '
+              f'flow.py rule "repairs {a.change}: <ids it repairs>" --change <repair id>')
     return 0
 
 
@@ -1190,6 +1326,8 @@ def lead_rulings(rows):
 def change_notes(s, rulings):
     if s['state'] == 'STOPPED':
         yield f"  stopped: {flat(s['stop_reason'])}"
+    if s['state'] == 'FLAGGED':
+        yield f"  flagged: failed={','.join(s['failed']) or '-'} findings={','.join(s['findings']) or '-'}"
     yield from rulings
 
 
@@ -1254,7 +1392,8 @@ def cmd_next(a, primary, sdir):
     changes = {}
     for n in names:
         s = derive(rows, n)
-        if s['state'] not in ('PROMOTED', 'STOPPED') or a.change or a.all:
+        settled = s['state'] in ('PROMOTED', 'STOPPED') or (s['state'] == 'FLAGGED' and repaired(rows, n))
+        if not settled or a.change or a.all:
             changes[n] = s
     if a.direction:
         direction(sdir, rows, changes)
@@ -1265,12 +1404,17 @@ def cmd_next(a, primary, sdir):
         return f'{int((now - (d if d.tzinfo else d.astimezone())).total_seconds() // 60)}m' if d else '-'
     for n, s in changes.items():
         st = s['state']
-        waits = (s['review'] if st == 'REVIEWING' else s['writer'] if st in ('BUILDING', 'FIXING') else None) or {}
+        waits = (s['review'] if st in ('REVIEWING', 'CHECKING') else s['writer'] if st in ('BUILDING', 'FIXING') else None) or {}
         task = waits.get('task_id', '-')
-        step = {'STOPPED': 'none', 'PROMOTED': 'none'}.get(st, ALLOWED[st])
+        step = {'STOPPED': 'none', 'PROMOTED': 'none'}.get(st) or (
+            ('none' if repaired(rows, n) else 'repair') if st == 'FLAGGED' else allowed(s))
         print(f"{n} state={st or 'UNPLANNED'} next={step} waits={task} handle={awaited_handle(rows, n, task)} "
               f"in_state={mins(s['since'])} since_start={mins((s['first'] or {}).get('ts'))} "
-              f"builds={s['builds']} reviews={s['reviews']}")
+              f"builds={s['builds']} reviews={s['reviews']}" + (f" lane={s['lane']}" if s['lane'] else ''))
+    if not a.change:
+        waiting = unreviewed_changes(rows)
+        if waiting:
+            print(f"unreviewed or flagged on the integration branch: {len(waiting)} ({', '.join(waiting)})")
     return 0
 
 
@@ -1302,7 +1446,8 @@ def cmd_rule(a, primary, sdir):
         fail('a ruling must be one non-empty line of at most 300 characters')
     with locked(sdir):
         if a.change:
-            expect(iter_ledger_unlocked(sdir), a.change, LIVE + ('READY',))
+            # A repair is linked to the change it repairs before or after it lands.
+            expect(iter_ledger_unlocked(sdir), a.change, LIVE + ('READY', 'LANDED', 'CHECKING'))
         # Global rulings omit ticket; change rulings record it in the same DECISION type.
         append_event_unlocked(sdir, 'DECISION', [*([('ticket', a.change)] if a.change else []), ('what', 'flow rule'), ('flow', 'rule'),
                                                  ('ruling', ruling)])
@@ -1351,12 +1496,43 @@ def gate_kept(primary, sdir, cand):
 
 def cmd_land(a, primary, sdir):
     cfg = trusted_cfg(primary, sdir)
-    target = a.target or str(cfg.get('integration_branch') or cfg.get('default_branch') or 'main')
+    integration = str(cfg.get('integration_branch') or cfg.get('default_branch') or 'main')
+    target = a.target or integration
+    policy = policy_of(cfg)
     if len(set(a.changes)) != len(a.changes):
         fail('refused: a change is named more than once')
     with locked(sdir):
         rows = iter_ledger_unlocked(sdir)
-        shas = {ch: expect(rows, ch, ('READY',))['sha'] for ch in a.changes}
+        shas, early, settled = {}, {}, []
+        for ch in a.changes:
+            cur = derive(rows, ch)
+            if cur['state'] in ON_TARGET + ('PROMOTED',) and len(a.changes) > 1:
+                settled.append(ch)  # recorded by an earlier, interrupted land of this batch
+                continue
+            if policy is not None and cur['state'] == 'SUBMITTED' and not cur['reviews']:
+                early[ch] = cur  # a candidate for landing before its review, decided below
+            else:
+                cur = expect(rows, ch, ('READY',))
+            shas[ch] = cur['sha']
+    if not shas:
+        fail(f"refused: {', '.join(settled)} already on the target; nothing to land")
+    if early:
+        head_now = run_git(primary, 'rev-parse', '--verify', f'refs/heads/{integration}^{{commit}}').stdout.strip()
+        # Counted from promotion records, so a land interrupted before its rows still counts.
+        waiting = [w for w in open_unreviewed(primary, rows, integration, head_now) if w[0] not in early]
+        if target != integration or target.lower() in {b.lower() for b in validate_protected_branches(cfg)}:
+            fail(f"refused: {', '.join(early)} not reviewed; a change lands before its review only on the unprotected "
+                 f'integration branch {integration!r}')
+        for ch, cur in early.items():
+            # Recomputed from the diff: the ledger cannot lower the lane, and a lane the Lead raised stays raised.
+            lane, why = lane_of(primary, cfg, cur['first']['base_sha'], cur['sha'], forced=cur['raised'])
+            if lane == 'light' and cur['lane'] != 'light':
+                lane, why = 'strict', 'submit recorded the strict lane'
+            if lane != 'light':
+                fail(f'refused: {ch} is SUBMITTED on the strict lane ({why}); allowed: review')
+        if len(waiting) + len(early) > policy['max_unreviewed']:
+            fail(f"refused: {len(waiting)} unreviewed change(s) are on {target} ({', '.join(w[0] for w in waiting) or 'none'}) and "
+                 f"policy.max_unreviewed is {policy['max_unreviewed']}; run flow.py cover and record the verdicts first")
     head = run_git(primary, 'rev-parse', '--verify', f'refs/heads/{target}^{{commit}}').stdout.strip()
     tickets, cand = ','.join(f'{ch}={sha}' for ch, sha in shas.items()), head
 
@@ -1368,26 +1544,111 @@ def cmd_land(a, primary, sdir):
     # Pass the candidate, expected target head, change-to-SHA map and caller options to promote.
     def pargs(dry):
         return argparse.Namespace(repo=a.repo, primary=a.primary, candidate=cand, expected_head=head, ticket=None, tickets=tickets,
-                                  target=a.target, allow_governance_change=a.allow_governance_change, dry_run=dry)
+                                  target=a.target, allow_governance_change=a.allow_governance_change, dry_run=dry,
+                                  unreviewed=','.join(early))
     if not all(landed(ch, sha) for ch, sha in shas.items()):
         cand = next(iter(shas.values()))
         if len(shas) > 1 or not git_ok(primary, 'merge-base', '--is-ancestor', head, cand):
             cand = merge_all(primary, head, shas)
         try:
-            audit_promotion_commits(primary, cand, head, shas, rows)
-            if not gate_kept(primary, sdir, cand):
+            audit_promotion_commits(primary, cand, head, shas, rows, frozenset(early))
+            # A land of light-lane changes alone runs no gate: each passed the fast check, and release gates the branch.
+            if set(shas) - set(early) and not gate_kept(primary, sdir, cand):
                 slots.run_gate(argparse.Namespace(repo=a.repo, primary=a.primary, candidate=cand, base=head, ticket=None, tickets=tickets))
             slots.run_promote(pargs(a.dry_run))
         except SystemExit:  # the gate or promote refused, and said why
-            print(f"[land] {','.join(shas)} still READY: land again, or stop with flow.py stop CHANGE --reason TEXT", file=sys.stderr)
+            kept = 'READY or SUBMITTED' if early else 'READY'
+            print(f"[land] {','.join(shas)} still {kept}: land again, or stop with flow.py stop CHANGE --reason TEXT", file=sys.stderr)
             raise
     if not a.dry_run:
         with locked(sdir):
             for ch, sha in shas.items():
-                # One flow: land DECISION per promoted change, even if promotion was already recorded.
+                # One flow: land DECISION per change, even if promotion was already recorded.
+                mark = [('landed_sha', sha), ('unreviewed', True)] if ch in early else [('approved_sha', sha)]
                 append_event_unlocked(sdir, 'DECISION', [('ticket', ch), ('what', f'flow land {ch}'), ('flow', 'land'),
-                                                         ('approved_sha', sha), ('candidate_sha', cand), ('target_branch', target)])
-    print(f"[land] {','.join(shas)} {'dry-run PASS' if a.dry_run else 'PROMOTED'} target={target} candidate={cand}")
+                                                         *mark, ('candidate_sha', cand), ('target_branch', target)])
+    word = 'dry-run PASS' if a.dry_run else 'LANDED' if len(early) == len(shas) else 'PROMOTED'
+    print(f"[land] {','.join(shas)} {word} target={target} candidate={cand}" + (f" unreviewed={','.join(early)}" if early else ''))
+    return 0
+
+
+def open_unreviewed(primary, rows, target, head):
+    """Changes that landed on target before review, are still in head and hold neither an approved review nor a repair.
+
+    Read from PROMOTE rows, which only promotion writes, and git ancestry. Derived states are not trusted here.
+    """
+    out = []
+    for row in rows:
+        if row.get('event') != 'PROMOTE' or row.get('target_branch') != target or not isinstance(row.get('unreviewed'), list):
+            continue
+        for change in row['unreviewed']:
+            sha = (row.get('tickets') or {}).get(change)
+            if not isinstance(change, str) or not is_full_sha(sha) or not git_ok(primary, 'merge-base', '--is-ancestor', sha, head):
+                continue  # no longer on the branch
+            if resolve_review(rows, change, sha)[1] is None or repaired_on(primary, rows, change, sha, head):
+                continue
+            out.append((change, sha))
+    return out
+
+
+def repaired_on(primary, rows, change, sha, head):
+    """True when a review rejected this change at sha and a reviewed change on head names it in a `repairs <change>:` ruling."""
+    if latest_review_index(rows, change, sha) is None:
+        return False  # never reviewed: a repair cannot stand in for the review itself
+    prefix = f'repairs {change}:'
+    for row in rows:
+        follow, ruling = row.get('ticket'), row.get('ruling')
+        if ((row.get('event'), row.get('flow')) != ('DECISION', 'rule') or not text(follow) or follow == change
+                or not isinstance(ruling, str) or not ruling.startswith(prefix)):
+            continue
+        cur = derive(rows, follow)
+        if (cur['state'] == 'PROMOTED' and is_full_sha(cur['sha']) and git_ok(primary, 'merge-base', '--is-ancestor', cur['sha'], head)
+                and resolve_review(rows, follow, cur['sha'])[1] is None):
+            return True
+    return False
+
+
+def cmd_release(a, primary, sdir):
+    """Check that the integration head may leave: each change that landed before review holds an approved review chain or
+    is repaired by a reviewed change on the branch, and the head's tree holds a passing gate receipt (the gate runs if not).
+
+    It reads PROMOTE rows, which only promotion writes, and git ancestry. Derived states are not trusted here.
+    """
+    cfg = trusted_cfg(primary, sdir)
+    target = str(cfg.get('integration_branch') or cfg.get('default_branch') or 'main')
+    if os.path.exists(os.path.join(sdir, JOURNAL_FILENAME)):
+        fail(f'refused: a promotion was interrupted; run check.py --reconcile first')
+    head = run_git(primary, 'rev-parse', '--verify', f'refs/heads/{target}^{{commit}}').stdout.strip()
+    with locked(sdir):
+        rows = iter_ledger_unlocked(sdir)
+
+    def on_head(sha):
+        return is_full_sha(sha) and git_ok(primary, 'merge-base', '--is-ancestor', sha, head)
+    problems = [f"FAIL review: {change}@{sha[:12]} is {derive(rows, change)['state']}"
+                for change, sha in open_unreviewed(primary, rows, target, head)]
+    # Commits after the last recorded promotion in this history did not come through land.
+    last = next((r['candidate_sha'] for r in reversed(rows) if r.get('event') == 'PROMOTE' and r.get('target_branch') == target
+                 and on_head(r.get('candidate_sha'))), None)
+    if last is not None and not sha_eq(last, head):
+        count = run_git(primary, 'rev-list', '--count', f'{last}..{head}').stdout.strip()
+        problems.append(f'FAIL history: {count} commit(s) after the last recorded promotion {last[:12]} did not come through flow.py land')
+    if problems:
+        print(*problems, sep='\n')
+        print(f'[release] {target} {head} REFUSED: run flow.py cover, record the verdicts and repair flagged changes')
+        return 1
+    if not gate_kept(primary, sdir, head):
+        # The base gives a diff-aware gate the whole range since the last release, never an empty one.
+        prior = next((r['released_sha'] for r in reversed(rows) if (r.get('event'), r.get('flow')) == ('DECISION', 'release')
+                      and on_head(r.get('released_sha')) and not sha_eq(r['released_sha'], head)), None)
+        prior = prior or next((r['expected_head'] for r in rows if r.get('event') == 'PROMOTE' and r.get('target_branch') == target
+                               and on_head(r.get('expected_head')) and not sha_eq(r['expected_head'], head)), None)
+        prior = prior or (run_git(primary, 'rev-list', '--max-parents=0', head).stdout.split() or [head])[-1]
+        slots.run_gate(argparse.Namespace(repo=a.repo, primary=a.primary, candidate=head, base=prior, ticket='RELEASE', tickets=None))
+    if not a.dry_run:
+        with locked(sdir):
+            append_event_unlocked(sdir, 'DECISION', [('what', f'flow release {target}'), ('flow', 'release'),
+                                                     ('released_sha', head), ('target_branch', target)])
+    print(f"[release] {target} {head} {'dry-run PASS' if a.dry_run else 'PASS'}")
     return 0
 
 
@@ -1417,16 +1678,22 @@ def cmd_report(a, primary, sdir):
             if dispatch and dispatch.get('ticket') == ticket and role_kind(dispatch.get('role')) == 'review':
                 model = dispatch.get('model')
             one_family_verdicts[ticket] = i, model
+    reached = {'light': [], 'strict': []}  # minutes from start to the integration branch, by lane
     for n in names:
         s = derive(rows, n)
         t0 = (s['first'] or {}).get('ts')
-        m = {k: int((when(s['at'][k]) - when(t0)).total_seconds() // 60) if t0 and k in s['at'] else None for k in ('READY', 'PROMOTED')}
+        m = {k: int((when(s['at'][k]) - when(t0)).total_seconds() // 60) if t0 and k in s['at'] else None
+             for k in ('READY', 'PROMOTED', 'LANDED')}
         ready += [] if m['READY'] is None else [m['READY']]
-        first += m['READY'] is not None and s['reviews'] == 1
+        first += s['reviews'] == 1 and (m['READY'] is not None or (m['LANDED'] is not None and s['state'] == 'PROMOTED'))
         runs += s['builds'] - s['own'] + s['reviews']  # --self builds are no model runs
         to = {k: '-' if v is None else f'{v}m' for k, v in m.items()}
+        on_branch = m['LANDED'] if m['LANDED'] is not None else m['PROMOTED']
+        if s['lane'] and on_branch is not None:
+            reached[s['lane']].append(on_branch)
+        route = f" lane={s['lane']} to_landed={to['LANDED']}" if s['lane'] else ''
         print(f"{n} to_ready={to['READY']} to_promoted={to['PROMOTED']} builds={s['builds']} reviews={s['reviews']} "
-              f"fix_round={'yes' if s['builds'] > 1 else 'no'} state={s['state'] or 'UNPLANNED'}")
+              f"fix_round={'yes' if s['builds'] > 1 else 'no'} state={s['state'] or 'UNPLANNED'}{route}")
         if n in one_family_verdicts:
             i, reviewer = one_family_verdicts[n]
             print(f'  one-family review: writer_models={json.dumps(writer_models(rows[:i], n))} '
@@ -1457,16 +1724,32 @@ def cmd_report(a, primary, sdir):
             print(line)
     for line in global_lines:
         print(line)
+    # One cover batch is one reviewer session, however many changes it reviews.
+    runs -= sum(len(r['changes']) - 1 for r in rows if (r.get('event'), r.get('flow')) == ('DECISION', 'cover')
+                and isinstance(r.get('changes'), list) and r['changes'])
     median = f'{statistics.median(ready):g}m' if ready else '-'
     mode_suffix = ' latest_review_mode=one-family' if one_family else ''
     print(f'total (whole ledger) changes={len(names)} model_runs={runs} median_to_ready={median} '
           f'approved_at_first_review={first}{mode_suffix}')
+    if any(reached.values()):
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                targets = (policy_of(load_trusted_governance(primary)[0]) or {}).get('targets_minutes', {})
+        except SystemExit:
+            targets = {}
+        for lane, minutes in reached.items():
+            if minutes:
+                target = targets.get(lane)
+                over = f' target={target}m over_target={sum(1 for v in minutes if v > target)}' if target else ''
+                print(f'lane {lane}: changes={len(minutes)} median_to_integration={statistics.median(minutes):g}m{over}')
+        waiting = unreviewed_changes(rows)
+        print(f"unreviewed or flagged on the integration branch: {len(waiting)}" + (f" ({', '.join(waiting)})" if waiting else ''))
     return 0
 
 
 VERBS = {'plan': cmd_plan, 'start': cmd_start, 'submit': cmd_submit, 'review': cmd_review, 'verdict': cmd_verdict,
          'fix': cmd_fix, 'stop': cmd_stop, 'next': cmd_next, 'charter': cmd_charter, 'rule': cmd_rule, 'land': cmd_land,
-         'report': cmd_report}
+         'cover': cmd_cover, 'release': cmd_release, 'report': cmd_report}
 
 
 def main(argv=None):
@@ -1490,6 +1773,8 @@ def main(argv=None):
             mode.add_argument('--self', action='store_true')
         if verb in ('start', 'review', 'fix'):
             sp.add_argument('--task-id', default=None)
+        if verb == 'submit':
+            sp.add_argument('--strict', action='store_true')
         if verb == 'verdict':
             sp.add_argument('--rule', action='append', default=[])
             # argparse treats --d as ambiguous and still accepts --di for --dismiss.
@@ -1503,18 +1788,24 @@ def main(argv=None):
     sp.add_argument('--target', default=None)
     sp.add_argument('--dry-run', action='store_true')
     sp.add_argument('--allow-governance-change', action='store_true')
+    sp = sub.add_parser('cover')
+    sp.add_argument('changes', nargs='*')
+    sp.add_argument('--model', required=True)
+    sp = sub.add_parser('release')
+    sp.add_argument('--dry-run', action='store_true')
     sp = sub.add_parser('next')
     sp.add_argument('change', nargs='?')
     sp.add_argument('--all', action='store_true')
     sp.add_argument('--direction', action='store_true')
     sub.add_parser('report')
     a = p.parse_args(argv)
-    for change in [getattr(a, 'change', None), *getattr(a, 'changes', [])]:
+    for change in [getattr(a, 'change', None), *(getattr(a, 'changes', None) or [])]:
         if change is not None and not ID_RE.match(change):
             fail(f'invalid change id {change!r}')
     primary = resolve_repo_context(a.repo, a.primary)['primary']
-    # land and stop run one at a time, so no change is stopped between land's READY check and its promote.
-    with file_lock(os.path.join(state_dir_of(primary), '.land.lock'), timeout=10800) if a.verb in ('land', 'stop') else contextlib.nullcontext():
+    # land, stop and release run one at a time, so no change is stopped between land's READY check and its promote
+    # and nothing lands while release checks the branch.
+    with file_lock(os.path.join(state_dir_of(primary), '.land.lock'), timeout=10800) if a.verb in ('land', 'stop', 'release') else contextlib.nullcontext():
         return VERBS[a.verb](a, primary, state_dir_of(primary))
 
 
