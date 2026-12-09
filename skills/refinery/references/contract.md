@@ -41,6 +41,8 @@ Record rulings with `flow.py rule TEXT [--change CHANGE]` (non-empty, one line, 
 
 ## 6. Start and self builds
 
+For changes that must land together, plan every contract first and have one read-only agent check the set before the first `start` ([delegation without a change](escalation.md#4-restart)). Ask whether each contract can be built as written and whether the contracts, sources and recorded owner decisions conflict. Take a conflict to the owner then.
+
 Before preparing or reusing a slot or dispatching, read the [slot checks and handle-recording command](escalation.md#4-restart).
 
 `start` accepts `--task-id T` (default `<change>-w1`). Submit runs the `slots.py receipt` checks, checks changed paths against contract scope since the start base, and requires each `tests` text in a file of the submitted commit.

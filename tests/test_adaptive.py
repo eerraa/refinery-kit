@@ -215,9 +215,16 @@ class TestAdaptive(unittest.TestCase):
         self.assertEqual(_trust.lane_of(self.repo, {'policy': {}}, base, small, forced=True), ('strict', 'raised by the Lead'))
         self.assertEqual(lane({'light_max_lines': 3}, three), ('light', 'policy'))
         self.assertEqual(lane({'light_max_lines': 2}, three), ('strict', '3 changed lines exceed light_max_lines 2'))
+        # A change within light_paths ignores the line cap. Strict paths and paths outside light_paths still count.
+        self.assertEqual(lane({'light_max_lines': 2, 'light_paths': ['*.md']}, three), ('light', 'policy'))
+        self.assertEqual(lane({'light_max_lines': 2, 'light_paths': ['docs/**']}, three)[0], 'strict')
+        self.assertEqual(lane({'light_max_lines': 2, 'light_paths': ['**']}, governed),
+                         ('strict', '.refinery/profile.md is under .refinery/'))
+        self.assertEqual(lane({'light_max_lines': 2, 'light_paths': ['*.md'], 'strict_paths': ['notes.md']}, three),
+                         ('strict', 'notes.md matches notes.md'))
 
         for bad in ([], {'strict_path': []}, {'default_lane': 'fast'}, {'strict_paths': 'app.py'}, {'strict_paths': ['']},
-                    {'light_max_lines': 0}, {'light_max_lines': True}, {'max_unreviewed': 0}, {'targets_minutes': {'slow': 5}},
+                    {'light_paths': 'docs'}, {'light_paths': [' ']}, {'light_max_lines': 0}, {'light_max_lines': True}, {'max_unreviewed': 0}, {'targets_minutes': {'slow': 5}},
                     {'targets_minutes': {'light': 0}}):
             with self.assertRaises(SystemExit, msg=bad):
                 with open(os.devnull, 'w') as null, mock.patch.object(sys, 'stderr', null):

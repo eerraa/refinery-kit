@@ -6,7 +6,7 @@ Read this when the trusted config has a `policy`. Without one, every change take
 
 `submit` routes each change from its diff since start's base and prints `lane=light` or `lane=strict`. Land and promotion compute the lane again from the diff.
 
-A change is strict when the diff touches `.refinery/`, a `gate_definition_globs` path or a `policy.strict_paths` glob, when its changed lines exceed `policy.light_max_lines`, or when `policy.default_lane` is `strict`. `submit C --sha SHA --strict` raises a change to strict for all its rounds. Nothing lowers a lane. A strict change follows SKILL.md unchanged.
+A change is strict when the diff touches `.refinery/`, a `gate_definition_globs` path or a `policy.strict_paths` glob, when its changed lines exceed `policy.light_max_lines` (unless every changed path matches a `policy.light_paths` glob), or when `policy.default_lane` is `strict`. `submit C --sha SHA --strict` raises a change to strict for all its rounds. Nothing lowers a lane. A strict change follows SKILL.md unchanged.
 
 ## 2. Light lane
 
@@ -22,7 +22,7 @@ A change is strict when the diff touches `.refinery/`, a `gate_definition_globs`
 
 ## 4. Lead builds
 
-With a policy whose `default_lane` is `light`, `start --self` leaves the run free for other changes. Self-build only small light changes and keep no detail of them afterwards. A reviewer of the Lead's family cannot cover them in a cross-family run. Leave rulings on your own change to the owner.
+With a policy whose `default_lane` is `light`, `start --self` leaves the run free for other changes. Self-build only small light changes and keep no detail of them afterwards. A reviewer of the Lead's family cannot cover them in a cross-family run without [`--fallback`](outage.md#4-no-other-family-can-run). Leave rulings on your own change to the owner.
 
 ## 5. Pace
 
