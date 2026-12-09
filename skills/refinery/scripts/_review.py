@@ -383,11 +383,16 @@ def _resolve_review_impl(rows, ticket, candidate_sha, *, pending_review=None, re
         )
 
     latest_cross_family = run_is_cross_family(latest_rs)
+    # A fallback review states on its DISPATCH why no reviewer of another family could run. It never counts as
+    # independent, and it is accepted as the review of the change all the same.
+    fallback = rev_disp.get('fallback')
+    declared_fallback = isinstance(fallback, str) and bool(fallback.strip())
     if (
         require_full_independence
         and verdict == 'APPROVED'
         and (run_is_cross_family(review_rs) or latest_cross_family)
         and not computed_indep
+        and not declared_fallback
     ):
         req_harness = latest_harness if latest_cross_family else harness
         author_part = (

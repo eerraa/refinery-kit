@@ -87,6 +87,9 @@ ON_TARGET = ('LANDED', 'CHECKING', 'FLAGGED')
 ALLOWED = {None: 'plan', 'PLANNED': 'start', 'BUILDING': 'submit', 'SUBMITTED': 'review', 'REVIEWING': 'verdict',
            'REWORK': 'fix', 'FIXING': 'submit', 'READY': 'land', 'STOPPED': 'next', 'PROMOTED': 'next',
            'LANDED': 'cover', 'CHECKING': 'verdict', 'FLAGGED': 'next'}
+# What a refusal also offers when the model of a recorded round cannot run.
+OUTAGE = {'BUILDING': 'submit or handover', 'FIXING': 'submit or handover',
+          'REVIEWING': 'verdict or review --replace', 'CHECKING': 'verdict or review --replace'}
 RAISED = 'raised by the Lead'
 RELEASE_KEYS = ('ticket_id', 'task_id', 'dispatch_state', 'reservation_id', 'release_on', 'pinned_at', 'base_sha', 'branch')
 CHARTER_MAX = 16 * 1024
@@ -283,6 +286,8 @@ def allowed(s, every=False):
         return 'land or review' if every else 'land'
     if every and s['state'] in ('LANDED', 'FLAGGED'):
         return 'cover or review' if s['state'] == 'LANDED' else 'plan a repair change (flow.py rule "repairs ...")'
+    if every and s['state'] in OUTAGE:
+        return OUTAGE[s['state']]
     return ALLOWED[s['state']]
 
 
@@ -293,7 +298,7 @@ def derive(rows, change):
     """
     s = dict(state=None, since=None, plan=None, first=None, writer=None, review=None, first_review_sha=None, sha=None,
              failed=[], findings=[], found=0, builds=0, reviews=0, own=0, at={}, verdicts=[], stop_reason=None, stop_head=None,
-             lane=None, raised=False)
+             lane=None, raised=False, judged_sha=None, handovers=0, replaced=0, fallback=None)
     for i, r in enumerate(rows):
         if r.get('ticket') != change or not isinstance(r.get('flow'), str):
             continue
@@ -304,6 +309,14 @@ def derive(rows, change):
             s['writer'], s['first'], s['builds'] = r, s['first'] or r, s['builds'] + 1
             s['own'] += r.get('self') is True  # builds by the Lead itself (--self)
             new = 'BUILDING' if verb == 'start' else 'FIXING'
+        elif ((ev, verb) == ('DISPATCH', 'handover') and st in ('BUILDING', 'FIXING')
+              and r.get('replaces') == s['writer'].get('task_id')):
+            # Another model continues the round in the same slot: same base, branch and round, one more writer.
+            s['writer'], s['handovers'] = r, s['handovers'] + 1
+        elif ((ev, verb) == ('DISPATCH', 'review') and st in ('REVIEWING', 'CHECKING')
+              and r.get('replaces') == s['review'].get('task_id')):
+            # A review that ended without a verdict is dispatched again: the same review round, another record.
+            s['review'], s['replaced'] = r, s['replaced'] + 1
         elif (ev, verb) == ('RECEIPT', 'submit') and st in ('BUILDING', 'FIXING') and r.get('task_id') == s['writer'].get('task_id'):
             s['sha'], new = r.get('worker_sha'), 'SUBMITTED'
             s['lane'] = r.get('lane') if r.get('lane') in ('light', 'strict') else None
@@ -313,16 +326,24 @@ def derive(rows, change):
                 s['first_review_sha'] = r.get('review_sha')
             s['review'], s['reviews'], new = r, s['reviews'] + 1, 'REVIEWING' if st == 'SUBMITTED' else 'CHECKING'
         elif (ev, verb) == ('REVIEW', 'verdict') and st in ('REVIEWING', 'CHECKING') and r.get('task_id') == s['review'].get('task_id'):
+            was_open = len(s['failed']) + len(s['findings'])
             s['failed'], s['findings'] = list(r.get('failed') or []), list(r.get('findings') or [])
             s['found'] += len(s['findings']) + len(r.get('dismissed') or [])  # F ids stay unique within the change
             s['verdicts'].append(i)
+            s['judged_sha'] = s['review'].get('review_sha')
+            s['fallback'] = s['review'].get('fallback') if text(s['review'].get('fallback')) else None
             if st == 'CHECKING':
                 # Already on the integration branch: approval completes the change, anything else flags it for a repair change.
                 new = 'PROMOTED' if r.get('verdict') == 'APPROVED' else 'FLAGGED'
+            elif r.get('verdict') == 'APPROVED':
+                new = 'READY'
+            elif s['reviews'] == 1 or (s['reviews'] == 2 and len(s['failed']) + len(s['findings']) < was_open):
+                # One fix round, and one more when the second review leaves fewer ids open than the first.
+                new = 'REWORK'
             else:
-                new = 'READY' if r.get('verdict') == 'APPROVED' else 'REWORK' if s['reviews'] == 1 else 'STOPPED'
-                if new == 'STOPPED':
-                    s['stop_reason'] = 'second review did not approve'
+                new = 'STOPPED'
+                s['stop_reason'] = ('second review did not approve' if s['reviews'] == 2
+                                    else 'third review did not approve')
         elif (ev, verb) == ('BLOCKED', 'stop') and st in LIVE + ('READY',):
             s['stop_reason'], s['stop_head'] = r.get('reason'), r.get('head')
             new = 'STOPPED'
@@ -685,6 +706,59 @@ def cmd_start(a, primary, sdir):
     return writer_round(a, primary, sdir, 'start')
 
 
+def cmd_handover(a, primary, sdir):
+    """Another model continues a writer round whose writer ended without an answer.
+
+    The slot, branch, base and round stay. Both models count as writers of the change, so a cross-family review must be
+    independent of both (or be recorded as a fallback).
+    """
+    if not text(a.model) or not text(a.reason):
+        fail('refused: --model and --reason must be non-empty')
+    cfg = trusted_cfg(primary, sdir)
+    with locked(sdir):
+        rows = iter_ledger_unlocked(sdir)
+        s = expect(rows, a.change, ('BUILDING', 'FIXING'))
+        old = s['writer']
+        if old.get('self') is True or s['first'].get('self') is True:
+            fail(f'refused: the Lead builds {a.change} itself (--self); there is no writer to hand over from')
+        if a.model.strip() == str(old.get('model') or '').strip():
+            fail(f"refused: {a.model.strip()} is the recorded writer; retry it under the same record instead "
+                 '(references/escalation.md, restart)')
+        cpath, c = load_contract(sdir, a.change, s)
+        task = new_task(rows, a.task_id or f"{a.change}-w{s['builds']}.{s['handovers'] + 2}")
+        if active_run_slice(rows)[0] is None:
+            fail(f'refused: record RUN_START first: cp.py "{sdir}" event RUN_START harness=<host> lead_model=<model>')
+        slot = s['first'].get('slot')
+        spath = slot_path(primary, cfg, slot)
+        lease = load_queue_unlocked(sdir)[1]['slots'].get(slot) or {}
+        if (lease.get('status') != 'IN_PROGRESS' or lease.get('ticket_id') != a.change
+                or lease.get('task_id') != old.get('task_id')):
+            fail(f"refused: slot {slot} is not held by {a.change}'s writer task {old.get('task_id')}")
+        head = run_git(spath, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}', check=False).stdout.strip()
+        count = run_git(spath, 'rev-list', '--count', f"{lease['base_sha']}..HEAD", check=False).stdout.strip() or '?'
+        dirty = bool(run_git(spath, 'status', '--porcelain', check=False).stdout.strip())
+        fixing = s['state'] == 'FIXING'
+        extra = [f"You take this round over from {flat(old.get('model'))}, which ended without an answer. "
+                 f"The slot holds {count} commit(s) of this round on top of the base commit; its HEAD is {head or 'unknown'}."
+                 + (' It also holds uncommitted files of that writer: keep what serves the contract and remove the rest.'
+                    if dirty else ''),
+                 'You answer for the whole change. Read those commits against the contract, keep what is right, and correct '
+                 'or finish the rest with new commits on top. Do not rewrite or drop existing commits.',
+                 *(fix_lines(sdir, s, c) if fixing else [])]
+        brief = write_brief(
+            sdir, task,
+            writer_brief(primary, cpath, a.change, task, spath, lease, extra, c['scope'],
+                         gate_at_submit=gate_at_submit_enabled(cfg), add_criteria=not fixing,
+                         start_base=s['first']['base_sha'] if fixing else None, sources=c.get('sources', ()),
+                         adaptive=policy_of(cfg) is not None))
+        append_event_unlocked(sdir, 'DISPATCH', [('ticket', a.change), ('task_id', task), ('role', 'implementation'),
+                                                 ('model', a.model.strip()), ('slot', slot), ('flow', 'handover'),
+                                                 ('base_sha', lease['base_sha']), ('branch', lease['branch']),
+                                                 ('replaces', old.get('task_id')), ('reason', flat(a.reason))])
+    print(task, brief, spath, sep='\n')
+    return 0
+
+
 def cmd_fix(a, primary, sdir):
     return writer_round(a, primary, sdir, 'fix')
 
@@ -872,12 +946,12 @@ def review_brief(primary, sdir, cpath, change, task, sha, base, prev, asked, fpa
             f'Base: {base}',
             *(['This change is already on the integration branch: it landed before review. Judge it as any other change. '
                'A verdict that is not approved flags it for a repair change.'] if landed else []),
-            *([f'The first review read {prev} and failed it. Read the difference between the two commits. '
+            *([f'The previous review read {prev} and failed it. Read the difference between the two commits. '
                'Answer a carried criterion id for the whole criterion in the contract in force. If that id is absent, answer pass '
                'and cite its removal. A carried F id passes when its recorded defect no longer exists in the reviewed commit, '
                'wherever it was fixed.'] if prev else []),
             f"Ids to answer: {', '.join(asked)}",
-            *([f'F ids are blocking findings of the first review; pass means closed: {fpath}'] if fpath else []),
+            *([f'F ids are blocking findings of earlier reviews; pass means closed: {fpath}'] if fpath else []),
             'Read only: do not edit, create or delete files in the repository or any of its worktrees. '
             "Do not commit, switch branches or start other agents. Delete any file this task created in the host's temporary location.",
             *([f'Verdict file: {verdict_path}',
@@ -889,7 +963,7 @@ def review_brief(primary, sdir, cpath, change, task, sha, base, prev, asked, fpa
             *review_gate_evidence(primary, sdir, base, sha),
             'Answer each listed id exactly once, judging each on its own. Unlisted ids are refused.',
             'Answer fail only for a demonstrated violation of what the id asks. Show a criterion the reviewed commit breaks '
-            'or, on second review, a carried criterion still broken or a carried finding still open.',
+            'or, on a later review, a carried criterion still broken or a carried finding still open.',
             'For fail, name the clause by kind and id (criterion R2, requirement Q1, invariant I2), the trigger (input or steps), '
             "and the expected and observed outcomes. For a regression, also give the base commit's outcome. "
             'That evidence suffices. Give a source location (file:line) when there is one.',
@@ -950,14 +1024,27 @@ def prepare_verdict_path(primary, task):
     return verdict_path
 
 
-def dispatch_review(change, model, task_id, primary, sdir):
-    """Record one review DISPATCH and write its brief; return (task, brief path, verdict path or None)."""
+def dispatch_review(change, model, task_id, primary, sdir, replace=False, fallback=None):
+    """Record one review DISPATCH and write its brief; return (task, brief path, verdict path or None).
+
+    `replace` dispatches again a review that ended without a verdict, to any eligible model. `fallback` (a reason)
+    admits a reviewer of a writer's family in a cross-family run when no other family can run: the review is recorded
+    as not family-independent and a later promotion accepts it as such.
+    """
     a = argparse.Namespace(change=change, model=model, task_id=task_id)
+    if fallback is not None and not text(fallback):
+        fail('refused: --fallback needs the reason no reviewer of another family can run')
     with locked(sdir):
         rows = iter_ledger_unlocked(sdir)
-        s = expect(rows, a.change, ('SUBMITTED', 'LANDED'))
+        s = expect(rows, a.change, ('REVIEWING', 'CHECKING') if replace else ('SUBMITTED', 'LANDED'))
         cpath, c = load_contract(sdir, a.change, s)
-        task = new_task(rows, a.task_id or f"{a.change}-r{s['reviews'] + 1}")
+        if replace:
+            taken = {str(r.get('task_id')).lower() for r in rows if r.get('event') == 'DISPATCH'}
+            stem = f"{a.change}-r{s['reviews']}"
+            default = next(f'{stem}.{n}' for n in range(2, len(taken) + 3) if f'{stem}.{n}'.lower() not in taken)
+        else:
+            default = f"{a.change}-r{s['reviews'] + 1}"
+        task = new_task(rows, a.task_id or default)
         run, _ = active_run_slice(rows)
         cross_family = run_is_cross_family(run)
         fam = None
@@ -965,29 +1052,38 @@ def dispatch_review(change, model, task_id, primary, sdir):
             path = roster_path()
             fam = model_family(a.model, path)
             writers = writer_families(rows, a.change)
-            if fam == 'unknown' or fam in writers:
+            if fallback is None and (fam == 'unknown' or fam in writers):
                 message = (f"refused: on a Full host the reviewer's family ({fam}) must be known and differ from every writer's "
-                           f"({', '.join(sorted(writers))})")
+                           f"({', '.join(sorted(writers))}). If no reviewer of another family can run, "
+                           'pass --fallback "<reason>" (references/outage.md)')
                 if fam == 'unknown':
                     message += f"\n{unknown_family_hint(a.model, path)}"
                 fail(message)
-        asked = s['failed'] + s['findings'] if s['reviews'] else [k['id'] for k in c['criteria'] if k['by'] == 'review']
+            if fallback is not None and fam != 'unknown' and fam not in writers:
+                fail(f"refused: {a.model.strip()} ({fam}) is independent of every writer; dispatch it without --fallback")
+        elif fallback is not None:
+            fail('refused: --fallback applies to a cross-family run; this run already reviews within one family')
+        asked = s['failed'] + s['findings'] if s['verdicts'] else [k['id'] for k in c['criteria'] if k['by'] == 'review']
         if not text(a.model) or not asked:
             fail('refused: --model must be non-empty and the review must have criteria to ask')
         harness = ((run or {}).get('harness') or '').strip()
-        if not cross_family and harness:
+        if (not cross_family or fallback is not None) and harness:
             path = roster_path()
             reviewers = reviewer_models(harness, path)
             writers = set(writer_models(rows, a.change))
             if a.model.strip() in writers:
-                alternate = next((model for model in reviewers if model not in writers), None)
+                # Under a fallback only the reviewer's own family is known to run.
+                alternate = next((model for model in reviewers if model not in writers
+                                  and (fallback is None or model_family(model, path) == fam)), None)
                 if alternate is not None:
                     fail(f"refused: --model matches a writer's model; use reviewer {alternate!r} from the roster at {path}")
-        prev = s['review']['review_sha'] if s['reviews'] else None
-        fpath = stored(sdir, 'findings', s['review']['task_id']) if s['findings'] else None
+        prev = s['judged_sha']
+        # Carried F ids come from every earlier verdict of the change.
+        fpath = ', '.join(stored(sdir, 'findings', rows[i]['task_id']) for i in s['verdicts']
+                          if any(x.startswith('F') for x in asked)) or None
         brief_args = (primary, sdir, cpath, a.change, task, s['sha'], s['first']['base_sha'], prev, asked,
                       fpath, c.get('invariants', []), c.get('requirements', []), c.get('sources', ()))
-        landed = s['state'] == 'LANDED'
+        landed = s['state'] in ('LANDED', 'CHECKING')
         try:
             verdict_path = prepare_verdict_path(primary, task)
             brief = write_brief(sdir, task, review_brief(*brief_args, verdict_path=verdict_path, landed=landed))
@@ -1002,13 +1098,16 @@ def dispatch_review(change, model, task_id, primary, sdir):
             brief = write_brief(sdir, task, review_brief(*brief_args, landed=landed))
         append_event_unlocked(sdir, 'DISPATCH', [('ticket', a.change), ('task_id', task), ('role', 'review'), ('model', a.model.strip()),
                                                  ('slot', f"{s['first']['slot']}-readonly"), ('review_sha', s['sha']),
-                                                 ('read_only', True), ('flow', 'review'), ('asked', asked)],
+                                                 ('read_only', True), ('flow', 'review'), ('asked', asked),
+                                                 *([('replaces', s['review']['task_id'])] if replace else []),
+                                                 *([('fallback', flat(fallback))] if fallback is not None else [])],
                               dispatch_family=fam)
     return task, brief, verdict_path
 
 
 def cmd_review(a, primary, sdir):
-    task, brief, verdict_path = dispatch_review(a.change, a.model, a.task_id, primary, sdir)
+    task, brief, verdict_path = dispatch_review(a.change, a.model, a.task_id, primary, sdir,
+                                                replace=a.replace, fallback=a.fallback)
     print(task, brief, sep='\n')
     if verdict_path is not None:
         print(verdict_path)
@@ -1054,7 +1153,7 @@ def cmd_cover(a, primary, sdir):
         err = io.StringIO()
         try:
             with contextlib.redirect_stderr(err):
-                done.append((change, *dispatch_review(change, a.model, None, primary, sdir)))
+                done.append((change, *dispatch_review(change, a.model, None, primary, sdir, fallback=a.fallback)))
             sys.stderr.write(err.getvalue())
         except SystemExit:
             skipped.append((change, flat(err.getvalue())))
@@ -1246,7 +1345,7 @@ def cmd_verdict(a, primary, sdir):
         _, err = resolve_review(with_receipt, a.change, sha, pending_review=review_row)
         if err:
             fail(f'refused: {err}')
-        marks = fix_diff_marks(primary, s['first_review_sha'], sha, ids, found) if s['reviews'] == 2 else []
+        marks = fix_diff_marks(primary, s['judged_sha'], sha, ids, found) if s['reviews'] >= 2 and s['judged_sha'] else []
         require_dismissal_links(rows, a.change, marks, dismiss)
         # Preview holds the same state lock and checks queuing and review provenance without writing.
         if a.dry_run:
@@ -1265,6 +1364,8 @@ def cmd_verdict(a, primary, sdir):
           + (f" findings={','.join(blocking)}" if blocking else ''))
     for mark in marks:
         print(mark)
+    if state == 'REWORK' and s['reviews'] == 2:
+        print(f'{a.change} has fewer ids open than after its first review: one more fix round, then a last review.')
     if state == 'FLAGGED':
         print(f'{a.change} stays on the integration branch. Plan a repair change, then link it: '
               f'flow.py rule "repairs {a.change}: <ids it repairs>" --change <repair id>')
@@ -1321,6 +1422,31 @@ def lead_rulings(rows):
             else:
                 global_lines.append(f'rule {ts} -: {ruling}')
     return global_lines, change_lines
+
+
+def outage_notes(rows, change):
+    """Lines for rounds that changed model: writer handovers, replaced reviews and fallback reviews."""
+    models = {r.get('task_id'): r.get('model') for r in rows if r.get('event') == 'DISPATCH' and r.get('ticket') == change}
+    for r in rows:
+        if r.get('event') != 'DISPATCH' or r.get('ticket') != change or not isinstance(r.get('flow'), str):
+            continue
+        old = r.get('replaces')
+        if r['flow'] == 'handover':
+            yield f"  handover {old} ({models.get(old)}) -> {r.get('task_id')} ({r.get('model')}): {flat(r.get('reason'))}"
+        elif r['flow'] == 'review' and old:
+            yield f"  review replaced {old} ({models.get(old)}) -> {r.get('task_id')} ({r.get('model')})"
+        if r['flow'] == 'review' and text(r.get('fallback')):
+            yield f"  fallback review {r.get('task_id')} ({r.get('model')}, not family-independent): {flat(r['fallback'])}"
+
+
+def fallback_promoted(rows, since=0):
+    """PROMOTED changes whose last verdict, recorded after ledger index `since`, came from a fallback review."""
+    out = []
+    for change in sorted(recorded_changes(rows)):
+        s = derive(rows, change)
+        if s['state'] == 'PROMOTED' and s['fallback'] and s['verdicts'] and s['verdicts'][-1] >= since:
+            out.append(change)
+    return out
 
 
 def change_notes(s, rulings):
@@ -1443,7 +1569,8 @@ def cmd_charter(a, primary, sdir):
 def cmd_rule(a, primary, sdir):
     ruling = a.text.strip()
     if len(ruling.splitlines()) != 1 or len(ruling) > 300:
-        fail('a ruling must be one non-empty line of at most 300 characters')
+        fail(f'a ruling must be one non-empty line of at most 300 characters (got {len(ruling.splitlines())} line(s), '
+             f'{len(ruling)} characters)')
     with locked(sdir):
         if a.change:
             # A repair is linked to the change it repairs before or after it lands.
@@ -1649,6 +1776,10 @@ def cmd_release(a, primary, sdir):
     # A receipt for this tree from another base (a land, or a zero-diff baseline run) does not stand in for it.
     if not gate_kept(primary, sdir, head, prior):
         slots.run_gate(argparse.Namespace(repo=a.repo, primary=a.primary, candidate=head, base=prior, ticket='RELEASE', tickets=None))
+    last = max((i for i, r in enumerate(rows) if (r.get('event'), r.get('flow')) == ('DECISION', 'release')), default=0)
+    fell_back = fallback_promoted(rows, last)
+    if fell_back:
+        print(f"[release] promoted on a fallback review (not family-independent): {', '.join(fell_back)}")
     if not a.dry_run:
         with locked(sdir):
             append_event_unlocked(sdir, 'DECISION', [('what', f'flow release {target}'), ('flow', 'release'),
@@ -1691,7 +1822,7 @@ def cmd_report(a, primary, sdir):
              for k in ('READY', 'PROMOTED', 'LANDED')}
         ready += [] if m['READY'] is None else [m['READY']]
         first += s['reviews'] == 1 and (m['READY'] is not None or (m['LANDED'] is not None and s['state'] == 'PROMOTED'))
-        runs += s['builds'] - s['own'] + s['reviews']  # --self builds are no model runs
+        runs += s['builds'] - s['own'] + s['reviews'] + s['handovers'] + s['replaced']  # --self builds are no model runs
         to = {k: '-' if v is None else f'{v}m' for k, v in m.items()}
         on_branch = m['LANDED'] if m['LANDED'] is not None else m['PROMOTED']
         if s['lane'] and on_branch is not None:
@@ -1725,6 +1856,8 @@ def cmd_report(a, primary, sdir):
             if os.path.isfile(rpath):
                 for cid, info in read_json(rpath, None)[1].items():
                     print(f"  ruling {cid}={info['outcome']}: {flat(info['reason'])}{suffix}")
+        for line in outage_notes(rows, n):
+            print(line)
         for line in change_notes(s, change_lines.get(n, ())):
             print(line)
     for line in global_lines:
@@ -1734,6 +1867,9 @@ def cmd_report(a, primary, sdir):
                 and isinstance(r.get('changes'), list) and r['changes'])
     median = f'{statistics.median(ready):g}m' if ready else '-'
     mode_suffix = ' latest_review_mode=one-family' if one_family else ''
+    fell_back = fallback_promoted(rows)
+    if fell_back:
+        mode_suffix += f" promoted_on_fallback_review={len(fell_back)} ({', '.join(fell_back)})"
     print(f'total (whole ledger) changes={len(names)} model_runs={runs} median_to_ready={median} '
           f'approved_at_first_review={first}{mode_suffix}')
     if any(reached.values()):
@@ -1754,7 +1890,7 @@ def cmd_report(a, primary, sdir):
 
 VERBS = {'plan': cmd_plan, 'start': cmd_start, 'submit': cmd_submit, 'review': cmd_review, 'verdict': cmd_verdict,
          'fix': cmd_fix, 'stop': cmd_stop, 'next': cmd_next, 'charter': cmd_charter, 'rule': cmd_rule, 'land': cmd_land,
-         'cover': cmd_cover, 'release': cmd_release, 'report': cmd_report}
+         'cover': cmd_cover, 'release': cmd_release, 'report': cmd_report, 'handover': cmd_handover}
 
 
 def main(argv=None):
@@ -1778,6 +1914,9 @@ def main(argv=None):
             mode.add_argument('--self', action='store_true')
         if verb in ('start', 'review', 'fix'):
             sp.add_argument('--task-id', default=None)
+        if verb == 'review':
+            sp.add_argument('--replace', action='store_true')
+            sp.add_argument('--fallback', default=None)
         if verb == 'submit':
             sp.add_argument('--strict', action='store_true')
         if verb == 'verdict':
@@ -1785,6 +1924,11 @@ def main(argv=None):
             # argparse treats --d as ambiguous and still accepts --di for --dismiss.
             sp.add_argument('--dismiss', action='append', default=[])
             sp.add_argument('--dry-run', action='store_true')
+    sp = sub.add_parser('handover')
+    sp.add_argument('change')
+    sp.add_argument('--model', required=True)
+    sp.add_argument('--reason', required=True)
+    sp.add_argument('--task-id', default=None)
     sp = sub.add_parser('rule')
     sp.add_argument('text')
     sp.add_argument('--change', default=None)
@@ -1796,6 +1940,7 @@ def main(argv=None):
     sp = sub.add_parser('cover')
     sp.add_argument('changes', nargs='*')
     sp.add_argument('--model', required=True)
+    sp.add_argument('--fallback', default=None)
     sp = sub.add_parser('release')
     sp.add_argument('--dry-run', action='store_true')
     sp = sub.add_parser('next')

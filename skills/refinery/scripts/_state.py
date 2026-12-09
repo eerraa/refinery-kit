@@ -298,7 +298,8 @@ def append_event_unlocked(state_dir, event, fields, _internal=False, *, dispatch
             elif lease.get('status') == 'IN_PROGRESS':
                 # Auto-bind task_id on PREPARED lease during writer DISPATCH.
                 prev_tid = lease.get('task_id')
-                if prev_tid and prev_tid != rec['task_id']:
+                # A handover names the task it replaces and takes over that task's lease.
+                if prev_tid and prev_tid != rec['task_id'] and rec.get('replaces') != prev_tid:
                     fail(f"slot {cname!r} already bound to task_id {prev_tid!r}; release before re-dispatch")
                 lease['task_id'] = rec['task_id']
                 lease['dispatch_state'] = 'DISPATCHED'
