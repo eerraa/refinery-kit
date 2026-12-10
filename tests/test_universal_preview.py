@@ -273,3 +273,99 @@ class Preview(unittest.TestCase):
         self.assertEqual(self.call("route")["route"], "ambiguous")
         self.call("start", "--goal", "x", "--target", "doc", ok=False)
         self.assertFalse((config.parent / "state").exists())
+
+    def test_evidence_uses_the_invoking_worktree_and_subdirectory(self):
+        primary = self.root / "primary"
+        primary.mkdir()
+        init_git(primary)
+        (primary / "answer.txt").write_bytes(b"primary")
+        git(primary, "add", "answer.txt")
+        git(primary, "commit", "-m", "tracked answer")
+        linked = self.root / "linked"
+        git(primary, "worktree", "add", "--detach", str(linked), "HEAD")
+        nested = primary / "docs"
+        nested.mkdir()
+        for ws in (linked, nested):
+            with self.subTest(workspace=ws):
+                answer = ws / "answer.txt"
+                answer.write_bytes(ws.name.encode())
+                evidence = {str(answer): hashlib.sha256(answer.read_bytes()).hexdigest()}
+                start = self.call("start", "--goal", "verify", "--target", "answer.txt",
+                                  "--require-review", workspace=ws)
+                self.assertEqual(start["workspace"], str(ws))
+                task = start["task"]
+                attempt = self.call("intent", task, 1, "check", "review", "read", "--file", "answer.txt", workspace=ws)
+                self.assertEqual(attempt["inputs"], evidence)
+                put(ws / "review.json", {"attempt": attempt["attempt"], "outcome": "approved",
+                                         "inputs": evidence, "reviewer": "reader"})
+                self.call("result", task, 1, "check", attempt["attempt"], "approved", "--reviewer", "reader",
+                          "--file", "review.json", workspace=ws)
+                put(ws / "checks.json", {"run": "r", "planned": ["a"], "results": {"a": "PASS"},
+                                         "inputs": {"answer.txt": evidence[str(answer)]}})
+                self.call("checks", task, 1, "checks.json", workspace=ws)
+                self.call("finish", task, 1, "verified", "--file", "answer.txt", "--passing-run", "r", workspace=ws)
+                self.assertEqual(self.call("status", task, workspace=primary)["evidence"], evidence)
+                self.assertFalse((ws / ".refinery").exists())
+
+    def test_status_is_read_only_and_isolates_damaged_tasks(self):
+        empty, torn, corrupt, live = [self.start()[0] for _ in range(4)]
+        store = self.root / ".refinery/state/tasks"
+        def log(task):
+            return store / task / "MERGE_LEDGER.jsonl"
+        log(empty).write_bytes(b"")
+        log(torn).write_bytes(b'{"vers')
+        log(corrupt).write_bytes(log(corrupt).read_bytes() + b"bad row\n{}\n")
+        for task in (empty, torn, corrupt, live):
+            (store / task / ".lock").unlink()
+        snapshot = {p: p.read_bytes() for p in store.rglob("*") if p.is_file()}
+        seen = {row["task"]: row for row in self.call("status")["unfinished"]}
+        self.assertEqual(set(seen), {empty, torn, corrupt, live})
+        self.assertEqual(seen[empty]["status"], "incomplete start")
+        self.assertEqual(seen[torn]["warning"], "torn start record")
+        self.assertEqual(seen[corrupt]["status"], "unreadable")
+        self.assertEqual(seen[live]["status"], "open")
+        self.assertEqual(snapshot, {p: p.read_bytes() for p in store.rglob("*") if p.is_file()})
+
+    def test_failed_attempts_and_required_review(self):
+        for kind, required, finish_allowed in (("review", False, True), ("review", True, False),
+                                               ("local", False, True), ("external", False, False)):
+            with self.subTest(kind=kind, required=required):
+                task, gen = self.start(*(["--require-review"] if required else []))
+                args = ("--file", self.doc) if kind == "review" else ()
+                trial = self.call("intent", task, gen, "work", kind, "assign", *args)
+                error = self.root / "host-error.txt"
+                error.write_text("capacity unavailable", encoding="utf-8")
+                self.call("result", task, gen, "work", trial["attempt"], "failed", "--file", error,
+                          ok=kind != "external")
+                self.call("finish", task, gen, "verified", "--file", self.doc, ok=finish_allowed)
+
+    def test_failed_replacement_does_not_clear_review_findings(self):
+        task, gen = self.start()
+        intent = ("intent", task, gen, "review", "review", "audit", "--file", self.doc)
+        first = self.call(*intent)
+        verdict = self.root / "verdict.json"
+        put(verdict, {"attempt": first["attempt"], "inputs": first["inputs"], "outcome": "changes",
+                      "reviewer": "reader"})
+        self.call("result", task, gen, "review", first["attempt"], "changes", "--reviewer", "reader", "--file", verdict)
+        retry = self.call(*intent, "--replace")
+        failure = self.root / "host.txt"
+        failure.write_bytes(b"capacity error")
+        self.call("result", task, gen, "review", retry["attempt"], "failed", "--file", failure)
+        self.call("finish", task, gen, "verified", "--file", self.doc, ok=False)
+        approved = self.call(*intent, "--replace")
+        put(verdict, {"attempt": approved["attempt"], "inputs": approved["inputs"], "outcome": "approved",
+                      "reviewer": "reader"})
+        self.call("result", task, gen, "review", approved["attempt"], "approved", "--reviewer", "reader", "--file", verdict)
+        self.call("finish", task, gen, "verified", "--file", self.doc)
+
+    def test_retried_start_cannot_acquire_another_generation(self):
+        args = ("start", "--id", "d" * 32, "--target", "answer", "--goal", "verify")
+        first = self.call(*args)
+        self.assertEqual(self.call(*args), first)
+        self.call("note", first["task"], 1, "started")
+        self.call(*args, ok=False)
+        self.call("resume", first["task"], 1)
+        self.call(*args, ok=False)
+        self.call("note", first["task"], 1, "late", ok=False)
+        self.call("finish", first["task"], 2, "done", "--file", self.doc)
+        self.call(*args, ok=False)

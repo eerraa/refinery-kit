@@ -8,7 +8,7 @@ import re
 import uuid
 
 from _fs import file_lock, now, sync_directory, write_bytes
-from _state import _torn_ledger_tail, reconcile_torn_ledger_unlocked
+from _state import reconcile_torn_ledger_unlocked
 from workspace import digest, redirected
 
 
@@ -68,27 +68,31 @@ def strict_object(raw):
 
 
 def read_rows(path, task_id, read_only):
-    torn = _torn_ledger_tail(str(path)) if read_only else None
     if not read_only:
         reconcile_torn_ledger_unlocked(str(path.parent))
     rows = []
     if path.is_file():
         with path.open("rb") as stream:
             for number, line in enumerate(stream, 1):
-                if torn and not line.endswith((b"\n", b"\r")):
-                    break
+                if read_only and not line.endswith((b"\n", b"\r")):
+                    # A concurrent append can expose an incomplete final JSON value.
+                    try:
+                        json.loads(line)
+                    except ValueError:
+                        return rows, True
                 row = strict_object(line)
                 if (row["version"] != 1 or row["seq"] != number or row["task"] != task_id
                         or (number == 1 and row["event"] != "start")):
                     raise ValueError(f"invalid journal sequence or format at {number}")
                 rows.append(row)
-    return rows, bool(torn)
+    return rows, False
 
 
 def summarize(rows):
     first = rows[0]
     state = {"task": first["task"], "goal": first["goal"], "target": first["target"],
-             "package": first["package"], "generation": 1, "required_review": first["required_review"],
+             "package": first["package"], "workspace": first.get("workspace"), "updated": rows[-1]["time"],
+             "generation": 1, "required_review": first["required_review"],
              "status": "open", "next": "", "last_note": "", "actions": {}, "checks": {}, "issues": {}}
     for row in rows[1:]:
         event = row["event"]
@@ -105,12 +109,17 @@ def summarize(rows):
                 else:
                     state["issues"][row["issue"]] = row["text"]
         elif event == "intent":
+            previous = state["actions"].get(row["key"], {})
             state["actions"][row["key"]] = {k: row[k] for k in
                 ("attempt", "kind", "description", "place", "inputs")}
             state["actions"][row["key"]]["outcome"] = "pending"
+            if previous.get("changes_requested"):
+                state["actions"][row["key"]]["changes_requested"] = True
         elif event == "result":
-            state["actions"][row["key"]].update(outcome=row["outcome"], evidence=row["evidence"],
-                                                 reviewer=row["reviewer"])
+            action = state["actions"][row["key"]]
+            action.update(outcome=row["outcome"], evidence=row["evidence"], reviewer=row["reviewer"])
+            if row["outcome"] in ("approved", "changes"):
+                action["changes_requested"] = row["outcome"] == "changes"
         elif event == "handle":
             state["actions"][row["key"]]["handle"] = row["handle"]
         elif event == "checks":
@@ -188,12 +197,13 @@ def transition(root, directory, state, args):
         action = state["actions"].get(args.key)
         if not action or action["attempt"] != args.attempt or action["outcome"] != "pending":
             raise ValueError("unknown, closed or superseded attempt")
-        review = action["kind"] == "review"
-        if review != (args.outcome in ("approved", "changes")):
+        allowed = {"local": ("done", "not-run", "failed"), "external": ("done", "not-run"),
+                   "review": ("approved", "changes", "failed")}
+        if args.outcome not in allowed[action["kind"]]:
             raise ValueError("outcome does not match the action kind")
-        if review and not args.reviewer:
-            raise ValueError("record the independently dispatched reviewer context ID")
-        if review:
+        if args.outcome in ("approved", "changes"):
+            if not args.reviewer:
+                raise ValueError("record the independently dispatched reviewer context ID")
             if receipts(root, action["inputs"]) != action["inputs"]:
                 raise ValueError("candidate changed since review dispatch")
             if len(args.file) != 1:
@@ -221,7 +231,7 @@ def transition(root, directory, state, args):
         if not evidence and not args.basis:
             raise ValueError("give a verified file or an observation explaining the result")
         actions = state["actions"].values()
-        if state["issues"] or any(a["outcome"] in ("pending", "changes") for a in actions):
+        if state["issues"] or any(a["outcome"] == "pending" or a.get("changes_requested") for a in actions):
             raise ValueError("unresolved actions or findings remain; record a handoff note")
         if state["required_review"]:
             if not any(a["kind"] == "review" and a["outcome"] == "approved"
@@ -257,14 +267,25 @@ def operate(root, args, source):
     for member in (path, directory / ".lock", directory / "MERGE_LEDGER.torn"):
         if os.path.lexists(member) and (redirected(member) or not member.is_file()):
             raise ValueError(f"unexpected task state: {member.name}")
+    cmd = args.command
+    if cmd == "status":
+        rows, torn = read_rows(path, task_id, read_only=True)
+        if not rows:
+            return {"task": task_id, "status": "incomplete start",
+                    "warning": "torn start record" if torn else "no complete start record"}
+        state = summarize(rows)
+        if torn:
+            state["warning"] = "torn final record; the next writer archives the incomplete bytes"
+        return state
     with file_lock(str(directory / ".lock")):
-        rows, torn = read_rows(path, task_id, args.command == "status")
-        cmd = args.command
+        rows, _ = read_rows(path, task_id, read_only=False)
         if cmd == "start":
-            fields = {"goal": args.goal, "target": args.target, "package": source,
+            fields = {"goal": args.goal, "target": args.target, "package": source, "workspace": str(args.workspace),
                       "required_review": args.require_review}
             if rows:
-                if any(rows[0][k] != v for k, v in fields.items()):
+                if len(rows) != 1 or rows[0]["generation"] != 1:
+                    raise ValueError("task has progressed; inspect its handoff before taking ownership")
+                if any(rows[0].get(k) != v for k, v in fields.items()):
                     raise ValueError("task ID belongs to a different start")
                 return summarize(rows)
             generation = 1
@@ -272,13 +293,9 @@ def operate(root, args, source):
             if not rows:
                 raise ValueError("task has no complete start record")
             state = summarize(rows)
-            if cmd == "status":
-                if torn:
-                    state["warning"] = "torn final record; the next writer archives the incomplete bytes"
-                return state
             if state["generation"] != args.generation or state["status"] != "open":
                 raise ValueError("stale lead generation or closed task")
-            fields = transition(root, directory, state, args)
+            fields = transition(args.workspace, directory, state, args)
             if fields is None:
                 return state
             generation = fields.get("generation", args.generation)

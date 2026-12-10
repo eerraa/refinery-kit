@@ -47,7 +47,7 @@ def parser():
     result = commands["result"]
     result.add_argument("key", type=identifier)
     result.add_argument("attempt")
-    result.add_argument("outcome", choices=("done", "not-run", "approved", "changes"))
+    result.add_argument("outcome", choices=("done", "not-run", "failed", "approved", "changes"))
     result.add_argument("--reviewer", type=identifier)
     result.add_argument("--file", required=True, action="append")
     commands["checks"].add_argument("manifest")
@@ -60,6 +60,7 @@ def parser():
 
 
 def execute(args):
+    args.workspace = args.workspace.resolve(strict=True)
     root, route = locate(args.workspace)
     if args.command == "route" or route != "new":
         return {"workspace": str(root), "route": route}, 0 if args.command == "route" else 2
@@ -69,12 +70,14 @@ def execute(args):
         for folder in sorted(tasks.iterdir()) if tasks.is_dir() else ():
             if not folder.is_dir() or redirected(folder):
                 continue
-            if not (folder / "MERGE_LEDGER.jsonl").is_file():
-                pending.append({"task": folder.name, "status": "incomplete start"})
+            try:
+                state = operate(root, SimpleNamespace(command="status", task=folder.name), None)
+            except (ValueError, OSError, KeyError, TypeError) as error:
+                pending.append({"task": folder.name, "status": "unreadable", "warning": str(error)})
                 continue
-            state = operate(root, SimpleNamespace(command="status", task=folder.name), None)
-            if state["status"] == "open":
-                pending.append({k: state[k] for k in ("task", "goal", "generation", "next")})
+            if state["status"] != "finished":
+                keys = ("task", "status", "goal", "generation", "workspace", "updated", "next", "warning")
+                pending.append({k: state[k] for k in keys if k in state})
         return {"workspace": str(root), "unfinished": pending}, 0
     state = operate(root, args, package() if args.command == "start" else None)
     if args.command in ("resume", "status"):
@@ -83,7 +86,7 @@ def execute(args):
     if args.command == "intent":
         response.update(state["actions"][args.key])
     if args.command == "start":
-        response["package"] = state["package"]
+        response.update(package=state["package"], workspace=state["workspace"])
     if args.command == "checks":
         response["checks"] = state["checks"]
     return response, 0
