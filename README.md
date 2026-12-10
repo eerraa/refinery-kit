@@ -28,6 +28,8 @@ Each skill under `skills/` is **100% self-contained** (zero cross-skill imports,
 
 ## Installation
 
+To try the universal Lead in a disposable project, run `python preview/stage.py <project-directory> --host codex` from the candidate checkout. The other host choices are `claude`, `antigravity`, and `pi`. Staging copies the committed candidate into the project's skills directory as `refinery-next`. Invoke that name explicitly. The first task record identifies the staged skill file and source commit. The preview works in non-Git directories and detects existing repository governance before writing.
+
 ```bash
 # Install all three skills (use --copy on Windows or symlink-free sync setups)
 npx skills add eerraa/refinery-kit --copy
